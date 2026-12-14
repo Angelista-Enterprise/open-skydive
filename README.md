@@ -242,8 +242,8 @@ RUST_LOG=open_skydive=debug cargo run   # verbose logs
 ## Limitations
 
 - Built and tested on macOS only; Linux and Windows are untested.
-- Live mode is experimental and needs a realtime API key.
-- Reflexes detect coloured targets; they are not general vision.
+- Live mode is experimental and needs a realtime API key. The Gemini Live and OpenAI Realtime clients are tested against the documented message formats and a local WebSocket server, not yet against the live services.
+- Reflexes detect coloured targets; they are not general vision. End-to-end reaction numbers (clicks per minute, reaction time) have not been published yet; run `--bench-reflex` to measure on your own Mac.
 - Results depend heavily on the model: small local models handle simple tasks, while larger models are far more reliable.
 - Safety checks are a safety net, not a guarantee. Watch what it does, especially at first.
 
