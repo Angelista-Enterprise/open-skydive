@@ -1,0 +1,415 @@
+//! The actions the model can take, their JSON schemas, and parsing of tool
+//! calls into typed [`Action`]s.
+
+use crate::llm::{ToolCall, ToolSpec};
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnnotateKind {
+    Circle,
+    Box,
+    Arrow,
+    Draw,
+    Spotlight,
+    Text,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Click { x: f64, y: f64, button: String, clicks: u32 },
+    Move { x: f64, y: f64 },
+    Drag { x1: f64, y1: f64, x2: f64, y2: f64 },
+    Scroll { x: f64, y: f64, dx: i32, dy: i32 },
+    Type { text: String },
+    Key { combo: String },
+    Wait { seconds: f64 },
+    OpenApp { name: String },
+    OpenUrl { url: String },
+    Annotate {
+        kind: AnnotateKind,
+        /// Model-space coordinates: x,y (,x2,y2) or a point list for Draw.
+        points: Vec<(f64, f64)>,
+        radius: Option<f64>,
+        label: Option<String>,
+        seconds: Option<f64>,
+    },
+    ClearOverlay,
+    SetOverlayStyle { background: Option<String>, text: Option<String>, accent: Option<String> },
+    Say { text: String },
+    Done { summary: String },
+    AskUser { question: String },
+}
+
+/// An action plus the model's own judgement of whether it needs review.
+#[derive(Debug, Clone)]
+pub struct Planned {
+    pub action: Action,
+    pub sensitive: bool,
+    pub reason: Option<String>,
+}
+
+impl Action {
+    /// Short present-tense description for the bar and overlay.
+    pub fn describe(&self) -> String {
+        match self {
+            Action::Click { button, clicks, .. } => match (button.as_str(), clicks) {
+                ("right", _) => "Right-clicking".into(),
+                (_, 2) => "Double-clicking".into(),
+                (_, 3) => "Triple-clicking".into(),
+                _ => "Clicking".into(),
+            },
+            Action::Move { .. } => "Moving".into(),
+            Action::Drag { .. } => "Dragging".into(),
+            Action::Scroll { dy, .. } => if *dy > 0 { "Scrolling up".into() } else { "Scrolling down".into() },
+            Action::Type { text } => format!("Typing \u{201c}{}\u{201d}", ellipsize(text, 40)),
+            Action::Key { combo } => format!("Pressing {combo}"),
+            Action::Wait { seconds } => format!("Waiting {seconds:.1}s"),
+            Action::OpenApp { name } => format!("Opening {name}"),
+            Action::OpenUrl { url } => format!("Opening {}", ellipsize(url, 48)),
+            Action::Annotate { kind, .. } => match kind {
+                AnnotateKind::Circle => "Circling".into(),
+                AnnotateKind::Box => "Highlighting".into(),
+                AnnotateKind::Arrow => "Pointing".into(),
+                AnnotateKind::Draw => "Drawing".into(),
+                AnnotateKind::Spotlight => "Spotlighting".into(),
+                AnnotateKind::Text => "Annotating".into(),
+            },
+            Action::ClearOverlay => "Clearing annotations".into(),
+            Action::SetOverlayStyle { .. } => "Restyling overlay".into(),
+            Action::Say { .. } => "Replying".into(),
+            Action::Done { .. } => "Done".into(),
+            Action::AskUser { .. } => "Asking you".into(),
+        }
+    }
+
+    /// Whether this action touches the mouse/keyboard (and so must yield to
+    /// the user and wait for the screen to react).
+    pub fn is_input(&self) -> bool {
+        matches!(
+            self,
+            Action::Click { .. }
+                | Action::Move { .. }
+                | Action::Drag { .. }
+                | Action::Scroll { .. }
+                | Action::Type { .. }
+                | Action::Key { .. }
+                | Action::OpenApp { .. }
+                | Action::OpenUrl { .. }
+        )
+    }
+}
+
+pub fn ellipsize(s: &str, max: usize) -> String {
+    let s = s.replace('\n', " ⏎ ");
+    if s.chars().count() <= max {
+        s
+    } else {
+        let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
+fn sensitive_prop() -> Value {
+    json!({"type": "boolean", "description": "true if this action sends a message/email/post, submits a form or payment, makes a purchase, shares something, or permanently deletes data. Open Skydive will pause for the user's review first."})
+}
+
+fn xy() -> Value {
+    json!({"type": "number"})
+}
+
+pub fn specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "click",
+            description: "Move the mouse to (x, y) and click. Coordinates are in the coordinate space described in the system prompt.",
+            parameters: json!({"type": "object", "properties": {
+                "x": xy(), "y": xy(),
+                "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                "clicks": {"type": "integer", "description": "1 = click, 2 = double-click, 3 = triple-click"},
+                "sensitive": sensitive_prop(),
+                "reason": {"type": "string", "description": "If sensitive: what this does, e.g. 'Send the email to Dana'"}
+            }, "required": ["x", "y"]}),
+        },
+        ToolSpec {
+            name: "move_mouse",
+            description: "Move the mouse to (x, y) without clicking (hover).",
+            parameters: json!({"type": "object", "properties": {"x": xy(), "y": xy()}, "required": ["x", "y"]}),
+        },
+        ToolSpec {
+            name: "drag",
+            description: "Press at (x1, y1), drag to (x2, y2) and release.",
+            parameters: json!({"type": "object", "properties": {
+                "x1": xy(), "y1": xy(), "x2": xy(), "y2": xy()}, "required": ["x1", "y1", "x2", "y2"]}),
+        },
+        ToolSpec {
+            name: "scroll",
+            description: "Scroll at (x, y). dy > 0 scrolls up / back, dy < 0 scrolls down. Units are wheel notches (3-10 is typical).",
+            parameters: json!({"type": "object", "properties": {
+                "x": xy(), "y": xy(), "dx": {"type": "integer"}, "dy": {"type": "integer"}}, "required": ["x", "y", "dy"]}),
+        },
+        ToolSpec {
+            name: "type_text",
+            description: "Type text into the focused field. Use \\n for Enter.",
+            parameters: json!({"type": "object", "properties": {
+                "text": {"type": "string"},
+                "sensitive": sensitive_prop(),
+                "reason": {"type": "string"}}, "required": ["text"]}),
+        },
+        ToolSpec {
+            name: "key",
+            description: "Press a key or shortcut, e.g. 'enter', 'esc', 'cmd+c', 'cmd+shift+t', 'ctrl+l', 'tab', 'down'.",
+            parameters: json!({"type": "object", "properties": {
+                "combo": {"type": "string"},
+                "sensitive": sensitive_prop(),
+                "reason": {"type": "string"}}, "required": ["combo"]}),
+        },
+        ToolSpec {
+            name: "wait",
+            description: "Wait for the screen to change (loading, animations). The live feed keeps running.",
+            parameters: json!({"type": "object", "properties": {"seconds": {"type": "number"}}, "required": ["seconds"]}),
+        },
+        ToolSpec {
+            name: "open_app",
+            description: "Open or focus an application by name (fastest way to switch apps).",
+            parameters: json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
+        },
+        ToolSpec {
+            name: "open_url",
+            description: "Open a URL in the default browser.",
+            parameters: json!({"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}),
+        },
+        ToolSpec {
+            name: "annotate",
+            description: "Draw on the transparent overlay above the screen to show or teach the user something, without clicking. kind: circle (x,y,radius), box (x,y,x2,y2), arrow (from x,y to x2,y2), spotlight (dims everything except box x,y,x2,y2), draw (freehand through points), text (label at x,y).",
+            parameters: json!({"type": "object", "properties": {
+                "kind": {"type": "string", "enum": ["circle", "box", "arrow", "spotlight", "draw", "text"]},
+                "x": xy(), "y": xy(), "x2": xy(), "y2": xy(),
+                "radius": {"type": "number"},
+                "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "[[x,y], ...] for draw"},
+                "label": {"type": "string", "description": "Short text shown next to the mark"},
+                "seconds": {"type": "number", "description": "How long it stays (default 8)"}
+            }, "required": ["kind"]}),
+        },
+        ToolSpec {
+            name: "clear_overlay",
+            description: "Remove all annotations from the overlay.",
+            parameters: json!({"type": "object", "properties": {}}),
+        },
+        ToolSpec {
+            name: "set_overlay_style",
+            description: "Change the overlay colours when the user asks (hex like #1E293B or #1E293BCC).",
+            parameters: json!({"type": "object", "properties": {
+                "background": {"type": "string"}, "text": {"type": "string"}, "accent": {"type": "string"}}}),
+        },
+        ToolSpec {
+            name: "say",
+            description: "Show a short message to the user on screen (and speak it if voice replies are on). Use for answers, explanations and progress the user should notice.",
+            parameters: json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}),
+        },
+        ToolSpec {
+            name: "ask_user",
+            description: "Ask the user a question and wait for their answer (only when you truly cannot proceed).",
+            parameters: json!({"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}),
+        },
+        ToolSpec {
+            name: "done",
+            description: "The task is complete. Give a one-sentence summary.",
+            parameters: json!({"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}),
+        },
+    ]
+}
+
+fn num(v: &Value, k: &str) -> Option<f64> {
+    match v.get(k)? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn req_num(v: &Value, k: &str) -> Result<f64> {
+    num(v, k).ok_or_else(|| anyhow!("missing number '{k}'"))
+}
+
+fn string(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(|s| s.as_str()).map(str::to_string)
+}
+
+fn req_str(v: &Value, k: &str) -> Result<String> {
+    string(v, k).ok_or_else(|| anyhow!("missing string '{k}'"))
+}
+
+/// Some models send `"coordinate": [x, y]` or `"point": [x, y]` instead of
+/// x/y. Normalise into x/y.
+fn normalise_args(args: &Value) -> Value {
+    let mut a = if args.is_object() { args.clone() } else { json!({}) };
+    for key in ["coordinate", "coordinates", "point", "position", "start"] {
+        if let Some(arr) = a.get(key).and_then(|v| v.as_array()).cloned()
+            && arr.len() >= 2 && a.get("x").is_none() {
+                a["x"] = arr[0].clone();
+                a["y"] = arr[1].clone();
+            }
+    }
+    for key in ["end", "to", "end_coordinate"] {
+        if let Some(arr) = a.get(key).and_then(|v| v.as_array()).cloned()
+            && arr.len() >= 2 && a.get("x2").is_none() {
+                a["x2"] = arr[0].clone();
+                a["y2"] = arr[1].clone();
+            }
+    }
+    a
+}
+
+pub fn parse(call: &ToolCall) -> Result<Planned> {
+    let a = normalise_args(&call.args);
+    let sensitive = a.get("sensitive").and_then(|s| s.as_bool()).unwrap_or(false);
+    let reason = string(&a, "reason");
+    let name = call.name.to_lowercase();
+    let action = match name.as_str() {
+        "click" | "left_click" | "double_click" | "right_click" | "triple_click" => Action::Click {
+            x: req_num(&a, "x")?,
+            y: req_num(&a, "y")?,
+            button: match name.as_str() {
+                "right_click" => "right".into(),
+                _ => string(&a, "button").unwrap_or_else(|| "left".into()),
+            },
+            clicks: match name.as_str() {
+                "double_click" => 2,
+                "triple_click" => 3,
+                _ => num(&a, "clicks").map(|c| c.clamp(1.0, 3.0) as u32).unwrap_or(1),
+            },
+        },
+        "move_mouse" | "move" | "hover" | "mouse_move" => Action::Move { x: req_num(&a, "x")?, y: req_num(&a, "y")? },
+        "drag" | "left_click_drag" => Action::Drag {
+            x1: num(&a, "x1").or(num(&a, "x")).ok_or_else(|| anyhow!("missing x1"))?,
+            y1: num(&a, "y1").or(num(&a, "y")).ok_or_else(|| anyhow!("missing y1"))?,
+            x2: req_num(&a, "x2")?,
+            y2: req_num(&a, "y2")?,
+        },
+        "scroll" => Action::Scroll {
+            x: req_num(&a, "x")?,
+            y: req_num(&a, "y")?,
+            dx: num(&a, "dx").unwrap_or(0.0).round() as i32,
+            dy: num(&a, "dy").unwrap_or(0.0).round() as i32,
+        },
+        "type_text" | "type" | "write" => Action::Type { text: req_str(&a, "text")? },
+        "key" | "press" | "hotkey" | "key_press" => Action::Key {
+            combo: string(&a, "combo")
+                .or_else(|| string(&a, "key"))
+                .or_else(|| string(&a, "keys"))
+                .or_else(|| {
+                    a.get("keys").and_then(|k| k.as_array()).map(|arr| {
+                        arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("+")
+                    })
+                })
+                .ok_or_else(|| anyhow!("missing 'combo'"))?,
+        },
+        "wait" | "sleep" => Action::Wait { seconds: num(&a, "seconds").unwrap_or(1.0).clamp(0.0, 30.0) },
+        "open_app" | "launch" | "open_application" => Action::OpenApp {
+            name: string(&a, "name").or_else(|| string(&a, "app")).ok_or_else(|| anyhow!("missing 'name'"))?,
+        },
+        "open_url" | "navigate" | "open" => Action::OpenUrl { url: req_str(&a, "url")? },
+        "annotate" | "draw" => {
+            let kind = match string(&a, "kind").unwrap_or_else(|| "circle".into()).as_str() {
+                "box" | "rect" | "rectangle" | "highlight" => AnnotateKind::Box,
+                "arrow" => AnnotateKind::Arrow,
+                "draw" | "path" | "freehand" => AnnotateKind::Draw,
+                "spotlight" => AnnotateKind::Spotlight,
+                "text" | "label" => AnnotateKind::Text,
+                _ => AnnotateKind::Circle,
+            };
+            let mut points = Vec::new();
+            if let Some(arr) = a.get("points").and_then(|p| p.as_array()) {
+                for p in arr {
+                    if let Some(pa) = p.as_array()
+                        && pa.len() >= 2
+                            && let (Some(x), Some(y)) = (pa[0].as_f64(), pa[1].as_f64()) {
+                                points.push((x, y));
+                            }
+                }
+            }
+            if points.is_empty() {
+                points.push((req_num(&a, "x")?, req_num(&a, "y")?));
+                if let (Some(x2), Some(y2)) = (num(&a, "x2"), num(&a, "y2")) {
+                    points.push((x2, y2));
+                }
+            }
+            Action::Annotate {
+                kind,
+                points,
+                radius: num(&a, "radius"),
+                label: string(&a, "label").or_else(|| string(&a, "text")),
+                seconds: num(&a, "seconds"),
+            }
+        }
+        "clear_overlay" | "clear" => Action::ClearOverlay,
+        "set_overlay_style" => Action::SetOverlayStyle {
+            background: string(&a, "background"),
+            text: string(&a, "text"),
+            accent: string(&a, "accent"),
+        },
+        "say" | "reply" | "respond" | "message" => Action::Say {
+            text: string(&a, "text").or_else(|| string(&a, "message")).ok_or_else(|| anyhow!("missing 'text'"))?,
+        },
+        "ask_user" | "ask" => Action::AskUser {
+            question: string(&a, "question").or_else(|| string(&a, "text")).ok_or_else(|| anyhow!("missing 'question'"))?,
+        },
+        "done" | "finish" | "complete" | "task_complete" => Action::Done {
+            summary: string(&a, "summary").or_else(|| string(&a, "text")).unwrap_or_default(),
+        },
+        other => return Err(anyhow!("unknown tool '{other}'")),
+    };
+    Ok(Planned { action, sensitive, reason })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(name: &str, args: Value) -> ToolCall {
+        ToolCall { id: "1".into(), name: name.into(), args }
+    }
+
+    #[test]
+    fn parses_click_variants() {
+        let p = parse(&call("click", json!({"x": 10, "y": "20", "sensitive": true, "reason": "Send"}))).unwrap();
+        assert_eq!(p.action, Action::Click { x: 10.0, y: 20.0, button: "left".into(), clicks: 1 });
+        assert!(p.sensitive);
+        let p = parse(&call("double_click", json!({"coordinate": [5, 6]}))).unwrap();
+        assert_eq!(p.action, Action::Click { x: 5.0, y: 6.0, button: "left".into(), clicks: 2 });
+    }
+
+    #[test]
+    fn parses_keys_from_arrays() {
+        let p = parse(&call("hotkey", json!({"keys": ["cmd", "shift", "t"]}))).unwrap();
+        assert_eq!(p.action, Action::Key { combo: "cmd+shift+t".into() });
+    }
+
+    #[test]
+    fn parses_annotations() {
+        let p = parse(&call("annotate", json!({"kind": "arrow", "x": 1, "y": 2, "x2": 3, "y2": 4, "label": "here"}))).unwrap();
+        match p.action {
+            Action::Annotate { kind, points, label, .. } => {
+                assert_eq!(kind, AnnotateKind::Arrow);
+                assert_eq!(points, vec![(1.0, 2.0), (3.0, 4.0)]);
+                assert_eq!(label.as_deref(), Some("here"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_and_missing() {
+        assert!(parse(&call("teleport", json!({}))).is_err());
+        assert!(parse(&call("click", json!({"x": 1}))).is_err());
+    }
+
+    #[test]
+    fn every_spec_has_object_schema() {
+        for s in specs() {
+            assert_eq!(s.parameters["type"], "object", "{}", s.name);
+        }
+    }
+}

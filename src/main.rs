@@ -1,0 +1,126 @@
+//! Open Skydive: an open-source, real-time computer-use agent.
+//!
+//! Type or talk; Open Skydive watches a live feed of your screen and operates
+//! the mouse and keyboard while you watch, with an overlay for pointing and
+//! drawing, instant takeover, review pauses before sensitive actions, and
+//! any model you like (local or hosted).
+
+mod agent;
+mod capture;
+mod config;
+mod control;
+mod demo;
+mod guard;
+mod intent;
+mod llm;
+mod shared;
+mod speech;
+mod tools;
+mod transcript;
+mod ui;
+mod usage;
+mod voice;
+mod watch;
+
+use std::sync::Arc;
+
+const HELP: &str = "\
+Open Skydive: turns words into actions on your computer.
+
+USAGE:
+    open-skydive [OPTIONS]
+
+OPTIONS:
+    --task <TEXT>     Start working on TEXT right away
+    --demo            Show the interface with a scripted session (no model needed)
+    --chat, --no-chat Open the chat window at launch, or don't (default: [behavior] open_chat_on_launch)
+    --config-path     Print the config file location and exit
+    --print-config    Print the effective config and exit
+    --export-icon <PNG>  Write the 1024px app icon (used by the bundle script)
+    -h, --help        Show this help
+    -V, --version     Show the version
+
+ENVIRONMENT:
+    OPEN_SKYDIVE_BASE_URL, OPEN_SKYDIVE_MODEL, OPEN_SKYDIVE_API_KEY, OPEN_SKYDIVE_PROVIDER
+                      Override the [model] section
+    OPEN_SKYDIVE_CONFIG_DIR, OPEN_SKYDIVE_DATA_DIR
+                      Override where config and data live
+    RUST_LOG          Log level (e.g. RUST_LOG=open_skydive=debug)
+";
+
+fn main() -> anyhow::Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("open_skydive=info"))
+        .init();
+
+    let mut args = std::env::args().skip(1);
+    let mut task: Option<String> = None;
+    let mut demo = false;
+    let mut chat_flag: Option<bool> = None;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("open-skydive {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--config-path" => {
+                println!("{}", config::Config::path().display());
+                return Ok(());
+            }
+            "--print-config" => {
+                let cfg = config::Config::load()?;
+                println!("{}", toml::to_string_pretty(&cfg)?);
+                return Ok(());
+            }
+            "--task" => task = args.next(),
+            "--demo" => demo = true,
+            "--chat" => chat_flag = Some(true),
+            "--no-chat" => chat_flag = Some(false),
+            "--export-icon" => {
+                let path = args.next().unwrap_or_else(|| "icon.png".into());
+                let icon = ui::icons::app_icon(1024);
+                image::RgbaImage::from_raw(icon.width, icon.height, icon.rgba)
+                    .ok_or_else(|| anyhow::anyhow!("icon size"))?
+                    .save(&path)?;
+                println!("{path}");
+                return Ok(());
+            }
+            other => anyhow::bail!("unknown argument {other:?} (see --help)"),
+        }
+    }
+
+    let cfg = config::Config::load()?;
+    log::info!(
+        "model: {} at {} ({:?}, vision={}, tools={:?})",
+        cfg.model.name,
+        cfg.model.base_url,
+        cfg.model.provider,
+        cfg.model.vision,
+        cfg.model.tool_protocol
+    );
+    let open_chat = chat_flag.unwrap_or(cfg.behavior.open_chat_on_launch && task.is_none() && !demo);
+    let shared = shared::Shared::new(cfg);
+    let usage = Arc::new(usage::Usage::load());
+    if !demo && !capture::LiveFeed::screen_access(true) {
+        shared.notice(
+            "Screen Recording is off for Open Skydive. Turn it on in System Settings → \
+             Privacy & Security → Screen Recording, then reopen the app.",
+        );
+    }
+    let feed = capture::LiveFeed::start(shared.clone());
+    watch::start(shared.clone());
+    let agent = agent::spawn(shared.clone(), feed.clone(), usage.clone());
+    if let Some(t) = task {
+        let _ = agent.send(agent::AgentCmd::Message(t));
+    }
+    if demo {
+        let s = ui::primary_screen_size();
+        demo::start(shared.clone(), (s.x, s.y));
+    }
+
+    ui::run(shared, agent, feed, usage, open_chat).map_err(|e| anyhow::anyhow!("ui: {e}"))?;
+    Ok(())
+}

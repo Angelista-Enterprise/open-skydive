@@ -1,0 +1,271 @@
+//! State shared between the UI thread, the agent thread, the input watcher
+//! and the voice pipeline.
+
+use crate::config::Config;
+use parking_lot::{Mutex, RwLock};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// What the agent is doing right now. Drives the status orb, the bar text
+/// and the overlay.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Status {
+    Idle,
+    /// Recording the microphone.
+    Listening,
+    /// Waiting for the model.
+    Thinking,
+    /// Executing an action; the text describes it ("Clicking Save").
+    Acting(String),
+    /// Waiting for the user to review a sensitive action.
+    Review(Review),
+    /// The user moved the mouse; the agent yields until resumed.
+    Paused,
+}
+
+impl Status {
+    pub fn is_active(&self) -> bool {
+        !matches!(self, Status::Idle | Status::Listening)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Review {
+    pub description: String,
+    pub reason: String,
+    pub started: Instant,
+    pub duration: Duration,
+}
+
+impl Review {
+    pub fn remaining(&self) -> Duration {
+        self.duration.saturating_sub(self.started.elapsed())
+    }
+    pub fn progress(&self) -> f32 {
+        if self.duration.is_zero() {
+            return 1.0;
+        }
+        (self.started.elapsed().as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedKind {
+    User,
+    Assistant,
+    /// The model's short note about what it sees / is about to do.
+    Thought,
+    Action,
+    System,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct FeedItem {
+    pub kind: FeedKind,
+    pub text: String,
+    pub at: Instant,
+}
+
+/// Things drawn on the transparent overlay above the screen.
+/// Coordinates are screen points (top-left origin of the main display).
+#[derive(Debug, Clone)]
+pub enum Mark {
+    Circle { x: f32, y: f32, r: f32 },
+    Box { x: f32, y: f32, w: f32, h: f32 },
+    Arrow { x1: f32, y1: f32, x2: f32, y2: f32 },
+    /// Freehand drawing.
+    Path { points: Vec<(f32, f32)> },
+    /// Dims the screen except for this rectangle.
+    Spotlight { x: f32, y: f32, w: f32, h: f32 },
+    Text { x: f32, y: f32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct Annotation {
+    pub mark: Mark,
+    pub label: Option<String>,
+    pub created: Instant,
+    pub ttl: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct Caption {
+    pub text: String,
+    pub created: Instant,
+    pub ttl: Duration,
+}
+
+/// A click ripple at a point, for visual feedback.
+#[derive(Debug, Clone, Copy)]
+pub struct Ripple {
+    pub x: f32,
+    pub y: f32,
+    pub created: Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct UiState {
+    pub feed: VecDeque<FeedItem>,
+    pub annotations: Vec<Annotation>,
+    pub captions: Vec<Caption>,
+    pub ripples: Vec<Ripple>,
+    /// Partial transcript while listening.
+    pub live_transcript: String,
+    /// Microphone levels for the waveform, newest last.
+    pub mic_levels: VecDeque<f32>,
+    /// Last weekly usage figure, for the settings panel.
+    pub usage_hours_this_week: f32,
+    /// Set by the watcher when the hotkey fires; consumed by the UI.
+    pub hotkey_fired: bool,
+    /// Missing permissions etc. shown once in the bar.
+    pub notices: Vec<String>,
+    /// The transcript file of the open conversation (once it has one).
+    pub session_path: Option<std::path::PathBuf>,
+    /// The chat window asks the bar (which owns the microphone) to toggle it.
+    pub mic_toggle: bool,
+    /// The microphone is on (mirrored by the bar for the chat window).
+    pub listening: bool,
+}
+
+pub struct Shared {
+    pub status: Mutex<Status>,
+    pub ui: Mutex<UiState>,
+    pub config: RwLock<Config>,
+    /// The agent has a task it is working on (even while paused).
+    pub running: AtomicBool,
+    /// Stop requested (stop button, double Escape, hotkey).
+    pub stop: AtomicBool,
+    /// The user took the mouse.
+    pub takeover: AtomicBool,
+    /// A chat-only reply (no computer use) is streaming.
+    pub chatting: AtomicBool,
+    /// Voice phrases go to chat mode (started from the chat window with
+    /// "Use computer" off) instead of the agent.
+    pub voice_to_chat: AtomicBool,
+    /// The pause came from a spoken/typed "wait", not from the mouse.
+    pub voice_paused: AtomicBool,
+    /// The agent is driving the mouse/keyboard right now; the watcher
+    /// ignores input during this window.
+    pub agent_busy: AtomicBool,
+    /// The agent has used the mouse/keyboard in this task (reset by the
+    /// watcher when the task ends).
+    pub agent_acted: AtomicBool,
+    /// Where the agent last put the cursor (screen points).
+    pub agent_x: AtomicI32,
+    pub agent_y: AtomicI32,
+    /// Whether the agent cursor glyph should be drawn.
+    pub agent_cursor_visible: AtomicBool,
+    pub egui_ctx: Mutex<Option<egui::Context>>,
+    /// `--demo`: scripted UI, the watcher must not treat it as a session.
+    pub demo: AtomicBool,
+}
+
+const FEED_LIMIT: usize = 200;
+
+impl Shared {
+    pub fn new(config: Config) -> Arc<Self> {
+        Arc::new(Self {
+            status: Mutex::new(Status::Idle),
+            ui: Mutex::new(UiState::default()),
+            config: RwLock::new(config),
+            running: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            takeover: AtomicBool::new(false),
+            chatting: AtomicBool::new(false),
+            voice_to_chat: AtomicBool::new(false),
+            voice_paused: AtomicBool::new(false),
+            agent_busy: AtomicBool::new(false),
+            agent_acted: AtomicBool::new(false),
+            agent_x: AtomicI32::new(0),
+            agent_y: AtomicI32::new(0),
+            agent_cursor_visible: AtomicBool::new(false),
+            egui_ctx: Mutex::new(None),
+            demo: AtomicBool::new(false),
+        })
+    }
+
+    pub fn repaint(&self) {
+        if let Some(ctx) = self.egui_ctx.lock().as_ref() {
+            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::from_hash_of(crate::ui::chat::VIEWPORT));
+        }
+    }
+
+    pub fn set_status(&self, s: Status) {
+        *self.status.lock() = s;
+        self.repaint();
+    }
+
+    pub fn status(&self) -> Status {
+        self.status.lock().clone()
+    }
+
+    pub fn push_feed(&self, kind: FeedKind, text: impl Into<String>) {
+        let text = text.into();
+        if text.trim().is_empty() {
+            return;
+        }
+        let mut ui = self.ui.lock();
+        ui.feed.push_back(FeedItem {
+            kind,
+            text,
+            at: Instant::now(),
+        });
+        while ui.feed.len() > FEED_LIMIT {
+            ui.feed.pop_front();
+        }
+        drop(ui);
+        self.repaint();
+    }
+
+    /// Append streamed text to the last item if it has the same kind and is
+    /// recent, otherwise start a new item.
+    pub fn stream_feed(&self, kind: FeedKind, delta: &str) {
+        let mut ui = self.ui.lock();
+        match ui.feed.back_mut() {
+            Some(last) if last.kind == kind && last.at.elapsed() < Duration::from_secs(30) => {
+                last.text.push_str(delta);
+            }
+            _ => ui.feed.push_back(FeedItem {
+                kind,
+                text: delta.trim_start().to_string(),
+                at: Instant::now(),
+            }),
+        }
+        drop(ui);
+        self.repaint();
+    }
+
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.repaint();
+    }
+
+    pub fn stop_requested(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    pub fn set_agent_pos(&self, x: i32, y: i32) {
+        self.agent_x.store(x, Ordering::SeqCst);
+        self.agent_y.store(y, Ordering::SeqCst);
+    }
+
+    pub fn agent_pos(&self) -> (i32, i32) {
+        (
+            self.agent_x.load(Ordering::SeqCst),
+            self.agent_y.load(Ordering::SeqCst),
+        )
+    }
+
+    pub fn notice(&self, text: impl Into<String>) {
+        let text = text.into();
+        log::warn!("{text}");
+        let mut ui = self.ui.lock();
+        if !ui.notices.contains(&text) {
+            ui.notices.push(text);
+        }
+    }
+}
