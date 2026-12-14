@@ -2,6 +2,7 @@
 //! calls into typed [`Action`]s.
 
 use crate::llm::{ToolCall, ToolSpec};
+use crate::reflex::{ReflexAction, ReflexSpec};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
@@ -39,6 +40,8 @@ pub enum Action {
     Say { text: String },
     Done { summary: String },
     AskUser { question: String },
+    /// Hand a fast perception→action loop to local code (see `reflex`).
+    Reflex(ReflexSpec),
 }
 
 /// An action plus the model's own judgement of whether it needs review.
@@ -80,6 +83,7 @@ impl Action {
             Action::Say { .. } => "Replying".into(),
             Action::Done { .. } => "Done".into(),
             Action::AskUser { .. } => "Asking you".into(),
+            Action::Reflex(spec) => spec.describe(),
         }
     }
 
@@ -96,7 +100,7 @@ impl Action {
                 | Action::Key { .. }
                 | Action::OpenApp { .. }
                 | Action::OpenUrl { .. }
-        )
+        ) || matches!(self, Action::Reflex(s) if s.action != ReflexAction::Move)
     }
 }
 
@@ -214,6 +218,20 @@ pub fn specs() -> Vec<ToolSpec> {
             parameters: json!({"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}),
         },
         ToolSpec {
+            name: "reflex",
+            description: "Hand a fast, repetitive visual reaction to a local reflex loop that watches the live screen at up to 120 fps and acts within milliseconds (no model round trip): it finds blobs of the target colour, acts on each new one once (newest first), and returns a summary (hits, avg reaction ms) when it ends. Use for games, 'click X whenever it appears', or waiting for a button to appear and clicking it. Blocks until it finishes; the user can stop or take over at any time.",
+            parameters: json!({"type": "object", "properties": {
+                "target": {"type": "string", "description": "Colour to react to, hex like #4f9cff (read it off the frames)"},
+                "tolerance": {"type": "integer", "description": "Max difference per RGB channel, 0-255 (default 40)"},
+                "region": {"type": "array", "items": {"type": "number"}, "description": "[x, y, width, height] area to watch, in the same coordinates as click; omit for the whole screen. Smaller is faster and avoids look-alikes."},
+                "min_size": {"type": "number", "description": "Ignore blobs narrower or shorter than this many screen points (default 6)"},
+                "action": {"type": "string", "enum": ["click", "double_click", "move"], "description": "What to do with each target (default click)"},
+                "seconds": {"type": "number", "description": "Maximum run time, up to 120 (default 30)"},
+                "max_hits": {"type": "integer", "description": "Stop after acting on this many targets"},
+                "stop_when_absent_seconds": {"type": "number", "description": "Stop once no target has been visible for this long (e.g. 1 for 'click the button when it appears')"}
+            }, "required": ["target"]}),
+        },
+        ToolSpec {
             name: "done",
             description: "The task is complete. Give a one-sentence summary.",
             parameters: json!({"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}),
@@ -260,6 +278,49 @@ fn normalise_args(args: &Value) -> Value {
             }
     }
     a
+}
+
+/// Arguments of the `reflex` tool. The region stays in model coordinates;
+/// the agent maps it to the screen.
+fn parse_reflex(a: &Value) -> Result<ReflexSpec> {
+    let colour = string(a, "target")
+        .or_else(|| string(a, "color"))
+        .or_else(|| string(a, "colour"))
+        .ok_or_else(|| anyhow!("missing string 'target' (hex colour like #4f9cff)"))?;
+    let target = crate::reflex::parse_hex(&colour)
+        .ok_or_else(|| anyhow!("'target' must be a hex colour like #4f9cff, got {colour:?}"))?;
+    let region = match a.get("region") {
+        Some(Value::Array(v)) if v.len() >= 4 => {
+            let n: Vec<f64> = v.iter().take(4).filter_map(|x| x.as_f64()).collect();
+            if n.len() < 4 || n[2] <= 0.0 || n[3] <= 0.0 {
+                return Err(anyhow!("'region' must be [x, y, width, height] with positive size"));
+            }
+            Some((n[0], n[1], n[2], n[3]))
+        }
+        Some(Value::Object(_)) => {
+            let r = &a["region"];
+            let (w, h) = (req_num(r, "width").or(req_num(r, "w"))?, req_num(r, "height").or(req_num(r, "h"))?);
+            if w <= 0.0 || h <= 0.0 {
+                return Err(anyhow!("'region' must have a positive width and height"));
+            }
+            Some((req_num(r, "x")?, req_num(r, "y")?, w, h))
+        }
+        None | Some(Value::Null) => None,
+        Some(_) => return Err(anyhow!("'region' must be [x, y, width, height]")),
+    };
+    let action_name = string(a, "action").unwrap_or_else(|| "click".into());
+    let action = ReflexAction::parse(&action_name)
+        .ok_or_else(|| anyhow!("'action' must be click, double_click or move, got {action_name:?}"))?;
+    Ok(ReflexSpec {
+        target,
+        tolerance: num(a, "tolerance").unwrap_or(40.0).clamp(0.0, 255.0) as u8,
+        region,
+        min_size: num(a, "min_size").unwrap_or(6.0).clamp(1.0, 2000.0).round() as u32,
+        action,
+        seconds: num(a, "seconds").unwrap_or(30.0).clamp(0.1, crate::reflex::MAX_SECONDS),
+        max_hits: num(a, "max_hits").filter(|n| *n >= 1.0).map(|n| n.round() as u32),
+        stop_when_absent_seconds: num(a, "stop_when_absent_seconds").filter(|s| *s > 0.0),
+    })
 }
 
 pub fn parse(call: &ToolCall) -> Result<Planned> {
@@ -356,6 +417,7 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
         "ask_user" | "ask" => Action::AskUser {
             question: string(&a, "question").or_else(|| string(&a, "text")).ok_or_else(|| anyhow!("missing 'question'"))?,
         },
+        "reflex" | "react" | "auto_click" | "watch_and_click" => Action::Reflex(parse_reflex(&a)?),
         "done" | "finish" | "complete" | "task_complete" => Action::Done {
             summary: string(&a, "summary").or_else(|| string(&a, "text")).unwrap_or_default(),
         },
@@ -404,6 +466,49 @@ mod tests {
     fn rejects_unknown_and_missing() {
         assert!(parse(&call("teleport", json!({}))).is_err());
         assert!(parse(&call("click", json!({"x": 1}))).is_err());
+    }
+
+    #[test]
+    fn parses_reflex() {
+        let spec = ReflexSpec {
+            target: [0x4f, 0x9c, 0xff],
+            tolerance: 30,
+            region: None,
+            min_size: 8,
+            action: ReflexAction::DoubleClick,
+            seconds: crate::reflex::MAX_SECONDS,
+            max_hits: Some(5),
+            stop_when_absent_seconds: Some(1.5),
+        };
+        // Non-numbers in the region array are rejected.
+        assert!(parse(&call("reflex", json!({"target": "#4f9cff", "region": [10, 20, 300, "200"]}))).is_err());
+        let p = parse(&call(
+            "reflex",
+            json!({"target": "#4F9CFF", "tolerance": 30, "region": [10, 20, 300, 200], "min_size": 8,
+                   "action": "double_click", "seconds": 500, "max_hits": 5, "stop_when_absent_seconds": 1.5}),
+        ))
+        .unwrap();
+        assert_eq!(p.action, Action::Reflex(ReflexSpec { region: Some((10.0, 20.0, 300.0, 200.0)), ..spec }));
+        assert!(p.action.is_input());
+
+        // Defaults; object regions; move is not click-sensitive input.
+        let p = parse(&call("reflex", json!({"color": "4af", "action": "move", "region": {"x": 1, "y": 2, "w": 3, "h": 4}}))).unwrap();
+        match &p.action {
+            Action::Reflex(s) => {
+                assert_eq!(s.target, [0x44, 0xaa, 0xff]);
+                assert_eq!((s.tolerance, s.min_size, s.seconds), (40, 6, 30.0));
+                assert_eq!(s.region, Some((1.0, 2.0, 3.0, 4.0)));
+                assert_eq!((s.max_hits, s.stop_when_absent_seconds), (None, None));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!p.action.is_input());
+        assert!(p.action.describe().starts_with("Reflex: move to #44aaff"));
+
+        assert!(parse(&call("reflex", json!({}))).is_err());
+        assert!(parse(&call("reflex", json!({"target": "blue"}))).is_err());
+        assert!(parse(&call("reflex", json!({"target": "#fff", "action": "drag"}))).is_err());
+        assert!(parse(&call("reflex", json!({"target": "#fff", "region": [0, 0, 0, 10]}))).is_err());
     }
 
     #[test]

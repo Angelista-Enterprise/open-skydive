@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Receives microphone audio (samples, rate) as it is recorded.
+pub type MicTap = crossbeam_channel::Sender<(Vec<f32>, u32)>;
+
 /// What the agent is doing right now. Drives the status orb, the bar text
 /// and the overlay.
 #[derive(Debug, Clone, PartialEq)]
@@ -114,6 +117,8 @@ pub struct UiState {
     pub ripples: Vec<Ripple>,
     /// Partial transcript while listening.
     pub live_transcript: String,
+    /// Words being recognised right now (live, before the phrase ends).
+    pub live_partial: String,
     /// Microphone levels for the waveform, newest last.
     pub mic_levels: VecDeque<f32>,
     /// Last weekly usage figure, for the settings panel.
@@ -153,6 +158,18 @@ pub struct Shared {
     /// The agent has used the mouse/keyboard in this task (reset by the
     /// watcher when the task ends).
     pub agent_acted: AtomicBool,
+    /// The microphone hears the user mid-phrase right now.
+    pub user_speaking: AtomicBool,
+    /// Phrases cut from the microphone and not yet transcribed and sent.
+    pub phrases_in_flight: std::sync::atomic::AtomicU32,
+    /// When the last computer-use task ended: follow-up speech right after
+    /// it ("and then open LinkedIn") continues it.
+    pub last_task_end: Mutex<Option<std::time::Instant>>,
+    /// Raw microphone audio for a realtime model session (audio goes
+    /// straight to the model). Never stored.
+    pub mic_tap: Mutex<Option<MicTap>>,
+    /// A live realtime-model session is running.
+    pub live: AtomicBool,
     /// Where the agent last put the cursor (screen points).
     pub agent_x: AtomicI32,
     pub agent_y: AtomicI32,
@@ -179,6 +196,11 @@ impl Shared {
             voice_paused: AtomicBool::new(false),
             agent_busy: AtomicBool::new(false),
             agent_acted: AtomicBool::new(false),
+            user_speaking: AtomicBool::new(false),
+            phrases_in_flight: std::sync::atomic::AtomicU32::new(0),
+            last_task_end: Mutex::new(None),
+            mic_tap: Mutex::new(None),
+            live: AtomicBool::new(false),
             agent_x: AtomicI32::new(0),
             agent_y: AtomicI32::new(0),
             agent_cursor_visible: AtomicBool::new(false),
@@ -246,6 +268,11 @@ impl Shared {
 
     pub fn stop_requested(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+
+    /// A computer-use task ended within `secs` seconds.
+    pub fn task_ended_within(&self, secs: f32) -> bool {
+        self.last_task_end.lock().is_some_and(|t| t.elapsed().as_secs_f32() < secs)
     }
 
     pub fn set_agent_pos(&self, x: i32, y: i32) {

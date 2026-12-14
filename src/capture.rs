@@ -427,9 +427,190 @@ pub fn encode_frame(img: &RgbaImage, max_width: u32, quality: u8) -> Frame {
     }
 }
 
+// ----------------------------------------------------------------------
+// Fast raw frames for the reflex engine
+// ----------------------------------------------------------------------
+
+/// One raw RGBA frame for the reflex engine. Never JPEG-encoded, never
+/// stored: it lives only until the next frame replaces it.
+pub struct RawFrame {
+    /// Tightly packed RGBA, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// Screen point (main display, top-left origin) of the frame's top-left pixel.
+    pub origin: (f64, f64),
+    /// Frame pixels per screen point (1.0 for logical-size frames, 2.0 for
+    /// native frames on a Retina display).
+    pub scale: f64,
+    /// When this process received the frame.
+    pub at: Instant,
+}
+
+enum FastSource {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    Video {
+        recorder: xcap::VideoRecorder,
+        rx: xcap::FrameReceiver,
+        pool: xcap::FrameBufferPool,
+    },
+    Poll {
+        monitor: xcap::Monitor,
+        period: Duration,
+        last: Mutex<Option<Instant>>,
+    },
+}
+
+/// A dedicated high-frame-rate capture of (part of) the main display,
+/// separate from the [`LiveFeed`] the model sees: no scaling, no JPEG, no
+/// history, just the newest raw frame as soon as the compositor has it.
+/// Open Skydive's own windows (bar, overlay, ripples) are excluded and the
+/// cursor is not drawn, so neither can hide or fake a target.
+pub struct FastStream {
+    source: FastSource,
+    /// Captured rectangle in screen points: x, y, width, height.
+    region: (u32, u32, u32, u32),
+}
+
+impl FastStream {
+    /// Open a stream of `region` (screen points; `None` = whole main display)
+    /// at up to `fps` frames per second.
+    pub fn open(region: Option<(i32, i32, i32, i32)>, fps: u32) -> anyhow::Result<Self> {
+        let monitor = LiveFeed::primary_monitor()?;
+        let (mw, mh) = (monitor.width()?.max(1), monitor.height()?.max(1));
+        let region = clamp_region(region, mw, mh)
+            .ok_or_else(|| anyhow::anyhow!("the reflex region is outside the screen"))?;
+        let fps = fps.clamp(1, 240);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            use xcap::{CaptureRegion, OutputSize, VideoRecorderOptions};
+            let pool = xcap::FrameBufferPool::new(4);
+            let mut opts = VideoRecorderOptions::default()
+                .fps(fps)
+                .captures_cursor(false)
+                .excludes_own_windows(true)
+                .output_size(OutputSize::Logical)
+                .channel_capacity(1)
+                .buffer_pool(pool.clone());
+            if region != (0, 0, mw, mh) {
+                opts = opts.region(CaptureRegion {
+                    x: region.0,
+                    y: region.1,
+                    width: region.2,
+                    height: region.3,
+                });
+            }
+            match monitor.video_recorder_with_options(opts) {
+                Ok((recorder, rx)) => {
+                    recorder.start()?;
+                    return Ok(Self { source: FastSource::Video { recorder, rx, pool }, region });
+                }
+                Err(e) => log::warn!("fast stream: video recorder unavailable ({e}); polling"),
+            }
+        }
+        Ok(Self {
+            source: FastSource::Poll {
+                monitor,
+                period: Duration::from_micros(1_000_000 / fps as u64),
+                last: Mutex::new(None),
+            },
+            region,
+        })
+    }
+
+    /// The captured rectangle in screen points (x, y, width, height).
+    pub fn region(&self) -> (u32, u32, u32, u32) {
+        self.region
+    }
+
+    /// The next frame, or `None` if nothing new arrived within `timeout`
+    /// (ScreenCaptureKit only sends frames when the screen changes).
+    pub fn next(&self, timeout: Duration) -> anyhow::Result<Option<RawFrame>> {
+        let (rx, ry, rw, rh) = self.region;
+        match &self.source {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            FastSource::Video { rx: frames, .. } => match frames.recv_timeout(timeout) {
+                Ok(f) => {
+                    if f.hdr.is_some() || f.raw.len() < (f.width * f.height * 4) as usize {
+                        return Ok(None);
+                    }
+                    Ok(Some(RawFrame {
+                        scale: f.width as f64 / rw.max(1) as f64,
+                        rgba: f.raw,
+                        width: f.width,
+                        height: f.height,
+                        origin: (rx as f64, ry as f64),
+                        at: Instant::now(),
+                    }))
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    anyhow::bail!("screen capture stopped")
+                }
+            },
+            FastSource::Poll { monitor, period, last } => {
+                let mut last = last.lock();
+                if let Some(rest) = last.and_then(|t| (t + *period).checked_duration_since(Instant::now())) {
+                    std::thread::sleep(rest.min(timeout));
+                }
+                *last = Some(Instant::now());
+                let img = monitor.capture_region(rx, ry, rw, rh)?;
+                let (width, height) = img.dimensions();
+                Ok(Some(RawFrame {
+                    scale: width as f64 / rw.max(1) as f64,
+                    rgba: img.into_raw(),
+                    width,
+                    height,
+                    origin: (rx as f64, ry as f64),
+                    at: Instant::now(),
+                }))
+            }
+        }
+    }
+
+    /// Hand a frame's buffer back for reuse (saves a large allocation per frame).
+    pub fn recycle(&self, frame: RawFrame) {
+        match &self.source {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            FastSource::Video { pool, .. } => pool.recycle(frame.rgba),
+            FastSource::Poll { .. } => drop(frame),
+        }
+    }
+}
+
+impl Drop for FastStream {
+    fn drop(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let FastSource::Video { recorder, .. } = &self.source {
+            let _ = recorder.stop();
+        }
+    }
+}
+
+/// Clamp a screen-point rectangle (x, y, w, h) to a `mw` x `mh` display.
+/// `None` means the whole display; an empty intersection gives `None`.
+pub fn clamp_region(region: Option<(i32, i32, i32, i32)>, mw: u32, mh: u32) -> Option<(u32, u32, u32, u32)> {
+    let Some((x, y, w, h)) = region else {
+        return Some((0, 0, mw, mh));
+    };
+    let x0 = x.clamp(0, mw as i32);
+    let y0 = y.clamp(0, mh as i32);
+    let x1 = x.saturating_add(w).clamp(0, mw as i32);
+    let y1 = y.saturating_add(h).clamp(0, mh as i32);
+    (x1 > x0 && y1 > y0).then(|| (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamps_fast_regions() {
+        assert_eq!(clamp_region(None, 100, 50), Some((0, 0, 100, 50)));
+        assert_eq!(clamp_region(Some((10, 10, 20, 20)), 100, 50), Some((10, 10, 20, 20)));
+        assert_eq!(clamp_region(Some((-5, 40, 20, 20)), 100, 50), Some((0, 40, 15, 10)));
+        assert_eq!(clamp_region(Some((200, 0, 20, 20)), 100, 50), None);
+    }
 
     fn solid(w: u32, h: u32, v: u8) -> RgbaImage {
         RgbaImage::from_pixel(w, h, image::Rgba([v, v, v, 255]))

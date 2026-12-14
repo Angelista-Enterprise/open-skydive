@@ -155,9 +155,31 @@ pub struct VoiceConfig {
     pub pause_seconds: f32,
     /// Microphone level (RMS, 0..1) below which audio counts as silence.
     pub silence_threshold: f32,
-    /// Read replies out loud (macOS `say`, Linux `espeak`, Windows SAPI).
+    /// Read replies out loud.
     pub speak_replies: bool,
+    /// Voice name. With the system engine, empty picks the best installed
+    /// voice (macOS Premium/Enhanced voices sound natural; add them in
+    /// System Settings → Accessibility → Spoken Content → System voice →
+    /// Manage Voices). With the API engine, e.g. "alloy" or "nova".
     pub tts_voice: Option<String>,
+    /// Who speaks: `system` (macOS `say`, Linux `espeak`, Windows SAPI) or
+    /// `api`, an OpenAI-compatible `/audio/speech` server (OpenAI,
+    /// Kokoro-FastAPI, LocalAI, ...).
+    #[serde(default = "system_engine")]
+    pub tts_engine: SpeechEngine,
+    /// Server for the API engine; defaults to `base_url`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts_base_url: Option<String>,
+    pub tts_model: String,
+    /// Key for the API engine; defaults to the transcription key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts_api_key_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts_api_key_file: Option<String>,
+}
+
+fn system_engine() -> SpeechEngine {
+    SpeechEngine::System
 }
 
 impl Default for VoiceConfig {
@@ -176,6 +198,11 @@ impl Default for VoiceConfig {
             silence_threshold: 0.012,
             speak_replies: true,
             tts_voice: None,
+            tts_engine: SpeechEngine::System,
+            tts_base_url: None,
+            tts_model: "gpt-4o-mini-tts".into(),
+            tts_api_key_env: None,
+            tts_api_key_file: None,
         }
     }
 }
@@ -183,6 +210,15 @@ impl Default for VoiceConfig {
 impl VoiceConfig {
     pub fn api_key(&self) -> Option<String> {
         key_from(&self.api_key, &self.api_key_env, &self.api_key_file)
+    }
+
+    /// Key for the text-to-speech server.
+    pub fn tts_api_key(&self) -> Option<String> {
+        if self.tts_api_key_env.is_some() || self.tts_api_key_file.is_some() {
+            let env = self.tts_api_key_env.clone().unwrap_or_default();
+            return key_from(&None, &env, &self.tts_api_key_file);
+        }
+        self.api_key()
     }
 }
 
@@ -265,6 +301,9 @@ pub struct BehaviorConfig {
     pub hotkey: String,
     /// Open the chat window when the app starts (the bar is always there).
     pub open_chat_on_launch: bool,
+    /// Show a small floating orb with a status pill instead of the full bar;
+    /// clicking the orb (or the hotkey) opens the bar for typing.
+    pub compact: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -276,6 +315,7 @@ impl Default for BehaviorConfig {
             max_turns: 200,
             hotkey: "cmd+shift+space".into(),
             open_chat_on_launch: true,
+            compact: true,
         }
     }
 }
@@ -343,6 +383,124 @@ pub struct Config {
     pub overlay: OverlayConfig,
     pub usage: UsageConfig,
     pub privacy: PrivacyConfig,
+    pub skills: SkillsConfig,
+    pub mcp: McpConfig,
+    /// Live streaming session (microphone audio and screen frames go straight
+    /// into the model; it answers with speech).
+    pub realtime: RealtimeConfig,
+}
+
+/// Which realtime (speech-to-speech) API to stream to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RealtimeProvider {
+    /// Google Gemini Live API (`BidiGenerateContent` WebSocket).
+    #[default]
+    Gemini,
+    /// OpenAI Realtime API.
+    OpenAi,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RealtimeConfig {
+    pub enabled: bool,
+    pub provider: RealtimeProvider,
+    /// Model id; defaults per provider (see `crate::realtime`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Environment variable with the key; defaults to `GEMINI_API_KEY` or
+    /// `OPENAI_API_KEY` by provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_file: Option<String>,
+    /// Voice name (Gemini e.g. "Kore", OpenAI e.g. "marin").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    /// Screen frames per second sent to the model (providers cap this).
+    pub frames_per_second: f32,
+}
+
+impl Default for RealtimeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: RealtimeProvider::Gemini,
+            model: None,
+            api_key_env: None,
+            api_key_file: None,
+            voice: None,
+            frames_per_second: 1.0,
+        }
+    }
+}
+
+impl RealtimeConfig {
+    pub fn api_key(&self) -> Option<String> {
+        let env = self.api_key_env.clone().unwrap_or_else(|| {
+            match self.provider {
+                RealtimeProvider::Gemini => "GEMINI_API_KEY",
+                RealtimeProvider::OpenAi => "OPENAI_API_KEY",
+            }
+            .to_string()
+        });
+        key_from(&None, &env, &self.api_key_file)
+    }
+}
+
+/// Skills: folders with a SKILL.md in `<config dir>/skills`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillsConfig {
+    pub enabled: bool,
+    /// Skill names turned off.
+    pub disabled: Vec<String>,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self { enabled: true, disabled: Vec::new() }
+    }
+}
+
+/// Model Context Protocol servers whose tools the agent can use.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    pub servers: Vec<McpServerConfig>,
+}
+
+/// One MCP server: a local command (stdio) or a URL (streamable HTTP).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            command: None,
+            args: Vec::new(),
+            env: Default::default(),
+            url: None,
+            headers: Default::default(),
+        }
+    }
 }
 
 impl Config {

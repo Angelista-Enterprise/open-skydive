@@ -1,0 +1,240 @@
+//! Live sessions with a realtime model: the screen streams to the model as
+//! video and the microphone as audio, continuously, while the model talks
+//! and acts. Tool calls run through the same executor (and the same review
+//! and safety checks) as the turn-based agent. Audio and frames stay in
+//! memory and are never stored.
+
+use super::{After, Agent};
+use crate::config::{CoordinateSpace, RealtimeProvider};
+use crate::control::Controller;
+use crate::realtime::player::Player;
+use crate::realtime::{self, Input, Output};
+use crate::shared::{Caption, FeedKind, Status};
+use crossbeam_channel::{select, tick};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+impl Agent {
+    pub(super) fn live(&mut self) {
+        let cfg = self.cfg();
+        let rt = cfg.realtime.clone();
+        if !crate::capture::LiveFeed::screen_access(true) {
+            self.shared.push_feed(
+                FeedKind::Error,
+                "Open Skydive can't see your screen yet. Turn it on in System Settings → Privacy & \
+                 Security → Screen Recording, then reopen Open Skydive.",
+            );
+            return;
+        }
+        if self.ctl.is_none() {
+            match Controller::new(self.shared.clone()) {
+                Ok(c) => self.ctl = Some(c),
+                Err(e) => {
+                    self.shared
+                        .push_feed(FeedKind::Error, format!("{e:#}. Grant Accessibility permission and try again."));
+                    return;
+                }
+            }
+        }
+
+        // The model sees the frames we send: point in their space.
+        self.feed.set_active(true);
+        let first = self.feed.wait_newer_than(Instant::now() - Duration::from_secs(1), Duration::from_secs(3));
+        let Some(first) = first else {
+            self.shared.push_feed(FeedKind::Error, "No screen frames for the live session.");
+            self.feed.set_active(false);
+            return;
+        };
+        self.frame_size = (first.width, first.height);
+        self.coord_space = match rt.provider {
+            RealtimeProvider::Gemini => CoordinateSpace::Normalized1000,
+            RealtimeProvider::OpenAi => CoordinateSpace::Image,
+        };
+        self.sync_extensions(&cfg);
+        let mut system = self.system_prompt(&cfg, &cfg.model, false);
+        system.push_str(LIVE_PROMPT);
+        let active_skills = crate::skills::active(&cfg.skills);
+        system.push_str(&super::extensions_prompt(&active_skills, false));
+        let mut specs = crate::tools::specs();
+        specs.extend(super::extension_specs(&active_skills));
+
+        self.shared.set_status(Status::Thinking);
+        let (tx, rx) = match realtime::connect(&rt, &system, &specs) {
+            Ok(c) => c,
+            Err(e) => {
+                self.shared.push_feed(FeedKind::Error, format!("Live session: {e:#}"));
+                self.feed.set_active(false);
+                self.shared.set_status(Status::Idle);
+                return;
+            }
+        };
+        let player = match Player::new() {
+            Ok(p) => Some(p),
+            Err(e) => {
+                self.shared.push_feed(FeedKind::Error, format!("Speaker: {e:#}"));
+                None
+            }
+        };
+        let (mic_tx, mic_rx) = crossbeam_channel::bounded::<(Vec<f32>, u32)>(256);
+        *self.shared.mic_tap.lock() = Some(mic_tx);
+        self.shared.live.store(true, Ordering::SeqCst);
+        self.shared.running.store(true, Ordering::SeqCst);
+        self.shared.agent_acted.store(false, Ordering::SeqCst);
+        self.shared.stop.store(false, Ordering::SeqCst);
+        self.usage.begin();
+        self.shared.push_feed(FeedKind::System, "Live: I can see your screen and hear you.");
+        self.shared.set_status(Status::Listening);
+
+        let fps = if rt.frames_per_second > 0.0 { rt.frames_per_second } else { 1.0 };
+        let frame_every = Duration::from_secs_f32(1.0 / fps.clamp(0.2, 4.0));
+        let mut last_frame_at = Instant::now() - Duration::from_secs(10);
+        let mut last_frame_sent = Instant::now() - Duration::from_secs(10);
+        let mut user_text = String::new();
+        let mut model_text = String::new();
+        let ticker = tick(Duration::from_millis(50));
+
+        'session: loop {
+            select! {
+                recv(mic_rx) -> m => {
+                    if let Ok((samples, rate)) = m {
+                        let _ = tx.send(Input::Audio(samples, rate));
+                    }
+                }
+                recv(rx) -> out => match out {
+                    Ok(Output::Ready) => {}
+                    Ok(Output::Audio(pcm, rate)) => {
+                        if let Some(p) = &player {
+                            p.play(&pcm, rate);
+                        }
+                    }
+                    Ok(Output::Interrupted) => {
+                        if let Some(p) = &player {
+                            p.flush();
+                        }
+                        self.shared.set_status(Status::Listening);
+                    }
+                    Ok(Output::UserTranscript { text, done }) => {
+                        if done {
+                            user_text = text;
+                        } else {
+                            user_text.push_str(&text);
+                        }
+                        self.shared.ui.lock().live_partial = user_text.clone();
+                        if done && !user_text.trim().is_empty() {
+                            let t = std::mem::take(&mut user_text);
+                            self.shared.ui.lock().live_partial.clear();
+                            self.shared.push_feed(FeedKind::User, t.trim().to_string());
+                            self.log("user", t.trim());
+                        }
+                        self.shared.repaint();
+                    }
+                    Ok(Output::ModelTranscript { text, done }) => {
+                        if done {
+                            model_text = text;
+                        } else {
+                            model_text.push_str(&text);
+                        }
+                        if done && !model_text.trim().is_empty() {
+                            let t = std::mem::take(&mut model_text);
+                            let t = t.trim().to_string();
+                            self.shared.push_feed(FeedKind::Assistant, t.clone());
+                            self.log("assistant", &t);
+                            let secs = (3.0 + t.chars().count() as f32 / 14.0).min(12.0);
+                            self.shared.ui.lock().captions.push(Caption {
+                                text: t,
+                                created: Instant::now(),
+                                ttl: Duration::from_secs_f32(secs),
+                            });
+                            self.shared.repaint();
+                        }
+                    }
+                    Ok(Output::ToolCall(call)) => {
+                        self.shared.stop.store(false, Ordering::SeqCst);
+                        let (result, after) = self.execute(&call);
+                        let output = match after {
+                            After::Finish => format!("{result} (task complete; keep listening)"),
+                            _ => result,
+                        };
+                        let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
+                        // Show the new screen right after acting.
+                        last_frame_sent = Instant::now() - frame_every;
+                        if !matches!(self.shared.status(), Status::Review(_) | Status::Paused) {
+                            self.shared.set_status(Status::Listening);
+                        }
+                    }
+                    Ok(Output::TurnComplete) => {
+                        if !matches!(self.shared.status(), Status::Review(_) | Status::Paused) {
+                            self.shared.set_status(Status::Listening);
+                        }
+                    }
+                    Ok(Output::Error(e)) => {
+                        self.shared.push_feed(FeedKind::Error, format!("Live session: {e}"));
+                    }
+                    Ok(Output::Closed) | Err(_) => break 'session,
+                },
+                recv(self.rx) -> cmd => match cmd {
+                    Ok(super::AgentCmd::Live(false)) | Ok(super::AgentCmd::NewSession) | Err(_) => break 'session,
+                    Ok(super::AgentCmd::Message(t)) | Ok(super::AgentCmd::Chat(t)) => {
+                        self.shared.push_feed(FeedKind::User, t.clone());
+                        self.log("user", &t);
+                        let _ = tx.send(Input::Text(t));
+                    }
+                    Ok(super::AgentCmd::Stop) => {
+                        // Stop what it's doing and saying; stay connected.
+                        if let Some(p) = &player {
+                            p.flush();
+                        }
+                        self.shared.push_feed(FeedKind::System, "Stopped.");
+                        self.shared.stop.store(false, Ordering::SeqCst);
+                        let _ = tx.send(Input::Text("Stop. Don't continue the previous action.".into()));
+                    }
+                    Ok(super::AgentCmd::Resume) => self.shared.takeover.store(false, Ordering::SeqCst),
+                    Ok(_) => {}
+                },
+                recv(ticker) -> _ => {
+                    crate::speech::set_live_playing(player.as_ref().is_some_and(|p| p.is_playing()));
+                    // Live video: the newest frame, at the session's rate,
+                    // only when the screen changed.
+                    if last_frame_sent.elapsed() >= frame_every
+                        && let Some(f) = self.feed.wait_newer_than(last_frame_at, Duration::ZERO)
+                        && f.at > last_frame_at
+                    {
+                        self.frame_size = (f.width, f.height);
+                        last_frame_at = f.at;
+                        last_frame_sent = Instant::now();
+                        let _ = tx.send(Input::Frame(f.jpeg.to_vec()));
+                    }
+                    if self.shared.stop_requested() {
+                        if let Some(p) = &player {
+                            p.flush();
+                        }
+                        self.shared.stop.store(false, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+
+        let _ = tx.send(Input::Close);
+        if let Some(p) = &player {
+            p.flush();
+        }
+        crate::speech::set_live_playing(false);
+        *self.shared.mic_tap.lock() = None;
+        self.shared.live.store(false, Ordering::SeqCst);
+        self.shared.running.store(false, Ordering::SeqCst);
+        self.shared.agent_cursor_visible.store(false, Ordering::SeqCst);
+        self.shared.ui.lock().live_partial.clear();
+        *self.shared.last_task_end.lock() = Some(Instant::now());
+        self.feed.set_active(false);
+        self.usage.end();
+        self.shared.ui.lock().usage_hours_this_week = self.usage.hours_this_week();
+        self.shared.push_feed(FeedKind::System, "Live session ended.");
+        self.shared.set_status(Status::Idle);
+    }
+}
+
+const LIVE_PROMPT: &str = "\n\nLIVE SESSION: You are in a live voice call. You see a continuous \
+video of the screen (the newest frame is the current state) and hear the user directly. Talk \
+like a person on a call: short, natural sentences. Act with the tools while you talk; you don't \
+need to wait for permission for ordinary steps. If the user interrupts, stop and listen. After a \
+task, say briefly what you did and keep listening; the call stays open.";

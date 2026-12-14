@@ -5,29 +5,69 @@
 //! reply can start speaking at its first sentence. `is_echo` lets the voice
 //! input drop phrases that are only the microphone hearing the speakers.
 
-use parking_lot::Mutex;
+use crate::config::{SpeechEngine, VoiceConfig};
+use parking_lot::{Condvar, Mutex};
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+/// How replies are spoken, taken from `[voice]`.
+#[derive(Clone, Debug, Default)]
+pub struct Settings {
+    pub api: Option<ApiTts>,
+    pub voice: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApiTts {
+    pub base_url: String,
+    pub model: String,
+    pub key: Option<String>,
+}
+
+impl Settings {
+    pub fn from(v: &VoiceConfig) -> Self {
+        let voice = v.tts_voice.clone().filter(|s| !s.trim().is_empty());
+        let api = (v.tts_engine == SpeechEngine::Api).then(|| ApiTts {
+            base_url: v.tts_base_url.clone().unwrap_or_else(|| v.base_url.clone()),
+            model: v.tts_model.clone(),
+            key: v.tts_api_key(),
+        });
+        Self { api, voice }
+    }
+}
+
+/// Audio being synthesised by a server, filled in by a background thread.
+type Pending = Arc<(Mutex<Option<Result<PathBuf, String>>>, Condvar)>;
+
+enum Item {
+    Text(String, Option<String>),
+    Audio(Pending),
+}
 
 struct State {
     child: Option<Child>,
-    queue: VecDeque<String>,
-    voice: Option<String>,
+    playing_file: Option<PathBuf>,
+    queue: VecDeque<Item>,
     /// Everything said recently, for echo detection.
     recent: String,
     /// When the last utterance was started or seen still playing.
     last_active: Option<Instant>,
     worker: bool,
+    /// Bumped by `stop`, so a worker waiting on synthesis drops stale audio.
+    epoch: u64,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     child: None,
+    playing_file: None,
     queue: VecDeque::new(),
-    voice: None,
     recent: String::new(),
     last_active: None,
     worker: false,
+    epoch: 0,
 });
 
 /// How long after speech ends a heard phrase may still be its echo (the
@@ -35,29 +75,41 @@ static STATE: Mutex<State> = Mutex::new(State {
 const ECHO_TAIL: Duration = Duration::from_millis(2500);
 
 /// Speak `text` now, cutting off anything playing or queued.
-pub fn speak(text: &str, voice: Option<&str>) {
+pub fn speak(text: &str, settings: &Settings) {
     stop();
-    {
-        let mut st = STATE.lock();
-        st.recent.clear();
-    }
-    queue(text, voice);
+    STATE.lock().recent.clear();
+    queue(text, settings);
 }
 
 /// Speak `text` after whatever is already playing.
-pub fn queue(text: &str, voice: Option<&str>) {
+pub fn queue(text: &str, settings: &Settings) {
     let text = speakable(text);
-    if text.trim().is_empty() {
+    let text = text.trim();
+    if text.is_empty() {
         return;
     }
+    let item = match &settings.api {
+        // Synthesise right away, in parallel with what is playing, so
+        // sentences follow each other without a gap.
+        Some(api) => {
+            let slot: Pending = Arc::new((Mutex::new(None), Condvar::new()));
+            let (s2, api, voice, t) = (slot.clone(), api.clone(), settings.voice.clone(), text.to_string());
+            let _ = std::thread::Builder::new().name("tts".into()).spawn(move || {
+                let r = synthesize(&api, voice.as_deref(), &t).map_err(|e| format!("{e:#}"));
+                *s2.0.lock() = Some(r);
+                s2.1.notify_all();
+            });
+            Item::Audio(slot)
+        }
+        None => Item::Text(text.to_string(), settings.voice.clone().or_else(best_voice)),
+    };
     let mut st = STATE.lock();
-    st.voice = voice.map(str::to_string);
     if st.recent.len() > 4000 {
         st.recent.clear();
     }
     st.recent.push(' ');
-    st.recent.push_str(&text);
-    st.queue.push_back(text);
+    st.recent.push_str(text);
+    st.queue.push_back(item);
     st.last_active = Some(Instant::now());
     if !st.worker {
         st.worker = true;
@@ -69,15 +121,29 @@ pub fn queue(text: &str, voice: Option<&str>) {
 pub fn stop() {
     let mut st = STATE.lock();
     st.queue.clear();
+    st.epoch += 1;
     if let Some(mut c) = st.child.take() {
         let _ = c.kill();
         let _ = c.wait();
         st.last_active = Some(Instant::now());
     }
+    if let Some(f) = st.playing_file.take() {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+static LIVE_PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A live session's model voice is playing (it has its own player).
+pub fn set_live_playing(on: bool) {
+    LIVE_PLAYING.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// True while something is playing or queued.
 pub fn is_speaking() -> bool {
+    if LIVE_PLAYING.load(std::sync::atomic::Ordering::SeqCst) {
+        return true;
+    }
     let st = STATE.lock();
     st.child.is_some() || !st.queue.is_empty()
 }
@@ -86,31 +152,65 @@ fn worker() {
     loop {
         let next = {
             let mut st = STATE.lock();
-            // Reap a finished utterance.
-            if let Some(c) = st.child.as_mut() {
-                match c.try_wait() {
-                    Ok(None) => {
-                        st.last_active = Some(Instant::now());
-                        None
-                    }
-                    _ => {
-                        st.child = None;
-                        st.last_active = Some(Instant::now());
-                        st.queue.pop_front().map(|t| (t, st.voice.clone()))
-                    }
-                }
+            let busy = match st.child.as_mut() {
+                Some(c) => matches!(c.try_wait(), Ok(None)),
+                None => false,
+            };
+            if busy {
+                st.last_active = Some(Instant::now());
+                None
             } else {
-                st.queue.pop_front().map(|t| (t, st.voice.clone()))
-            }
-        };
-        if let Some((text, voice)) = next {
-            match spawn(&text, voice.as_deref()) {
-                Ok(c) => {
-                    let mut st = STATE.lock();
-                    st.child = Some(c);
+                if st.child.take().is_some() {
                     st.last_active = Some(Instant::now());
                 }
-                Err(e) => log::warn!("text-to-speech unavailable: {e}"),
+                if let Some(f) = st.playing_file.take() {
+                    let _ = std::fs::remove_file(f);
+                }
+                st.queue.pop_front().map(|i| (i, st.epoch))
+            }
+        };
+        if let Some((item, epoch)) = next {
+            let started = match item {
+                Item::Text(text, voice) => spawn(&text, voice.as_deref()).map(|c| (c, None)),
+                Item::Audio(slot) => {
+                    let mut ready = slot.0.lock();
+                    while ready.is_none() {
+                        slot.1.wait_for(&mut ready, Duration::from_millis(200));
+                        if STATE.lock().epoch != epoch {
+                            break;
+                        }
+                    }
+                    match ready.take() {
+                        Some(Ok(file)) if STATE.lock().epoch == epoch => {
+                            play(&file).map(|c| (c, Some(file)))
+                        }
+                        Some(Ok(file)) => {
+                            let _ = std::fs::remove_file(file);
+                            Err(std::io::Error::other("stopped"))
+                        }
+                        Some(Err(e)) => Err(std::io::Error::other(e)),
+                        None => Err(std::io::Error::other("stopped")),
+                    }
+                }
+            };
+            match started {
+                Ok((c, file)) => {
+                    let mut st = STATE.lock();
+                    if st.epoch == epoch {
+                        st.child = Some(c);
+                        st.playing_file = file;
+                        st.last_active = Some(Instant::now());
+                    } else {
+                        let mut c = c;
+                        let _ = c.kill();
+                        let _ = c.wait();
+                        if let Some(f) = file {
+                            let _ = std::fs::remove_file(f);
+                        }
+                    }
+                }
+                Err(e) if e.to_string() == "stopped" => {}
+                Err(e) => log::warn!("text-to-speech: {e}"),
             }
         }
         let idle = {
@@ -124,8 +224,160 @@ fn worker() {
         if idle {
             return;
         }
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(30));
     }
+}
+
+/// Fetch speech audio from an OpenAI-compatible `/audio/speech` server.
+fn synthesize(api: &ApiTts, voice: Option<&str>, text: &str) -> anyhow::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    static HTTP: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    let http = HTTP.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .build()
+            .unwrap_or_default()
+    });
+    let format = if cfg!(target_os = "macos") { "mp3" } else { "wav" };
+    let url = format!("{}/audio/speech", api.base_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "model": api.model,
+        "input": text,
+        "voice": voice.unwrap_or("alloy"),
+        "response_format": format,
+    });
+    let mut req = http.post(&url).json(&body);
+    if let Some(k) = &api.key {
+        req = req.bearer_auth(k);
+    }
+    let resp = req.send()?;
+    let status = resp.status();
+    if !status.is_success() {
+        let msg = resp.text().unwrap_or_default();
+        anyhow::bail!("speech server {status}: {}", msg.chars().take(200).collect::<String>());
+    }
+    let bytes = resp.bytes()?;
+    let path = std::env::temp_dir().join(format!(
+        "open-skydive-tts-{}-{}.{format}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::write(&path, &bytes)?;
+    Ok(path)
+}
+
+fn play(file: &std::path::Path) -> std::io::Result<Child> {
+    let quiet = |c: &mut Command| {
+        c.stdout(Stdio::null()).stderr(Stdio::null());
+    };
+    if cfg!(target_os = "macos") {
+        let mut c = Command::new("afplay");
+        c.arg(file);
+        quiet(&mut c);
+        return c.spawn();
+    }
+    if cfg!(target_os = "windows") {
+        let p = file.display().to_string().replace('\'', "''");
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-Command", &format!("(New-Object Media.SoundPlayer '{p}').PlaySync()")]);
+        quiet(&mut c);
+        return c.spawn();
+    }
+    for player in ["paplay", "aplay", "pw-play"] {
+        let mut c = Command::new(player);
+        c.arg(file);
+        quiet(&mut c);
+        if let Ok(child) = c.spawn() {
+            return Ok(child);
+        }
+    }
+    Err(std::io::Error::other("no audio player found (paplay, aplay or pw-play)"))
+}
+
+/// The most natural installed system voice: a Premium or Enhanced English
+/// voice if there is one, otherwise the system default (which can be a Siri
+/// voice, chosen in System Settings → Accessibility → Spoken Content).
+fn best_voice() -> Option<String> {
+    static BEST: OnceLock<Option<String>> = OnceLock::new();
+    BEST.get_or_init(|| {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let out = Command::new("say").args(["-v", "?"]).output().ok()?;
+        let list = String::from_utf8_lossy(&out.stdout);
+        let pick = pick_voice(&list);
+        log::info!("speech voice: {}", pick.as_deref().unwrap_or("system default"));
+        pick
+    })
+    .clone()
+}
+
+fn pick_voice(list: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for line in list.lines() {
+        let left = line.split('#').next().unwrap_or("").trim_end();
+        let Some(locale) = left.split_whitespace().last() else { continue };
+        let name = left[..left.len() - locale.len()].trim();
+        if !locale.starts_with("en") || name.is_empty() {
+            continue;
+        }
+        let quality = if name.contains("(Premium)") {
+            20
+        } else if name.contains("(Enhanced)") {
+            10
+        } else {
+            continue;
+        };
+        let score = quality + if locale == "en_US" { 2 } else { 0 };
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, name.to_string()));
+        }
+    }
+    best.map(|(_, n)| n)
+}
+
+static BARGED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Words that mean "you, stop talking" even inside an echo.
+const BARGE_WORDS: &[&str] = &[
+    "stop", "wait", "pause", "hold", "hang", "cancel", "enough", "quiet", "shut", "no", "nope",
+    "sorry", "actually", "excuse", "hey", "listen",
+];
+
+/// The user talked over the agent: the words that are theirs (not the
+/// agent's own voice coming back through the microphone), if any.
+pub fn interruption(heard: &str) -> Option<String> {
+    let said: HashSet<String> = words(&STATE.lock().recent).into_iter().collect();
+    let novel: Vec<String> = words(heard).into_iter().filter(|w| !said.contains(w)).collect();
+    let command = novel.iter().any(|w| BARGE_WORDS.contains(&w.as_str()));
+    (command || novel.len() >= 2).then(|| novel.join(" "))
+}
+
+/// Remember that the user just cut the agent off.
+pub fn note_barge_in() {
+    *BARGED.lock() = Some(Instant::now());
+}
+
+pub fn barged_in_within(d: Duration) -> bool {
+    BARGED.lock().is_some_and(|t| t.elapsed() < d)
+}
+
+/// After a barge-in the phrase starts with the tail of the agent's own
+/// voice: drop leading words it said.
+pub fn strip_echo_prefix(heard: &str) -> String {
+    let said: HashSet<String> = words(&STATE.lock().recent).into_iter().collect();
+    let parts: Vec<&str> = heard.split_whitespace().collect();
+    let clean = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_lowercase();
+    let start = parts
+        .iter()
+        .position(|w| {
+            let c = clean(w);
+            !c.is_empty() && (!said.contains(&c) || BARGE_WORDS.contains(&c.as_str()))
+        })
+        .unwrap_or(parts.len());
+    parts[start..].join(" ")
 }
 
 /// Whether a phrase the microphone heard is just the agent's own voice.
@@ -319,6 +571,16 @@ mod tests {
         assert!(!echo_of("stop", said));
         assert!(!echo_of("open safari and search for flights", said));
         assert!(echo_of("visual studio code", said));
+    }
+
+    #[test]
+    fn picks_premium_voice() {
+        let list = "Albert              en_US    # Hello! My name is Albert.\n\
+                    Samantha (Enhanced) en_US    # Hello! My name is Samantha.\n\
+                    Zoe (Premium)       en_US    # Hello! My name is Zoe.\n\
+                    Amélie (Premium)    fr_CA    # Bonjour!\n";
+        assert_eq!(pick_voice(list).as_deref(), Some("Zoe (Premium)"));
+        assert_eq!(pick_voice("Albert   en_US    # Hi\n"), None);
     }
 
     #[test]

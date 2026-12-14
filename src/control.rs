@@ -138,6 +138,30 @@ impl Controller {
         Ok(())
     }
 
+    /// Reflex-speed click: jump straight to (x, y) and click there, with no
+    /// easing and no reliance on the OS having caught up with the cursor
+    /// move (on macOS the button events carry the position themselves and a
+    /// fresh click count, so rapid clicks on different targets never turn
+    /// into double-clicks). Still yields to a stop or takeover.
+    pub fn click_at(&mut self, x: i32, y: i32, button: Button, count: u32) -> Result<()> {
+        self.check()?;
+        let (x, y) = self.clamp(x, y);
+        let _busy = BusyGuard::new(&self.shared);
+        self.shared.set_agent_pos(x, y);
+        fast::click(&mut self.enigo, x, y, button, count.clamp(1, 3))
+    }
+
+    /// Reflex-speed hover: jump straight to (x, y).
+    pub fn move_instant(&mut self, x: i32, y: i32) -> Result<()> {
+        self.check()?;
+        let (x, y) = self.clamp(x, y);
+        let _busy = BusyGuard::new(&self.shared);
+        self.shared.set_agent_pos(x, y);
+        self.enigo
+            .move_mouse(x, y, Coordinate::Abs)
+            .map_err(|e| anyhow!("move: {e}"))
+    }
+
     pub fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
         self.move_to(from.0, from.1)?;
         self.check()?;
@@ -227,6 +251,78 @@ impl Controller {
             let _ = self.enigo.key(*m, Direction::Release);
         }
         r.map_err(|e| anyhow!("key: {e}"))?;
+        Ok(())
+    }
+}
+
+/// Direct, unanimated clicks for the reflex engine.
+mod fast {
+    use anyhow::{anyhow, Result};
+    use enigo::{Button, Enigo};
+
+    #[cfg(target_os = "macos")]
+    pub fn click(_enigo: &mut Enigo, x: i32, y: i32, button: Button, count: u32) -> Result<()> {
+        use std::ffi::c_void;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGPoint {
+            x: f64,
+            y: f64,
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGEventCreateMouseEvent(source: *const c_void, kind: u32, at: CGPoint, button: u32) -> *mut c_void;
+            fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+            fn CGEventPost(tap: u32, event: *mut c_void);
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFRelease(cf: *const c_void);
+        }
+        const MOUSE_MOVED: u32 = 5;
+        const CLICK_STATE: u32 = 1; // kCGMouseEventClickState
+        const HID_TAP: u32 = 0; // kCGHIDEventTap
+        let (down, up, cg_button) = match button {
+            Button::Right => (3, 4, 1),
+            Button::Middle => (25, 26, 2),
+            _ => (1, 2, 0),
+        };
+        let at = CGPoint { x: x as f64, y: y as f64 };
+        let post = |kind: u32, state: i64| -> Result<()> {
+            // SAFETY: plain CoreGraphics C calls; a null source is allowed,
+            // the event is checked for null and released after posting.
+            unsafe {
+                let ev = CGEventCreateMouseEvent(std::ptr::null(), kind, at, cg_button);
+                if ev.is_null() {
+                    return Err(anyhow!("click: could not create a mouse event"));
+                }
+                if state > 0 {
+                    CGEventSetIntegerValueField(ev, CLICK_STATE, state);
+                }
+                CGEventPost(HID_TAP, ev);
+                CFRelease(ev);
+            }
+            Ok(())
+        };
+        post(MOUSE_MOVED, 0)?;
+        for n in 1..=count as i64 {
+            post(down, n)?;
+            post(up, n)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn click(enigo: &mut Enigo, x: i32, y: i32, button: Button, count: u32) -> Result<()> {
+        use enigo::{Coordinate, Direction, Mouse};
+        enigo
+            .move_mouse(x, y, Coordinate::Abs)
+            .map_err(|e| anyhow!("move: {e}"))?;
+        for _ in 0..count {
+            enigo
+                .button(button, Direction::Click)
+                .map_err(|e| anyhow!("click: {e}"))?;
+        }
         Ok(())
     }
 }

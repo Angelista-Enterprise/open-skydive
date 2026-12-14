@@ -135,7 +135,11 @@ impl ChatWindow {
             return;
         }
         let running = self.shared.running.load(Ordering::SeqCst);
-        if self.use_computer || running {
+        if self.use_computer
+            || running
+            || crate::intent::wants_computer(&text)
+            || self.shared.task_ended_within(60.0)
+        {
             self.feed.warm(Duration::from_secs(15));
             self.send(AgentCmd::Message(text));
         } else {

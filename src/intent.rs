@@ -77,6 +77,60 @@ pub fn normalize(text: &str) -> String {
     words.join(" ")
 }
 
+/// Verbs that ask Open Skydive to do something on the computer.
+const ACTION_VERBS: &[&str] = &[
+    "open", "launch", "start", "go", "navigate", "visit", "click", "tap", "press", "hit",
+    "type", "enter", "search", "google", "find", "look", "browse", "play", "close", "quit",
+    "scroll", "select", "copy", "paste", "send", "email", "message", "text", "reply", "book",
+    "buy", "order", "download", "upload", "install", "sign", "log", "fill", "submit", "show",
+    "switch", "move", "drag", "save", "delete", "remove", "create", "add", "set", "turn",
+    "check", "read", "post", "share", "connect", "follow", "like", "comment", "apply", "schedule",
+    "call", "join", "mute", "unmute", "minimize", "maximize", "zoom", "refresh", "reload",
+    "bookmark", "pin", "rename", "edit", "change", "update", "upgrade", "fix", "run", "watch",
+];
+
+/// Words in front of the verb that don't change the request.
+const LEAD_IN: &[&str] = &[
+    "can", "could", "would", "will", "you", "please", "hey", "ok", "okay", "so", "and", "then",
+    "now", "also", "just", "i", "want", "need", "to", "let's", "lets", "go", "ahead", "after",
+    "that", "next", "first", "skydive", "um", "uh", "right", "alright", "quickly",
+];
+
+/// References to what is on screen.
+const SCREEN_WORDS: &[&str] = &[
+    "screen", "looking at", "this page", "this tab", "this window", "this site", "this app",
+    "this email", "this file", "this document", "on here", "in chrome", "in safari",
+    "browser", "my desktop", "this video", "this one",
+];
+
+/// Whether a request needs the computer (screen, mouse, keyboard) rather
+/// than a text answer. Used to route speech and chat to the right mode.
+pub fn wants_computer(text: &str) -> bool {
+    // Not `normalize`: that drops "open" as filler around commands.
+    let n: String = text
+        .to_lowercase()
+        .replace('\u{2019}', "'")
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '\'' || c == '.' { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if SCREEN_WORDS.iter().any(|w| n.contains(w)) {
+        return true;
+    }
+    let words: Vec<&str> = n.split_whitespace().collect();
+    // "go to linkedin": "go" is both a lead-in and a verb.
+    if words
+        .windows(2)
+        .any(|w| w[0] == "go" && matches!(w[1], "to" | "back" | "into" | "onto"))
+    {
+        return true;
+    }
+    let verb = words.iter().find(|w| !LEAD_IN.contains(w));
+    verb.is_some_and(|v| ACTION_VERBS.contains(v))
+}
+
 /// What a short utterance means, given what Open Skydive is doing.
 /// `reviewing`: a sensitive action is waiting for approval.
 pub fn classify(text: &str, reviewing: bool, paused: bool) -> Option<Intent> {
@@ -189,5 +243,17 @@ mod tests {
         ] {
             assert_eq!(classify(s, false, false), None, "{s}");
         }
+    }
+
+    #[test]
+    fn routes_actions_to_computer() {
+        assert!(wants_computer("Open Chrome"));
+        assert!(wants_computer("and then open LinkedIn"));
+        assert!(wants_computer("can you go to linkedin.com"));
+        assert!(wants_computer("What am I looking at?"));
+        assert!(wants_computer("please search for flights to Tokyo"));
+        assert!(!wants_computer("what's the capital of France"));
+        assert!(!wants_computer("tell me a joke"));
+        assert!(!wants_computer("how are you doing today"));
     }
 }

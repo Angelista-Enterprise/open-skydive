@@ -6,6 +6,7 @@
 //! any model you like (local or hosted).
 
 mod agent;
+mod bench;
 mod capture;
 mod config;
 mod control;
@@ -13,7 +14,11 @@ mod demo;
 mod guard;
 mod intent;
 mod llm;
+mod mcp;
+mod realtime;
+mod reflex;
 mod shared;
+mod skills;
 mod speech;
 mod tools;
 mod transcript;
@@ -37,6 +42,12 @@ OPTIONS:
     --config-path     Print the config file location and exit
     --print-config    Print the effective config and exit
     --export-icon <PNG>  Write the 1024px app icon (used by the bundle script)
+    --reaction-test [--seconds N]
+                      Open the 16x16 reaction benchmark window (default 60 s); prints
+                      the results as JSON and saves them under <data dir>/bench/
+    --bench-reflex [--seconds N]
+                      Run the reaction test in a subprocess and play it with the local
+                      reflex engine (no model); prints both sides' results
     -h, --help        Show this help
     -V, --version     Show the version
 
@@ -52,6 +63,9 @@ fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("open_skydive=info"))
         .init();
 
+    if let Some(result) = bench::from_args(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        return result;
+    }
     let mut args = std::env::args().skip(1);
     let mut task: Option<String> = None;
     let mut demo = false;
@@ -101,6 +115,8 @@ fn main() -> anyhow::Result<()> {
         cfg.model.vision,
         cfg.model.tool_protocol
     );
+    skills::install_bundled();
+    mcp::Hub::global().sync(&cfg.mcp.servers);
     let open_chat = chat_flag.unwrap_or(cfg.behavior.open_chat_on_launch && task.is_none() && !demo);
     let shared = shared::Shared::new(cfg);
     let usage = Arc::new(usage::Usage::load());

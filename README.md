@@ -5,11 +5,12 @@
 **Tell your computer what to do. Watch it happen.**
 
 An open-source, real-time computer-use agent for macOS, written in Rust.<br>
-Type or speak a request: it sees your screen, moves the mouse, clicks, types, and shows you what it is doing.
+Talk or type: it sees your screen, moves the mouse, clicks, types, talks back, and shows you what it is doing.
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](#requirements)
+[![MCP](https://img.shields.io/badge/MCP-client-8A2BE2.svg)](#skills-and-mcp)
 
 <img src="docs/bar.png" alt="The Open Skydive panel and bar during a task" width="720">
 
@@ -17,12 +18,13 @@ Type or speak a request: it sees your screen, moves the mouse, clicks, types, an
 
 ## Highlights
 
-- **Any model:** works with any OpenAI-compatible endpoint (OpenAI, Ollama, vLLM, LM Studio, OpenRouter and more) or Anthropic's Messages API, including models running on your own Mac.
-- **Real time:** a continuous 10 fps screen feed, streamed model replies, and tool calls that run the moment they are complete.
-- **Voice or text:** speak naturally; with early start on, the agent begins on your first phrase.
+- **Three engines, one agent:** a streaming agent loop for any model, a **live** speech-to-speech mode that watches your screen like a video call, and **reflexes** that react in milliseconds with no model in the loop.
+- **Any model:** OpenAI-compatible endpoints (OpenAI, Ollama, vLLM, LM Studio, OpenRouter and more), Anthropic, and realtime APIs (Gemini Live, OpenAI Realtime), including models running on your own Mac.
+- **Talk to it like a person:** on-device speech recognition, early start on your first phrase, and instant “stop”, “wait” or “go ahead” without a model round trip.
 - **Shows its work:** circles, arrows, boxes and labels drawn over every app. Ask it to *show* you where to click instead of clicking.
-- **You stay in control:** move the mouse and it pauses immediately. Sensitive actions such as sending messages or permanent deletes wait for your confirmation.
-- **Private by default:** screenshots, video and audio are never written to disk.
+- **Extensible:** 12 bundled skills (email, calendar, browser, spreadsheets and more), your own `SKILL.md` skills, and any MCP server's tools.
+- **You stay in control:** move the mouse and it pauses at once. Sensitive actions such as sending messages or permanent deletes wait for your confirmation.
+- **Private by default:** screenshots, video and audio stay in memory and are never written to disk.
 
 <div align="center">
 <img src="docs/overlay.png" alt="On-screen overlay: a caption, a highlighted panel, an arrow and a circled button" width="720">
@@ -33,7 +35,7 @@ Type or speak a request: it sees your screen, moves the mouse, clicks, types, an
 
 - macOS 12.3 or later
 - Rust 1.85 or later ([rustup.rs](https://rustup.rs))
-- A model endpoint: a local server such as Ollama, or an API key for a hosted provider
+- A model: a local server such as Ollama, or an API key for a hosted provider
 
 ## Quick start
 
@@ -41,8 +43,9 @@ Type or speak a request: it sees your screen, moves the mouse, clicks, types, an
 git clone https://github.com/Rikinshah787/open-skydive.git
 cd open-skydive
 
-cargo run --release -- --demo   # tour the interface with a scripted session, no model needed
-cargo run --release             # run for real (configure a model first, see below)
+cargo run --release -- --demo                       # tour the interface, no model needed
+cargo run --release                                 # run for real (configure a model first)
+cargo run --release -- --task "Open Safari and find the weather in Lisbon"
 ```
 
 Press **⌘⇧Space** anywhere to show the bar.
@@ -57,9 +60,84 @@ cp -R "target/Open Skydive.app" /Applications/
 
 Running as an app gives Open Skydive its own entries in System Settings instead of borrowing your terminal's permissions.
 
+## Architecture
+
+Open Skydive is one Rust binary built around a shared screen feed and a single action executor. Three engines sit on top of it, chosen by how fast the task needs to react:
+
+| Engine | Reacts in | Use it for | Model |
+|---|---|---|---|
+| **Agent loop** | about a second per step | multi-step tasks: “reply to Sam”, “rename these files” | any chat model (vision or text + eyes) |
+| **Live** *(experimental)* | conversational, full duplex | talking through a task while it watches and acts | Gemini Live or OpenAI Realtime |
+| **Reflex** | milliseconds | anything that needs a reaction: games, “click it when it lights up” | none: runs locally |
+
+```mermaid
+flowchart LR
+    subgraph Input
+        MIC[Microphone]
+        KB[Bar / chat window]
+        SCR[Screen]
+    end
+
+    MIC --> VOICE[voice<br/>on-device STT, phrase cutting]
+    VOICE --> INTENT{intent<br/>stop · wait · go ahead}
+    INTENT -- instant command --> SHARED[(shared state)]
+    INTENT -- new direction --> AGENT
+    KB --> AGENT
+
+    SCR --> CAP[capture<br/>live feed, settle detection]
+    CAP --> AGENT[agent loop<br/>streams replies, runs tools as they arrive]
+    CAP --> LIVE[live session<br/>audio + video over WebSocket]
+    MIC -.-> LIVE
+    AGENT <--> LLM[llm<br/>OpenAI-compatible · Anthropic]
+    LIVE <--> RT[realtime<br/>Gemini Live · OpenAI Realtime]
+
+    AGENT -- reflex tool --> REFLEX[reflex<br/>up to 120 fps capture, blob detection, direct clicks]
+    AGENT --> EXEC
+    LIVE --> EXEC
+    SKILLS[skills · MCP tools] --> AGENT
+
+    EXEC[tools executor] --> GUARD{guard<br/>allow · review · block}
+    GUARD --> CTRL[control<br/>mouse and keyboard]
+    GUARD --> OVL[overlay<br/>marks, captions, cursor]
+    REFLEX --> CTRL
+
+    WATCH[watch<br/>takeover, Esc Esc, hotkey] --> SHARED
+    SHARED --> AGENT
+```
+
+### The agent loop
+
+Each turn is built from the newest instruction and the newest frames of the live feed (10 fps by default). The model's reply **streams**, and every tool call runs the moment its arguments are complete, while the model is still writing the rest. After each action the agent waits for the screen to settle before looking again. Models with native function calling use it; any other model can use Hermes-style `<tool_call>` tags, and text-only models can pair with a small vision model (“eyes”) that describes the screen.
+
+Tools: `click`, `move_mouse`, `drag`, `scroll`, `type_text`, `key`, `open_app`, `open_url`, `wait`, `annotate`, `clear_overlay`, `set_overlay_style`, `say`, `ask_user`, `reflex`, `done`, plus `use_skill` and any tools from connected MCP servers.
+
+### Live mode *(experimental)*
+
+A full-duplex session with a speech-to-speech model over a WebSocket. Microphone audio streams straight into the model as audio, and screen frames stream alongside it (1 fps by default). The model answers with spoken audio and calls tools while it talks, through the **same executor and safety checks** as the agent loop. Voice activity detection runs on the server, so you can interrupt it mid-sentence; playback is flushed instantly.
+
+Supported: **Gemini Live** (`BidiGenerateContent`, default model `gemini-4-live`) and **OpenAI Realtime** (default model `gpt-realtime`).
+
+### Reflexes
+
+A model round trip takes a second or more, which is too slow for anything that needs a reaction. With the `reflex` tool the model hands a perception → action loop to a local engine: a raw capture stream at the display's refresh rate (up to 120 fps, no scaling or JPEG), colour-blob detection (about 1.4 ms for a full frame in a release build), tracking, and a direct click. When the loop ends, the model gets a summary with measured per-stage timings.
+
+Measure it yourself with the built-in reaction benchmark, a 16×16 grid where one square lights up at a time:
+
+```sh
+cargo run --release -- --reaction-test --seconds 60   # play it yourself, or let the agent play
+cargo run --release -- --bench-reflex --seconds 30    # the reflex engine plays it, no model
+```
+
+### Voice
+
+- **Speech to text:** on-device macOS Speech by default (no key, audio never leaves the Mac), or any OpenAI-compatible `/audio/transcriptions` server (OpenAI, Groq, a local Whisper).
+- **Early start:** audio is cut into phrases at natural pauses, and each phrase goes to the agent as soon as it is transcribed, so work starts while you are still talking.
+- **Instant intents:** short commands such as “stop”, “wait”, “go ahead” or “yes, send it” are recognised on the device and acted on immediately. Anything longer goes to the model as new direction.
+- **Spoken replies:** the system voice (`say`), or any OpenAI-compatible `/audio/speech` server. Echo of its own voice is filtered out of the microphone.
+
 ## Configure a model
 
-Settings live in `~/Library/Application Support/open-skydive/config.toml`, which is created on first run (`open-skydive --config-path` prints its location). You can edit the settings in the app or start from an example:
+Settings live in `~/Library/Application Support/open-skydive/config.toml`, created on first run (`open-skydive --config-path` prints the location; `--print-config` prints the effective config). Most options are also in the app's settings page. Start from an example:
 
 | Example | Setup |
 |---|---|
@@ -71,7 +149,7 @@ Settings live in `~/Library/Application Support/open-skydive/config.toml`, which
 | [`hermes-with-eyes.toml`](examples/hermes-with-eyes.toml) | Text-only Hermes model paired with a vision model |
 | [`local-whisper.toml`](examples/local-whisper.toml) | Voice through Groq or a local Whisper server |
 
-To try a model without editing any files, set environment variables:
+To try a model without editing files:
 
 ```sh
 OPEN_SKYDIVE_BASE_URL=https://openrouter.ai/api/v1 \
@@ -80,15 +158,45 @@ OPEN_SKYDIVE_API_KEY=$OPENROUTER_API_KEY \
 cargo run --release
 ```
 
+Live mode:
+
+```toml
+[realtime]
+enabled = true
+provider = "gemini"         # gemini | openai
+# model = "gemini-4-live"   # defaults per provider
+# api_key_env = "GEMINI_API_KEY"
+frames_per_second = 1.0
+```
+
+## Skills and MCP
+
+**Skills** are folders with a `SKILL.md` (the same format as Claude skills: `name` and `description` frontmatter, then Markdown instructions). Only names and descriptions go into the prompt; the agent loads a skill's full instructions when a task calls for it. Open Skydive ships 12 in [`skills/`](skills/): browser, calendar, email, files, forms, LinkedIn, macOS, messaging, research, shopping and booking, spreadsheets, and writing. They are copied to `<config dir>/skills/` on first start; add your own there.
+
+**MCP servers** add their tools next to the computer-use tools. Local commands (stdio) and remote URLs (streamable HTTP) both work:
+
+```toml
+[[mcp.servers]]
+name = "filesystem"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/Users/you/Documents"]
+
+[[mcp.servers]]
+name = "remote-tools"
+url = "https://example.com/mcp"
+```
+
 ## Usage
 
 | | |
 |---|---|
 | Show the bar | **⌘⇧Space** |
 | Speak | Click the mic and talk; pauses send what you have said so far |
-| Add to a running task | Type or say it; the newest instruction wins |
+| Steer mid-task | Type or say it; the newest instruction wins |
+| Instant control | Say “stop”, “wait” or “go ahead” |
 | Take over | Move the mouse, then choose **Resume** or **Stop** |
 | Stop | The stop button, **Esc Esc**, or **⌘⇧Space** |
+| Compact mode | `[behavior] compact = true`: a small floating orb instead of the full bar |
 
 Things to try:
 
@@ -104,37 +212,29 @@ macOS asks the first time each permission is needed (**System Settings → Priva
 |---|---|
 | Screen Recording | To see the screen |
 | Accessibility | To move the mouse, click and type |
-| Microphone | Voice input only |
+| Microphone | Voice input |
+| Speech Recognition | On-device transcription |
 
-## How it works
+## Source layout
 
-```
- microphone ─▶ voice ──phrases──┐
- keyboard   ─▶ bar UI ──text────┤
-                                ▼
- screen ─▶ capture (live feed) ─▶ agent ──stream──▶ model (any provider)
-                                  │  ▲     tool calls, each as it finishes
-                                  │  └──────────────────┘
-                                  ├─▶ guard   (allow / review / block)
-                                  ├─▶ control (mouse, keyboard)
-                                  └─▶ overlay (marks, captions, cursor)
- mouse/keys ─▶ watch (takeover, Esc Esc, hotkey) ─▶ stop / pause
-```
-
-| Module | Role |
+| Path | Role |
 |---|---|
-| `capture.rs` | Continuous screen stream, frame history, settle detection |
-| `agent.rs` | The agent loop: new input and frames in, streamed tool calls out |
-| `llm/` | Streaming OpenAI-compatible and Anthropic clients |
-| `tools.rs` · `guard.rs` | Tool definitions and safety checks on every action |
-| `control.rs` · `watch.rs` | Mouse and keyboard output; takeover and hotkey detection |
-| `voice.rs` | Microphone capture, phrase cutting, transcription |
-| `ui/` | Bar, chat window, settings and full-screen overlay (`egui`) |
+| `agent.rs`, `agent/live.rs` | Agent loop and live sessions |
+| `realtime/` | Gemini Live and OpenAI Realtime clients, low-latency audio playback |
+| `reflex.rs` | Local perception → action loops |
+| `llm/` | Streaming OpenAI-compatible and Anthropic clients, Hermes tag parser |
+| `capture.rs` | Live screen feed, frame history, settle detection, fast raw stream |
+| `tools.rs`, `guard.rs` | Tool definitions and safety checks on every action |
+| `control.rs`, `watch.rs` | Mouse and keyboard output; takeover and hotkey detection |
+| `voice.rs`, `intent.rs`, `speech.rs` | Voice input, instant commands, spoken replies |
+| `skills.rs`, `mcp.rs` | Skills loader and MCP client |
+| `bench.rs` | Reaction benchmark |
+| `ui/` | Bar, orb, chat window, settings and overlay (`egui`) |
 
 ## Development
 
 ```sh
-cargo test                              # unit and streaming tests (local fake server)
+cargo test                              # unit, protocol and streaming tests
 cargo clippy --all-targets
 RUST_LOG=open_skydive=debug cargo run   # verbose logs
 ```
@@ -142,7 +242,8 @@ RUST_LOG=open_skydive=debug cargo run   # verbose logs
 ## Limitations
 
 - Built and tested on macOS only; Linux and Windows are untested.
-- Speech is transcribed phrase by phrase, so the agent reacts after each pause.
+- Live mode is experimental and needs a realtime API key.
+- Reflexes detect coloured targets; they are not general vision.
 - Results depend heavily on the model: small local models handle simple tasks, while larger models are far more reliable.
 - Safety checks are a safety net, not a guarantee. Watch what it does, especially at first.
 
@@ -150,4 +251,4 @@ RUST_LOG=open_skydive=debug cargo run   # verbose logs
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
-<sub>Open Skydive is an independent open-source project. It is not affiliated with or endorsed by OpenAI and shares no code or assets with any OpenAI product.</sub>
+<sub>Open Skydive is an independent open-source project. It is not affiliated with or endorsed by OpenAI or Google and shares no code or assets with their products.</sub>

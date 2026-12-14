@@ -1,12 +1,15 @@
 //! The Open Skydive window: a floating, always-on-top bar at the bottom of the
 //! screen with a card above it for the live activity feed, reviews,
-//! takeover and settings, plus the full-screen overlay.
+//! takeover and settings, plus the full-screen overlay. In compact mode
+//! (`behavior.compact`, the default) the window shrinks to a small orb with a
+//! status pill (see `orb.rs`) and opens into the bar for typing.
 
 pub mod chat;
 pub mod icons;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod markdown;
+mod orb;
 pub mod overlay;
 pub mod settings;
 pub mod theme;
@@ -28,11 +31,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use theme::{body, Palette};
 
-const BAR_W: f32 = 620.0;
+const BAR_W: f32 = 500.0;
 /// Window title of the bar (borderless, so never shown); the macOS tweaks
 /// find the window by it.
 const BAR_TITLE: &str = "Open Skydive Bar";
-const BAR_H: f32 = 56.0;
+const BAR_H: f32 = 44.0;
 /// Transparent room around the content for the drop shadow.
 const MARGIN: f32 = 22.0;
 pub(crate) const BOTTOM_GAP: f32 = 86.0;
@@ -55,8 +58,15 @@ pub fn run(
     open_chat: bool,
 ) -> eframe::Result {
     let screen = primary_screen_size();
-    let size = vec2(BAR_W + 2.0 * MARGIN, BAR_H + 2.0 * MARGIN);
-    let pos = pos2((screen.x - size.x) / 2.0, screen.y - size.y - BOTTOM_GAP);
+    // Placed by its bottom centre; `App::place_window` refines it on the
+    // first frame.
+    let (size, margin) = if shared.config.read().behavior.compact {
+        (orb::initial_size(), orb::MARGIN)
+    } else {
+        (vec2(BAR_W + 2.0 * MARGIN, BAR_H + 2.0 * MARGIN), MARGIN)
+    };
+    let anchor = default_anchor(screen);
+    let pos = pos2(anchor.x - size.x / 2.0, anchor.y + margin - size.y);
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(BAR_TITLE)
@@ -92,6 +102,20 @@ pub fn primary_screen_size() -> Vec2 {
     vec2(1440.0, 900.0)
 }
 
+/// Where the bottom centre of the bar (or the compact pill) sits at first.
+fn default_anchor(screen: Vec2) -> Pos2 {
+    pos2(screen.x / 2.0, screen.y - BOTTOM_GAP - MARGIN)
+}
+
+/// Where the window was last put, in screen points.
+#[derive(Clone, Copy)]
+struct Placed {
+    rect: Rect,
+    /// The transparent margin around the content at the time.
+    margin: f32,
+    at: Instant,
+}
+
 pub struct App {
     shared: Arc<Shared>,
     agent: Sender<AgentCmd>,
@@ -103,13 +127,34 @@ pub struct App {
     settings_open: bool,
     focus_input: bool,
     screen: Vec2,
-    requested_h: f32,
+    /// Bottom centre of the visible content in screen points: the window
+    /// grows up and out from here, and dragging moves it (for the session).
+    anchor: Pos2,
+    placed: Option<Placed>,
+    /// Compact mode: the full bar is open (rather than just the orb).
+    open: bool,
+    /// The window has had focus since the bar or menu opened; losing it
+    /// (a click elsewhere) collapses back to the orb.
+    had_focus: bool,
+    /// The orb's right-click menu is showing.
+    menu_open: bool,
+    /// Smoothed microphone level for the orb's pulse.
+    level: f32,
+    /// The live words shown above the orb (kept while fading out).
+    caption: String,
+    /// Height of the card above the orb, measured on the last frame.
+    compact_card_h: f32,
+    /// Snapshot view `listening`: pretend the microphone is on.
+    fake_listen: bool,
     last_warm: Option<Instant>,
     overlay: Arc<parking_lot::Mutex<overlay::OverlayState>>,
     started: Instant,
     /// `OPEN_SKYDIVE_SNAPSHOT=<dir>`: save PNGs of the bar and overlay after a
     /// moment, then quit (for docs and visual checks).
     snapshot: Option<std::path::PathBuf>,
+    /// `OPEN_SKYDIVE_SNAPSHOT_FRAMES=60,200`: take `bar-<frame>.png` at
+    /// these frames instead of one `bar.png` at frame 150.
+    snapshot_frames: Option<Vec<u64>>,
     frames: u64,
     /// Sent messages, oldest first, for Up/Down recall in the input.
     history: Vec<String>,
@@ -135,6 +180,8 @@ impl App {
         *shared.egui_ctx.lock() = Some(cc.egui_ctx.clone());
         shared.ui.lock().usage_hours_this_week = usage.hours_this_week();
         let voice = Voice::new(shared.clone(), agent.clone());
+        // `OPEN_SKYDIVE_SNAPSHOT_VIEW`: settings | bar | menu | listening.
+        let view = std::env::var("OPEN_SKYDIVE_SNAPSHOT_VIEW").unwrap_or_default();
         let chat = Arc::new(parking_lot::Mutex::new(chat::ChatWindow::new(
             shared.clone(),
             agent.clone(),
@@ -148,17 +195,27 @@ impl App {
             usage,
             voice,
             input: String::new(),
-            expanded: true,
-            // `OPEN_SKYDIVE_SNAPSHOT_VIEW=settings` opens on the settings panel
-            // (for screenshots).
-            settings_open: std::env::var("OPEN_SKYDIVE_SNAPSHOT_VIEW").as_deref() == Ok("settings"),
+            // The "bar" snapshot view opens like a click on the orb: just the bar.
+            expanded: view != "bar",
+            settings_open: view == "settings",
             focus_input: true,
             screen,
-            requested_h: 0.0,
+            anchor: default_anchor(screen),
+            placed: None,
+            open: matches!(view.as_str(), "bar" | "settings"),
+            had_focus: false,
+            menu_open: view == "menu",
+            level: 0.0,
+            caption: String::new(),
+            compact_card_h: 0.0,
+            fake_listen: view == "listening",
             last_warm: None,
             overlay: Arc::new(parking_lot::Mutex::new(overlay::OverlayState::default())),
             started: Instant::now(),
             snapshot: std::env::var_os("OPEN_SKYDIVE_SNAPSHOT").map(std::path::PathBuf::from),
+            snapshot_frames: std::env::var("OPEN_SKYDIVE_SNAPSHOT_FRAMES")
+                .ok()
+                .map(|s| s.split(',').filter_map(|f| f.trim().parse().ok()).collect()),
             frames: 0,
             history: Vec::new(),
             history_idx: None,
@@ -167,7 +224,37 @@ impl App {
         }
     }
 
+    fn is_compact(&self) -> bool {
+        self.shared.config.read().behavior.compact
+    }
+
+    /// Compact mode: open the bar with the input focused (just the bar:
+    /// the conversation lives in the chat window; reviews and notices
+    /// still show above it).
+    fn open_bar(&mut self) {
+        self.open = true;
+        self.expanded = false;
+        self.menu_open = false;
+        self.had_focus = false;
+        self.focus_input = true;
+        let ctx = self.shared.egui_ctx.lock().clone();
+        if let Some(ctx) = ctx {
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+    }
+
+    /// Compact mode: back to just the orb.
+    fn collapse(&mut self) {
+        self.open = false;
+        self.menu_open = false;
+        self.settings_open = false;
+        self.had_focus = false;
+    }
+
     fn open_chat(&mut self) {
+        if self.is_compact() {
+            self.collapse();
+        }
         let mut c = self.chat.lock();
         c.open = true;
         c.focus_input();
@@ -204,6 +291,9 @@ impl App {
         }
         self.expanded = true;
         self.settings_open = false;
+        if self.is_compact() {
+            self.collapse();
+        }
         // "stop", "wait", "go ahead"… act instantly while working.
         if crate::intent::handle(&self.shared, &self.agent, &text) {
             return;
@@ -242,12 +332,21 @@ impl eframe::App for App {
                 self.screen = m;
             }
 
+        let compact = self.is_compact();
+        if !compact {
+            self.open = true;
+            self.menu_open = false;
+        }
+
         // Hotkey: bring the bar forward and focus the input.
         let fired = std::mem::take(&mut self.shared.ui.lock().hotkey_fired);
         if fired {
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             self.focus_input = true;
+            if compact {
+                self.open_bar();
+            }
         }
 
         let running = self.shared.running.load(Ordering::SeqCst);
@@ -257,8 +356,25 @@ impl eframe::App for App {
             _ => {}
         }
         // Esc with nothing running tucks the card away (Esc Esc while
-        // running is the global stop, handled by the watcher).
-        if !running && self.input.is_empty() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        // running is the global stop, handled by the watcher). In compact
+        // mode it closes the menu, or folds the bar back into the orb.
+        let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+        if compact {
+            if esc && self.menu_open {
+                self.menu_open = false;
+            } else if esc && self.open && self.input.is_empty() {
+                self.collapse();
+            }
+            // A click elsewhere (focus lost) folds the bar or menu away
+            // (not in snapshot runs, which must not depend on focus).
+            if (self.open || self.menu_open) && self.snapshot.is_none() {
+                match ctx.input(|i| i.viewport().focused) {
+                    Some(true) => self.had_focus = true,
+                    Some(false) if self.had_focus => self.collapse(),
+                    _ => {}
+                }
+            }
+        } else if !running && self.input.is_empty() && esc {
             self.expanded = false;
             self.settings_open = false;
         }
@@ -274,14 +390,23 @@ impl eframe::App for App {
         self.shared.ui.lock().listening = self.voice.is_listening();
 
         let pal = Palette::for_mode(ui.visuals().dark_mode);
-        let resp = Frame::NONE.inner_margin(Margin::same(MARGIN as i8)).show(ui, |ui| {
-            ui.set_width(BAR_W);
-            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            self.card(ui, &pal);
-            self.bar(ui, &pal);
-        });
-        let content_h = resp.response.rect.height();
-        self.fit_window(&ctx, content_h);
+        if self.open {
+            // Lay out with room to spare (not limited by the window as it
+            // is now), then size the window to what was drawn.
+            let room = Rect::from_min_size(ui.max_rect().min, vec2(BAR_W + 2.0 * MARGIN, 4000.0));
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(room));
+            let resp = Frame::NONE.inner_margin(Margin::same(MARGIN as i8)).show(&mut ui, |ui| {
+                ui.set_width(BAR_W);
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                self.card(ui, &pal);
+                self.bar(ui, &pal);
+            });
+            let content_h = (resp.response.rect.height() - 2.0 * MARGIN).max(BAR_H);
+            self.place_window(&ctx, vec2(BAR_W, content_h), MARGIN);
+        } else {
+            let size = self.compact_ui(ui, &pal);
+            self.place_window(&ctx, size, orb::MARGIN);
+        }
         self.show_overlay(&ctx);
         self.show_chat(&ctx);
 
@@ -291,9 +416,16 @@ impl eframe::App for App {
             macos::pin_windows(BAR_TITLE, "Open Skydive Overlay");
         }
         if let Some(dir) = self.snapshot.clone() {
-            if self.frames == 150 {
-                let path = dir.join("bar.png");
+            let shots = self.snapshot_frames.clone().unwrap_or_else(|| vec![150]);
+            if shots.contains(&self.frames) {
+                let name = match self.snapshot_frames {
+                    Some(_) => format!("bar-{}.png", self.frames),
+                    None => "bar.png".to_string(),
+                };
+                let path = dir.join(name);
                 ctx.request_screenshot(move |img| save_png(&img, &path));
+            }
+            if shots.first() == Some(&self.frames) {
                 let path = dir.join("overlay.png");
                 ctx.send_viewport_cmd_to(
                     ViewportId::from_hash_of("open-skydive-overlay"),
@@ -311,16 +443,20 @@ impl eframe::App for App {
                     );
                 }
             }
-            if self.frames == 240 {
+            if self.frames == shots.iter().max().copied().unwrap_or(150) + 90 {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
 
         let busy = overlay::is_animating(&self.shared)
             || self.voice.is_listening()
+            || self.fake_listen
             || self.shared.status().is_active();
         ctx.request_repaint_after(if busy {
             Duration::from_millis(16)
+        } else if !self.open {
+            // The orb breathes.
+            Duration::from_millis(40)
         } else if running {
             // Keep the elapsed timer ticking.
             Duration::from_millis(250)
@@ -335,24 +471,37 @@ impl eframe::App for App {
 // ----------------------------------------------------------------------
 
 impl App {
-    /// Resize to the content, keeping the bottom edge where it is (the bar
-    /// stays put while the card grows upwards).
-    fn fit_window(&mut self, ctx: &egui::Context, content_h: f32) {
-        let want = content_h.ceil().max(BAR_H + 2.0 * MARGIN);
-        if (want - self.requested_h).abs() < 1.0 {
+    /// Size the window to `content` plus `margin` on every side, with the
+    /// content's bottom centre on the anchor (kept on screen). A window the
+    /// user dragged somewhere else moves the anchor there.
+    fn place_window(&mut self, ctx: &egui::Context, content: Vec2, margin: f32) {
+        let size = (content + Vec2::splat(2.0 * margin)).ceil();
+        let outer = ctx.input(|i| i.viewport().outer_rect);
+        if let (Some(outer), Some(pl)) = (outer, self.placed)
+            && pl.at.elapsed() > Duration::from_millis(400)
+            && (outer.min - pl.rect.min).length() > 3.0
+        {
+            self.anchor = pos2(outer.center().x, outer.max.y - pl.margin);
+            self.placed = Some(Placed { rect: outer, ..pl });
+        }
+        let a = self.anchor;
+        let mut min = pos2(a.x - size.x / 2.0, a.y + margin - size.y);
+        // Clamp to the screen, unless the anchor is on another display.
+        let scr = self.screen;
+        if (0.0..=scr.x).contains(&a.x) {
+            min.x = min.x.clamp(0.0, (scr.x - size.x).max(0.0));
+        }
+        if (0.0..=scr.y).contains(&a.y) {
+            min.y = min.y.clamp(0.0, (scr.y - size.y).max(0.0));
+        }
+        let want = Rect::from_min_size(min.round(), size);
+        let same = |r: Rect| (r.min - want.min).length() < 0.5 && (r.size() - want.size()).length() < 0.5;
+        if self.placed.is_some_and(|p| same(p.rect) && p.margin == margin) {
             return;
         }
-        let outer = ctx.input(|i| i.viewport().outer_rect);
-        if let Some(outer) = outer {
-            let bottom = if self.requested_h > 0.0 {
-                outer.min.y + self.requested_h
-            } else {
-                outer.max.y
-            };
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(outer.min.x, bottom - want)));
-        }
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(BAR_W + 2.0 * MARGIN, want)));
-        self.requested_h = want;
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(want.min));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(want.size()));
+        self.placed = Some(Placed { rect: want, margin, at: Instant::now() });
         ctx.request_repaint();
     }
 
@@ -411,14 +560,16 @@ impl App {
             .stroke(Stroke::new(1.0, pal.surface_stroke))
             .corner_radius(CornerRadius::same((BAR_H / 2.0) as u8))
             .shadow(pal.shadow())
-            .inner_margin(Margin::symmetric(10, 10))
+            .inner_margin(Margin::symmetric(7, 7))
             .show(ui, |ui| {
-                ui.set_height(BAR_H - 20.0);
+                ui.set_height(BAR_H - 14.0);
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    self.orb_button(ui, pal, &status, listening);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    self.orb_button(ui, &status, listening);
 
-                    let right_w = 32.0 + 32.0 + 36.0 + 36.0 + 4.0 * 6.0 + 2.0;
+                    let compact = self.is_compact();
+                    let minimize_w = if compact { 24.0 + 4.0 } else { 0.0 };
+                    let right_w = 28.0 + 28.0 + 30.0 + 30.0 + 4.0 * 4.0 + minimize_w + 2.0;
                     let field_w = (ui.available_width() - right_w).max(80.0);
                     if listening {
                         self.waveform(ui, pal, field_w);
@@ -427,8 +578,8 @@ impl App {
                     }
 
                     // Chat window
-                    let r = round_button(ui, 32.0, Color32::TRANSPARENT, pal.hover, |p, c| {
-                        icons::chat_bubble(p, c, 20.0, pal.muted)
+                    let r = round_button(ui, 28.0, Color32::TRANSPARENT, pal.hover, |p, c| {
+                        icons::chat_bubble(p, c, 17.0, pal.muted)
                     })
                     .on_hover_text("Open chat");
                     if r.clicked() {
@@ -436,8 +587,8 @@ impl App {
                     }
 
                     // Settings
-                    let r = round_button(ui, 32.0, Color32::TRANSPARENT, pal.hover, |p, c| {
-                        icons::sliders(p, c, 20.0, pal.muted, pal.surface)
+                    let r = round_button(ui, 28.0, Color32::TRANSPARENT, pal.hover, |p, c| {
+                        icons::sliders(p, c, 17.0, pal.muted, pal.surface)
                     })
                     .on_hover_text("Settings");
                     if r.clicked() {
@@ -451,7 +602,7 @@ impl App {
                     } else {
                         (Color32::TRANSPARENT, pal.text)
                     };
-                    let r = round_button(ui, 36.0, fill, pal.hover, |p, c| icons::mic(p, c, 20.0, glyph))
+                    let r = round_button(ui, 30.0, fill, pal.hover, |p, c| icons::mic(p, c, 17.0, glyph))
                         .on_hover_text(if listening { "Stop listening" } else { "Talk to Open Skydive" });
                     if r.clicked() {
                         self.shared.voice_to_chat.store(false, Ordering::SeqCst);
@@ -465,8 +616,8 @@ impl App {
                     // Send / Stop
                     let has_text = !self.input.trim().is_empty();
                     if running && !has_text {
-                        let r = round_button(ui, 36.0, pal.primary, pal.primary, |p, c| {
-                            icons::stop_square(p, c, 36.0, pal.on_primary)
+                        let r = round_button(ui, 30.0, pal.primary, pal.primary, |p, c| {
+                            icons::stop_square(p, c, 30.0, pal.on_primary)
                         })
                         .on_hover_text("Stop  (Esc Esc)");
                         if r.clicked() {
@@ -474,59 +625,60 @@ impl App {
                         }
                     } else {
                         let fill = if has_text { pal.primary } else { pal.disabled };
-                        let r = round_button(ui, 36.0, fill, fill, |p, c| {
-                            icons::arrow_up(p, c, 20.0, pal.on_primary)
+                        let r = round_button(ui, 30.0, fill, fill, |p, c| {
+                            icons::arrow_up(p, c, 16.0, pal.on_primary)
                         })
                         .on_hover_text(if running { "Send direction" } else { "Start" });
                         if r.clicked() && has_text {
                             self.submit();
                         }
                     }
+
+                    // Minimize back to the orb.
+                    if compact {
+                        let r = round_button(ui, 24.0, Color32::TRANSPARENT, pal.hover, |p, c| {
+                            icons::chevron(p, c, 14.0, pal.muted, false)
+                        })
+                        .on_hover_text("Minimize  (Esc)");
+                        if r.clicked() {
+                            self.collapse();
+                        }
+                    }
                 });
             });
     }
 
-    fn orb_button(&mut self, ui: &mut Ui, pal: &Palette, status: &Status, listening: bool) {
-        let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click_and_drag());
+    fn orb_button(&mut self, ui: &mut Ui, status: &Status, listening: bool) {
+        let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click_and_drag());
         if resp.drag_started() {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
+        let compact = self.is_compact();
         if resp.clicked() {
-            self.expanded = !self.expanded;
+            if compact {
+                self.collapse();
+            } else {
+                self.expanded = !self.expanded;
+            }
         }
-        let resp = resp.on_hover_text("Open Skydive · drag to move, click to show or hide activity");
-        let _ = resp;
+        let resp = resp.on_hover_text(if compact {
+            "Open Skydive · drag to move, click to shrink back to the orb"
+        } else {
+            "Open Skydive · drag to move, click to show or hide activity"
+        });
+        let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.15);
         let t = self.time();
-        let level = self.shared.ui.lock().mic_levels.back().copied().unwrap_or(0.0);
-        let (glow, core) = match status {
-            Status::Idle if listening => ((level * 12.0).clamp(0.15, 1.0), theme::SKY),
-            Status::Idle => (0.15, theme::SKY),
-            Status::Listening => ((level * 12.0).clamp(0.15, 1.0), theme::SKY),
-            Status::Thinking => (0.45 + 0.35 * (t * 4.0).sin(), theme::SKY),
-            Status::Acting(_) => (0.85, theme::ACCENT),
-            Status::Review(_) => (0.6, Color32::from_rgb(0xF5, 0x9E, 0x0B)),
-            Status::Paused => (0.2, Color32::from_rgb(0xFB, 0xBF, 0x24)),
-        };
-        let p = ui.painter();
-        icons::orb(p, rect.center(), 12.5, glow, core, pal.navy);
-        if matches!(status, Status::Acting(_) | Status::Thinking) {
-            // Spinning highlight.
-            let n = 18;
-            let a0 = t * 5.0;
-            let pts: Vec<Pos2> = (0..=n)
-                .map(|i| {
-                    let a = a0 + 1.4 * i as f32 / n as f32;
-                    rect.center() + vec2(a.cos(), a.sin()) * 16.5
-                })
-                .collect();
-            p.add(egui::Shape::line(pts, Stroke::new(2.0, pal.accent)));
-        }
+        let raw = self.shared.ui.lock().mic_levels.back().copied().unwrap_or(0.0);
+        let target = if listening { (raw * 16.0).clamp(0.0, 1.0) } else { 0.0 };
+        self.level += (target - self.level) * if target > self.level { 0.5 } else { 0.12 };
+        let mood = orb::Mood::of(status, listening, crate::speech::is_speaking());
+        orb::paint_orb(ui.painter(), rect.center(), 10.5, t, mood, self.level, hover);
     }
 
     fn input_field(&mut self, ui: &mut Ui, pal: &Palette, width: f32, status: &Status, running: bool) {
         let t = self.time();
         let (hint, shimmer) = match status {
-            Status::Idle | Status::Listening => ("Ask Open Skydive to do anything".to_string(), false),
+            Status::Idle | Status::Listening => ("Ask Open Skydive anything".to_string(), false),
             Status::Thinking => ("Thinking…".to_string(), true),
             Status::Acting(s) => (format!("{s}…"), true),
             Status::Review(_) => ("Waiting for your review…".to_string(), true),
@@ -539,11 +691,11 @@ impl App {
             pal.faint
         };
         let edit = egui::TextEdit::singleline(&mut self.input)
-            .hint_text(RichText::new(hint).color(hint_color).size(15.5))
+            .hint_text(RichText::new(hint).color(hint_color).size(14.5))
             .frame(Frame::NONE)
             .desired_width(width)
-            .font(body(15.5))
-            .margin(Margin::symmetric(4, 8));
+            .font(body(14.5))
+            .margin(Margin::symmetric(4, 6));
         let r = ui.add(edit);
         if self.focus_input {
             r.request_focus();
@@ -586,10 +738,10 @@ impl App {
     }
 
     fn waveform(&mut self, ui: &mut Ui, pal: &Palette, width: f32) {
-        let (rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
         let (levels, transcript) = {
             let u = self.shared.ui.lock();
-            (u.mic_levels.iter().copied().collect::<Vec<f32>>(), u.live_transcript.clone())
+            (u.mic_levels.iter().copied().collect::<Vec<f32>>(), format!("{} {}", u.live_transcript, u.live_partial).trim().to_string())
         };
         let p = ui.painter_at(rect);
         let bars = 40usize;
@@ -611,7 +763,7 @@ impl App {
             "Listening…".to_string()
         } else {
             let chars: Vec<char> = transcript.chars().collect();
-            let tail: String = chars[chars.len().saturating_sub(48)..].iter().collect();
+            let tail: String = chars[chars.len().saturating_sub(36)..].iter().collect();
             format!("…{tail}")
         };
         p.text(
@@ -750,6 +902,9 @@ impl App {
                     self.expanded = false;
                     self.settings_open = false;
                     self.shared.ui.lock().notices.clear();
+                    if self.is_compact() {
+                        self.collapse();
+                    }
                 }
                 if !self.settings_open {
                     let r = round_button(ui, 26.0, Color32::TRANSPARENT, pal.hover, |p, c| {
