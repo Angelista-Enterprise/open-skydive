@@ -189,8 +189,54 @@ pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Ele
     }
 }
 
+/// Where typed text went, judged from the focused element afterwards.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Typed {
+    /// No way to tell (no accessibility info, or a password field).
+    Unknown,
+    /// The focused field now holds the text.
+    Landed(Element),
+    /// A field has focus but doesn't hold the text.
+    Missing(Element),
+    /// Nothing that takes text had focus: the keys went to the page or app.
+    NoField(Option<Element>),
+}
+
+/// Roles that take typed text.
+fn takes_text(role: &str) -> bool {
+    matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
+}
+
+/// `focused`: the focused element after typing, its text value, and
+/// whether it is a password field.
+pub fn typed(focused: Option<(Element, Option<String>, bool)>, text: &str) -> Typed {
+    let Some((e, value, secure)) = focused else { return Typed::Unknown };
+    if !takes_text(&e.role) {
+        return Typed::NoField(Some(e));
+    }
+    if secure {
+        return Typed::Unknown;
+    }
+    let Some(value) = value else { return Typed::Unknown };
+    // Compare words, not bytes: fields reflow spaces and line breaks, and
+    // some (autocomplete, formatting) change the end. The last few words
+    // typed must be there.
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (v, t) = (norm(&value), norm(text));
+    if t.is_empty() {
+        return Typed::Landed(e);
+    }
+    let tail: Vec<&str> = t.split(' ').collect();
+    let tail = tail[tail.len().saturating_sub(4)..].join(" ");
+    if v.contains(&t) || v.contains(&tail) {
+        Typed::Landed(e)
+    } else {
+        Typed::Missing(e)
+    }
+}
+
 #[cfg(target_os = "macos")]
-pub use mac::{element_at, labelled_near, trusted};
+pub use mac::{element_at, focused, labelled_near, trusted};
 
 #[cfg(not(target_os = "macos"))]
 pub fn element_at(_: f64, _: f64) -> Option<Element> {
@@ -199,6 +245,10 @@ pub fn element_at(_: f64, _: f64) -> Option<Element> {
 #[cfg(not(target_os = "macos"))]
 pub fn labelled_near(_: (f64, f64), _: f64, _: &str) -> Vec<Element> {
     Vec::new()
+}
+#[cfg(not(target_os = "macos"))]
+pub fn focused() -> Option<(Element, Option<String>, bool)> {
+    None
 }
 #[cfg(not(target_os = "macos"))]
 pub fn trusted() -> bool {
@@ -378,6 +428,27 @@ mod mac {
         unsafe { AXIsProcessTrusted() }
     }
 
+    /// The element with keyboard focus: itself, its text, and whether it
+    /// is a password field.
+    pub fn focused() -> Option<(Element, Option<String>, bool)> {
+        let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
+        unsafe { AXUIElementSetMessagingTimeout(sys.0, 0.25) };
+        let app = attr(sys.0, "AXFocusedApplication")?;
+        let mut pid = 0;
+        if unsafe { AXUIElementGetPid(app.0, &mut pid) } == 0 && pid > 0 && wake(pid) {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let f = attr(app.0, "AXFocusedUIElement")?;
+        let e = element(f.0).or_else(|| {
+            let role = attr_string(f.0, "AXRole").unwrap_or_default();
+            Some(Element { label: label(f.0, &role), role, frame: (0.0, 0.0, 0.0, 0.0) })
+        })?;
+        let secure = attr_string(f.0, "AXSubrole").as_deref() == Some("AXSecureTextField");
+        // The raw value, whitespace kept for the caller to normalise.
+        let value = attr(f.0, "AXValue").and_then(|v| string_of(v.0));
+        Some((e, value, secure))
+    }
+
     fn raw_at(x: f64, y: f64) -> Option<Owned> {
         let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
         unsafe { AXUIElementSetMessagingTimeout(sys.0, 0.25) };
@@ -554,6 +625,22 @@ mod tests {
     fn off_screen_copies_are_ignored() {
         let hidden = el("AXButton", "Polish", -9999.0, -9999.0, 53.0, 30.0);
         assert_eq!(decide((300.0, 300.0), "Polish", None, &[hidden]), Check::Unknown);
+    }
+
+    #[test]
+    fn typing_is_checked_against_the_focused_field() {
+        let field = el("AXTextField", "Describe your changes", 40.0, 478.0, 268.0, 32.0);
+        let page = el("AXWebArea", "Polish fixture", 0.0, 119.0, 1470.0, 754.0);
+        assert_eq!(typed(Some((field.clone(), Some("make it friendlier".into()), false)), "make it friendlier"), Typed::Landed(field.clone()));
+        // Typed into the middle of existing text, with a line break.
+        assert_eq!(typed(Some((field.clone(), Some("Hi Dana,\nsee you  soon".into()), false)), "see you soon"), Typed::Landed(field.clone()));
+        // The field kept its old text: the keys went elsewhere.
+        assert_eq!(typed(Some((field.clone(), Some("".into()), false)), "make it friendlier"), Typed::Missing(field.clone()));
+        // Nothing that takes text had focus.
+        assert_eq!(typed(Some((page.clone(), None, false)), "hello"), Typed::NoField(Some(page)));
+        // Passwords can't be read back.
+        assert_eq!(typed(Some((field.clone(), Some("••••".into()), true)), "secret"), Typed::Unknown);
+        assert_eq!(typed(None, "hello"), Typed::Unknown);
     }
 
     #[test]
