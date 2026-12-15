@@ -14,9 +14,17 @@ Talk or type: it sees your screen, moves the mouse, clicks, types, talks back, a
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](#requirements)
 [![MCP](https://img.shields.io/badge/MCP-client-8A2BE2.svg)](#skills-and-mcp)
 
-<img src="docs/bar.png" alt="The Open Skydive panel and bar during a task" width="720">
+<img src="docs/demo.gif" alt="Open Skydive teaching where Add layer mask is, then clicking Export, typing in a team chat and waiting for review before sending" width="820">
+
+<sub>The real interface from <code>--demo</code> (on-screen guidance, the agent's cursor, a review countdown), shown over a mock desktop.<br>Try it without a model or an API key: <code>cargo run --release -- --demo</code></sub>
 
 </div>
+
+## How it works, in 10 seconds
+
+1. **You ask:** say it out loud or type it in the bar: *“send the edited photo to the design channel”*.
+2. **It looks and acts:** it watches your screen, moves its own cursor, clicks and types, and draws on screen to show you where things are.
+3. **You stay in charge:** sensitive steps pause with a countdown you can cancel, “stop” stops it, and you can take over at any moment.
 
 ## Highlights
 
@@ -25,13 +33,19 @@ Talk or type: it sees your screen, moves the mouse, clicks, types, talks back, a
 - **Talk to it like a person:** on-device speech recognition, early start on your first phrase, and instant “stop”, “wait” or “go ahead” without a model round trip.
 - **Shows its work:** circles, arrows, boxes and labels drawn over every app. Ask it to *show* you where to click instead of clicking.
 - **Extensible:** 12 bundled skills (email, calendar, browser, spreadsheets and more), your own `SKILL.md` skills, and any MCP server's tools.
-- **You stay in control:** move the mouse and it pauses at once. Sensitive actions such as sending messages or permanent deletes wait for your confirmation.
-- **Private by default:** screenshots, video and audio stay in memory and are never written to disk.
+- **You stay in control:** move the mouse and a task pauses at once (in a live call, just say “stop”). Sensitive actions such as sending messages, permanent deletes and purchases pause with a countdown you can cancel, and destructive commands are blocked.
+- **Private by default:** screenshots, video and audio stay in memory and are never written to disk. Text transcripts are kept on your Mac; turn them off in Settings → Privacy.
 
-<div align="center">
-<img src="docs/overlay.png" alt="On-screen overlay: a caption, a highlighted panel, an arrow and a circled button" width="720">
-<br><sub>The overlay guiding a user to “Add layer mask”.</sub>
-</div>
+<table>
+<tr>
+<td width="62%"><img src="docs/chat.png" alt="The chat window: the conversation with every step the agent takes"></td>
+<td width="38%"><img src="docs/review.png" alt="The bar with a review card: Send the photo to #design, Cancel or Continue"></td>
+</tr>
+<tr>
+<td><sub><b>Chat window.</b> Every thought and action appears as it happens. Pick any model at the top, including local ones.</sub></td>
+<td><sub><b>A pause before risky steps.</b> Sending messages, permanent deletes and purchases pause with a countdown: <i>Cancel</i> or Esc Esc stops it, <i>Continue</i> skips the wait.</sub></td>
+</tr>
+</table>
 
 ## Benchmarks
 
