@@ -7,6 +7,7 @@
 
 mod agent;
 mod apps;
+mod ax;
 mod bench;
 mod capture;
 mod config;
@@ -50,6 +51,12 @@ OPTIONS:
     --bench-reflex [--seconds N]
                       Run the reaction test in a subprocess and play it with the local
                       reflex engine (no model); prints both sides' results
+    --ax-at <X> <Y> [TARGET] [RADIUS]
+                      Print what is on screen at (X, Y) in screen points, and what a
+                      click there meant for TARGET would do (moves nothing)
+    --ax-click <X> <Y> <TARGET>
+                      Test aid: check a click at (X, Y) meant for TARGET the way the
+                      agent does, then click (moved or refused as the check says)
     -h, --help        Show this help
     -V, --version     Show the version
 
@@ -104,6 +111,58 @@ fn main() -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("icon size"))?
                     .save(&path)?;
                 println!("{path}");
+                return Ok(());
+            }
+            "--ax-click" => {
+                // Test aid: check a click like the agent does, click, and put
+                // the pointer back. Clicks for real.
+                use enigo::Mouse;
+                let x: f64 = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("--ax-click X Y TARGET"))?;
+                let y: f64 = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("--ax-click X Y TARGET"))?;
+                let target = args.next().unwrap_or_default();
+                let under = ax::element_at(x, y);
+                let on = matches!(ax::decide((x, y), &target, under.clone(), &[]), ax::Check::Hit(_));
+                let near = if on { Vec::new() } else { ax::labelled_near((x, y), ax::SNAP, &target) };
+                let check = ax::decide((x, y), &target, under, &near);
+                println!("check={check:?}");
+                let at = match &check {
+                    ax::Check::Moved { to, .. } => to.center(),
+                    ax::Check::Wrong { .. } => {
+                        println!("refused");
+                        return Ok(());
+                    }
+                    _ => (x, y),
+                };
+                let mut e = enigo::Enigo::new(&enigo::Settings::default()).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let back = e.location().unwrap_or((0, 0));
+                control::fast::click(&mut e, at.0.round() as i32, at.1.round() as i32, enigo::Button::Left, 1)?;
+                let _ = e.move_mouse(back.0, back.1, enigo::Coordinate::Abs);
+                println!("clicked at ({:.0}, {:.0})", at.0, at.1);
+                return Ok(());
+            }
+            "--screenshot" => {
+                // Test aid: the main display, scaled like a live frame.
+                let path = args.next().ok_or_else(|| anyhow::anyhow!("--screenshot PATH"))?;
+                let img = capture::LiveFeed::primary_monitor()?.capture_image()?;
+                let f = capture::encode_frame(&img, 1280, 80);
+                std::fs::write(&path, &f.jpeg[..])?;
+                println!("{path} {}x{}", f.width, f.height);
+                return Ok(());
+            }
+            "--ax-at" => {
+                let x: f64 = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("--ax-at X Y"))?;
+                let y: f64 = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("--ax-at X Y"))?;
+                let target = args.next().unwrap_or_default();
+                let radius: f64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(ax::SNAP);
+                let t = std::time::Instant::now();
+                let under = ax::element_at(x, y);
+                let near = ax::labelled_near((x, y), radius, &target);
+                println!("trusted={} took={:?}", ax::trusted(), t.elapsed());
+                println!("under={under:?}");
+                for e in &near {
+                    println!("near={e:?}");
+                }
+                println!("check={:?}", ax::decide((x, y), &target, under, &near));
                 return Ok(());
             }
             other => anyhow::bail!("unknown argument {other:?} (see --help)"),

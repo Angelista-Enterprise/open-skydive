@@ -11,7 +11,7 @@ use crate::config::{Config, CoordinateSpace, ModelConfig, ToolProtocol};
 use crate::control::{button_from, Controller, Interrupted};
 use crate::guard::{self, Verdict};
 use crate::llm::{self, ChatModel, Flow, Message, Part, Request, StreamEvent, ToolCall, ToolSpec, Turn};
-use crate::{mcp, skills};
+use crate::{ax, mcp, skills};
 use crate::shared::{Annotation, Caption, FeedKind, Mark, Review, Ripple, Shared, Status};
 use crate::tools::{self, Action, AnnotateKind};
 use crate::transcript::Transcript;
@@ -105,6 +105,9 @@ pub struct Agent {
     browser: Option<String>,
     /// Recent open/quit actions, to stop the model repeating one in a loop.
     repeats: Repeats,
+    /// A click refused because something else was at its point: the
+    /// same click again goes through (the model looked and insists).
+    refused_click: Option<((i32, i32), String)>,
 }
 
 /// Opening or quitting the same thing again and again is a loop: the model
@@ -166,6 +169,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 hangup: false,
                 browser: None,
                 repeats: Repeats::default(),
+                refused_click: None,
             };
             agent.main_loop();
         })
@@ -901,6 +905,10 @@ fn instructions(
                and open_url over hunting with the mouse.\n\
              {narrate}- Verify results in the next frames before building on them. If something didn't \
                work, try another way.\n\
+             - When you click, put the element's label as it appears on screen in target \
+               (\"Polish\", \"Compose\"). The result says what was really clicked: believe it \
+               over what you expected, and never say something worked that the result or the \
+               screen doesn't show.\n\
              - The user's newest message always takes priority over earlier instructions.\n\
              - The user often speaks, and speech arrives in pieces as they pause: a message \
                like \"and then open LinkedIn\" continues the earlier request, so do the whole \
@@ -963,6 +971,38 @@ impl Agent {
         }
         // The window server applies the reorder on the next frame.
         std::thread::sleep(Duration::from_millis(40));
+    }
+
+    /// Look at what is really at a click's point (Accessibility), and
+    /// compare it with what the model says it is clicking.
+    fn check_click(&self, p: (i32, i32), target: Option<&str>) -> ax::Check {
+        if !ax::trusted() {
+            return ax::Check::Unknown;
+        }
+        let pf = (p.0 as f64, p.1 as f64);
+        let t = std::time::Instant::now();
+        let under = ax::element_at(pf.0, pf.1);
+        let target = target.unwrap_or("");
+        // Only search around when the point isn't already on it.
+        let on_it = matches!(ax::decide(pf, target, under.clone(), &[]), ax::Check::Hit(_));
+        let near = if on_it || ax::target_words(target).is_empty() {
+            Vec::new()
+        } else {
+            ax::labelled_near(pf, ax::SNAP, target)
+        };
+        let check = ax::decide(pf, target, under, &near);
+        log::info!("click check at {p:?} for {target:?} in {:?}: {check:?}", t.elapsed());
+        check
+    }
+
+    /// Screen points back to the model's coordinates.
+    fn screen_to_model(&self, sx: i32, sy: i32) -> (f64, f64) {
+        let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
+        let (fx, fy) = (sx as f64 / w.max(1) as f64, sy as f64 / h.max(1) as f64);
+        match self.coord_space {
+            CoordinateSpace::Normalized1000 => (fx * 1000.0, fy * 1000.0),
+            CoordinateSpace::Image => (fx * self.frame_size.0 as f64, fy * self.frame_size.1 as f64),
+        }
     }
 
     fn to_screen(&self, x: f64, y: f64) -> (i32, i32) {
@@ -1165,12 +1205,51 @@ impl Agent {
     fn perform(&mut self, action: &Action) -> Result<(String, After)> {
         let ok = |s: &str| Ok((s.to_string(), After::Continue));
         match action {
-            Action::Click { x, y, button, clicks } => {
-                let (sx, sy) = self.to_screen(*x, *y);
+            Action::Click { x, y, button, clicks, target } => {
+                let (mut sx, mut sy) = self.to_screen(*x, *y);
+                let check = self.check_click((sx, sy), target.as_deref());
+                let said = match &check {
+                    ax::Check::Hit(e) => format!("ok; clicked {}", e.describe()),
+                    ax::Check::Moved { to, from } => {
+                        let (cx, cy) = to.center();
+                        (sx, sy) = (cx.round() as i32, cy.round() as i32);
+                        let (mx, my) = self.screen_to_model(sx, sy);
+                        log::info!("click: moved onto {} at ({sx}, {sy})", to.describe());
+                        format!(
+                            "ok; your point was on {}, so clicked {} at its centre ({mx:.0}, {my:.0}) instead",
+                            from.as_ref().map(|f| f.describe()).unwrap_or_else(|| "nothing".into()),
+                            to.describe()
+                        )
+                    }
+                    ax::Check::Wrong { under } => {
+                        let key = ((sx, sy), target.clone().unwrap_or_default());
+                        let again = self.refused_click.as_ref().is_some_and(|((px, py), t)| {
+                            *t == key.1 && (px - sx).abs() <= 30 && (py - sy).abs() <= 30
+                        });
+                        if !again {
+                            log::info!("click: refused, {} is at ({sx}, {sy}), not {:?}", under.describe(), target);
+                            self.refused_click = Some(key);
+                            return ok(&format!(
+                                "not clicked: at that point is {}, not “{}”, and nothing named that \
+                                 is near it. Find “{}” in the newest frame and aim at its middle. \
+                                 (If it really is that element, click the same spot again to go ahead.)",
+                                under.describe(),
+                                target.as_deref().unwrap_or(""),
+                                target.as_deref().unwrap_or("")
+                            ));
+                        }
+                        format!("ok; clicked {} as you insisted", under.describe())
+                    }
+                    ax::Check::Unknown => match target {
+                        Some(_) => "ok; clicked, but what is there couldn't be confirmed: check the newest frame".into(),
+                        None => "ok".into(),
+                    },
+                };
+                self.refused_click = None;
                 self.clear_way(sx, sy);
                 self.ripple(sx, sy);
                 self.ctl_mut()?.click(sx, sy, button_from(button), *clicks)?;
-                ok("ok")
+                ok(&said)
             }
             Action::Move { x, y } => {
                 let (sx, sy) = self.to_screen(*x, *y);

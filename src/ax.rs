@@ -1,0 +1,566 @@
+//! What is on screen at a point, from the macOS Accessibility API: the
+//! button, link or field there, its label and its frame. Used to check a
+//! click before and after it happens ("is that really the Polish button?")
+//! instead of trusting that any change on screen meant it worked.
+//!
+//! The matching logic is plain Rust and tested everywhere; the lookups are
+//! macOS only and return nothing elsewhere.
+
+/// One element of another app's interface.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Element {
+    /// AXButton, AXLink, AXTextField, ...
+    pub role: String,
+    /// Its visible name: title, description, or placeholder.
+    pub label: String,
+    /// Screen points, top-left origin: x, y, width, height.
+    pub frame: (f64, f64, f64, f64),
+}
+
+impl Element {
+    pub fn center(&self) -> (f64, f64) {
+        (self.frame.0 + self.frame.2 / 2.0, self.frame.1 + self.frame.3 / 2.0)
+    }
+
+    fn contains(&self, p: (f64, f64)) -> bool {
+        p.0 >= self.frame.0
+            && p.0 <= self.frame.0 + self.frame.2
+            && p.1 >= self.frame.1
+            && p.1 <= self.frame.1 + self.frame.3
+    }
+
+    /// "button “Polish”", for the model.
+    pub fn describe(&self) -> String {
+        let kind = match self.role.trim_start_matches("AX") {
+            "StaticText" => "text",
+            "TextField" | "TextArea" => "text box",
+            "PopUpButton" => "menu button",
+            "MenuItem" => "menu item",
+            "CheckBox" => "checkbox",
+            "RadioButton" => "option",
+            "Button" => "button",
+            "Link" => "link",
+            "Image" => "image",
+            "Tab" => "tab",
+            "Cell" | "Row" => "row",
+            _ => "element",
+        };
+        if self.label.is_empty() {
+            format!("an unlabelled {kind}")
+        } else {
+            format!("{kind} \u{201c}{}\u{201d}", self.label)
+        }
+    }
+}
+
+/// Roles a click is meant for. A hit on text inside a button is a hit on
+/// the button.
+const ACTIONABLE: &[&str] = &[
+    "AXButton", "AXLink", "AXMenuItem", "AXMenuBarItem", "AXMenuButton", "AXCheckBox", "AXRadioButton",
+    "AXPopUpButton", "AXComboBox", "AXTextField", "AXTextArea", "AXTab", "AXDisclosureTriangle",
+    "AXIncrementor", "AXSlider", "AXCell", "AXRow", "AXSearchField", "AXSwitch", "AXToggle",
+];
+
+pub fn actionable(role: &str) -> bool {
+    ACTIONABLE.contains(&role)
+}
+
+/// Something a click can be meant for: a control, or a small piece of text
+/// or image (a label, an icon). Not a page, window or section, whose name
+/// (a page title) says nothing about where the click went.
+fn clickable(e: &Element) -> bool {
+    actionable(&e.role) || (matches!(e.role.as_str(), "AXStaticText" | "AXImage") && e.frame.2 * e.frame.3 <= 400.0 * 120.0)
+}
+
+/// Words that describe the kind of thing, not which one.
+const FILLER: &[&str] = &[
+    "a", "an", "the", "on", "click", "clicking", "press", "tap", "select", "open", "button", "link", "icon",
+    "tab", "menu", "item", "field", "box", "text", "option", "checkbox", "to", "of", "in", "at", "for", "my",
+    "it", "this", "that", "and", "then", "into", "inside", "top", "bottom", "left", "right", "new",
+];
+
+fn words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect()
+}
+
+/// The words that name the target: "Click the Polish button" → ["polish"].
+pub fn target_words(target: &str) -> Vec<String> {
+    words(target).into_iter().filter(|w| !FILLER.contains(&w.as_str())).collect()
+}
+
+/// How well a label names the target: 0 = not at all, higher is better.
+pub fn score(label: &str, target: &[String]) -> u32 {
+    if target.is_empty() {
+        return 0;
+    }
+    let lw = words(label);
+    if lw.is_empty() {
+        return 0;
+    }
+    let has = |t: &String| {
+        lw.iter().any(|w| {
+            w == t || (t.len() >= 4 && w.starts_with(t.as_str())) || (w.len() >= 4 && t.starts_with(w.as_str()))
+        })
+    };
+    let found = target.iter().filter(|t| has(t)).count();
+    if found < target.len() {
+        // Most of a long name ("Send email now") is still a match.
+        if target.len() >= 3 && found * 3 >= target.len() * 2 {
+            return 1;
+        }
+        return 0;
+    }
+    // Every target word is there; a label that is just those words wins.
+    // A sentence that mentions the word is text, not the control.
+    let extra = lw.len().saturating_sub(target.len()) as u32;
+    if extra > 4 {
+        return 0;
+    }
+    10 - extra
+}
+
+/// What to do about a click aimed at `p` and meant for `target`, given the
+/// element under `p` and labelled elements near it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Check {
+    /// Nothing to go on (no target named, or no accessibility info here).
+    Unknown,
+    /// The element under the point is the target.
+    Hit(Element),
+    /// The point is off; the target is nearby: click its centre instead.
+    Moved { to: Element, from: Option<Element> },
+    /// Under the point is something else, and nothing near it is named
+    /// like the target.
+    Wrong { under: Element },
+}
+
+/// How far from the aimed point a same-named element may be to move the
+/// click there (screen points). Further away is likely a different one.
+pub const SNAP: f64 = 160.0;
+
+pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Element]) -> Check {
+    let tw = target_words(target);
+    if tw.is_empty() {
+        return match under {
+            Some(e) if !e.label.is_empty() => Check::Hit(e),
+            _ => Check::Unknown,
+        };
+    }
+    if let Some(e) = &under
+        && clickable(e)
+        && score(&e.label, &tw) > 0
+    {
+        return Check::Hit(e.clone());
+    }
+    let dist = |e: &Element| {
+        if e.contains(p) {
+            return 0.0;
+        }
+        let c = e.center();
+        (c.0 - p.0).hypot(c.1 - p.1)
+    };
+    let scored: Vec<_> = nearby
+        .iter()
+        .filter(|e| clickable(e) && e.frame.2 >= 4.0 && e.frame.3 >= 4.0)
+        // Hidden copies sit off screen (negative or far-out positions).
+        .filter(|e| e.frame.0 + e.frame.2 > 0.0 && e.frame.1 + e.frame.3 > 0.0 && e.frame.0 < 20000.0 && e.frame.1 < 20000.0)
+        .map(|e| (score(&e.label, &tw), dist(e), e))
+        .filter(|(s, _, _)| *s > 0)
+        .collect();
+    // Close to the aim: the model was a little off. Best name, then nearest.
+    let near = scored
+        .iter()
+        .filter(|(_, d, _)| *d <= SNAP)
+        .max_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    // Anywhere in the window: the model's pointing is often hundreds of
+    // points off while the name it gives is right.
+    let anywhere = || scored.iter().max_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    if let Some((_, _, e)) = near.or_else(anywhere) {
+        return Check::Moved { to: (*e).clone(), from: under };
+    }
+    match under {
+        // An unlabelled or plain-text spot says little: the model may be
+        // aiming at an icon the accessibility tree doesn't name.
+        Some(e) if actionable(&e.role) && !e.label.is_empty() => Check::Wrong { under: e },
+        _ => Check::Unknown,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use mac::{element_at, labelled_near, trusted};
+
+#[cfg(not(target_os = "macos"))]
+pub fn element_at(_: f64, _: f64) -> Option<Element> {
+    None
+}
+#[cfg(not(target_os = "macos"))]
+pub fn labelled_near(_: (f64, f64), _: f64, _: &str) -> Vec<Element> {
+    Vec::new()
+}
+#[cfg(not(target_os = "macos"))]
+pub fn trusted() -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::{Element, actionable, score, target_words};
+    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::time::{Duration, Instant};
+
+    type CFTypeRef = *const c_void;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct CGSize {
+        w: f64,
+        h: f64,
+    }
+
+    const UTF8: u32 = 0x0800_0100;
+    const AX_POINT: u32 = 1;
+    const AX_SIZE: u32 = 2;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+        fn AXUIElementCreateSystemWide() -> CFTypeRef;
+        fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+        fn AXUIElementCopyElementAtPosition(e: CFTypeRef, x: f32, y: f32, out: *mut CFTypeRef) -> i32;
+        fn AXUIElementCopyAttributeValue(e: CFTypeRef, attr: CFTypeRef, out: *mut CFTypeRef) -> i32;
+        fn AXUIElementSetAttributeValue(e: CFTypeRef, attr: CFTypeRef, v: CFTypeRef) -> i32;
+        fn AXUIElementGetPid(e: CFTypeRef, pid: *mut i32) -> i32;
+        fn AXUIElementSetMessagingTimeout(e: CFTypeRef, secs: f32) -> i32;
+        fn AXValueGetValue(v: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: CFTypeRef;
+        fn CFRelease(r: CFTypeRef);
+        fn CFRetain(r: CFTypeRef) -> CFTypeRef;
+        fn CFGetTypeID(r: CFTypeRef) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFStringCreateWithCString(alloc: CFTypeRef, s: *const c_char, enc: u32) -> CFTypeRef;
+        fn CFStringGetCString(s: CFTypeRef, buf: *mut c_char, len: isize, enc: u32) -> bool;
+        fn CFArrayGetCount(a: CFTypeRef) -> isize;
+        fn CFArrayGetValueAtIndex(a: CFTypeRef, i: isize) -> CFTypeRef;
+    }
+
+    /// An owned Core Foundation reference, released on drop.
+    struct Owned(CFTypeRef);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) }
+            }
+        }
+    }
+
+    fn retained(r: CFTypeRef) -> Owned {
+        Owned(unsafe { CFRetain(r) })
+    }
+
+    fn cfstr(s: &str) -> Owned {
+        let c = CString::new(s).unwrap_or_default();
+        Owned(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) })
+    }
+
+    fn string_of(r: CFTypeRef) -> Option<String> {
+        if r.is_null() || unsafe { CFGetTypeID(r) != CFStringGetTypeID() } {
+            return None;
+        }
+        let mut buf = vec![0 as c_char; 2048];
+        if !unsafe { CFStringGetCString(r, buf.as_mut_ptr(), buf.len() as isize, UTF8) } {
+            return None;
+        }
+        Some(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
+    }
+
+    fn attr(e: CFTypeRef, name: &str) -> Option<Owned> {
+        let key = cfstr(name);
+        let mut out: CFTypeRef = std::ptr::null();
+        let err = unsafe { AXUIElementCopyAttributeValue(e, key.0, &mut out) };
+        (err == 0 && !out.is_null()).then_some(Owned(out))
+    }
+
+    fn attr_string(e: CFTypeRef, name: &str) -> Option<String> {
+        attr(e, name)
+            .and_then(|v| string_of(v.0))
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty())
+    }
+
+    fn children(e: CFTypeRef) -> Vec<Owned> {
+        let Some(kids) = attr(e, "AXChildren") else { return Vec::new() };
+        if unsafe { CFGetTypeID(kids.0) != CFArrayGetTypeID() } {
+            return Vec::new();
+        }
+        let n = unsafe { CFArrayGetCount(kids.0) }.min(500);
+        (0..n)
+            .map(|i| unsafe { CFArrayGetValueAtIndex(kids.0, i) })
+            .filter(|k| !k.is_null())
+            .map(retained)
+            .collect()
+    }
+
+    fn frame(e: CFTypeRef) -> Option<(f64, f64, f64, f64)> {
+        let pos = attr(e, "AXPosition")?;
+        let size = attr(e, "AXSize")?;
+        let mut p = CGPoint::default();
+        let mut s = CGSize::default();
+        let ok = unsafe {
+            AXValueGetValue(pos.0, AX_POINT, &mut p as *mut CGPoint as *mut c_void)
+                && AXValueGetValue(size.0, AX_SIZE, &mut s as *mut CGSize as *mut c_void)
+        };
+        ok.then_some((p.x, p.y, s.w, s.h))
+    }
+
+    fn label(e: CFTypeRef, role: &str) -> String {
+        // A field's value is what was typed, not its name.
+        let value = if matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField") {
+            "AXPlaceholderValue"
+        } else {
+            "AXValue"
+        };
+        for n in ["AXTitle", "AXDescription", value, "AXHelp"] {
+            if let Some(s) = attr_string(e, n) {
+                return crate::tools::ellipsize(&s, 80);
+            }
+        }
+        // A web button often names itself only through its text inside.
+        if actionable(role) {
+            for k in children(e).iter().take(4) {
+                for a in ["AXValue", "AXTitle", "AXDescription"] {
+                    if let Some(s) = attr_string(k.0, a) {
+                        return crate::tools::ellipsize(&s, 80);
+                    }
+                }
+            }
+        }
+        String::new()
+    }
+
+    fn element(e: CFTypeRef) -> Option<Element> {
+        let role = attr_string(e, "AXRole").unwrap_or_default();
+        let frame = frame(e)?;
+        Some(Element { label: label(e, &role), role, frame })
+    }
+
+    /// Chromium browsers (Chrome, Brave, Arc, Comet, Edge) build the tree
+    /// of a web page only when an assistive app asks for it. Returns
+    /// whether this is the first time we asked this app.
+    fn wake(pid: i32) -> bool {
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        static WOKEN: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
+        let mut w = WOKEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !w.get_or_insert_with(HashSet::new).insert(pid) {
+            return false;
+        }
+        let app = Owned(unsafe { AXUIElementCreateApplication(pid) });
+        let key = cfstr("AXManualAccessibility");
+        unsafe { AXUIElementSetAttributeValue(app.0, key.0, kCFBooleanTrue) };
+        true
+    }
+
+    pub fn trusted() -> bool {
+        unsafe { AXIsProcessTrusted() }
+    }
+
+    fn raw_at(x: f64, y: f64) -> Option<Owned> {
+        let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
+        unsafe { AXUIElementSetMessagingTimeout(sys.0, 0.25) };
+        let mut out: CFTypeRef = std::ptr::null();
+        let err = unsafe { AXUIElementCopyElementAtPosition(sys.0, x as f32, y as f32, &mut out) };
+        (err == 0 && !out.is_null()).then_some(Owned(out))
+    }
+
+    /// The deepest element at the point, waking a browser's page tree the
+    /// first time.
+    fn hit(x: f64, y: f64) -> Option<Owned> {
+        let h = raw_at(x, y)?;
+        let mut pid = 0;
+        if unsafe { AXUIElementGetPid(h.0, &mut pid) } == 0 && pid > 0 && wake(pid) {
+            // The page's tree is built on request: look again.
+            std::thread::sleep(Duration::from_millis(150));
+            return raw_at(x, y).or(Some(h));
+        }
+        Some(h)
+    }
+
+    /// The clickable thing at (x, y) in screen points: the button, link or
+    /// field containing the deepest element there, or that element.
+    pub fn element_at(x: f64, y: f64) -> Option<Element> {
+        let h = hit(x, y)?;
+        let deepest = element(h.0);
+        let mut cur = retained(h.0);
+        for _ in 0..5 {
+            let role = attr_string(cur.0, "AXRole").unwrap_or_default();
+            if actionable(&role) {
+                return element(cur.0);
+            }
+            match attr(cur.0, "AXParent") {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        deepest
+    }
+
+    /// Elements within `radius` of `p` whose label names `target`, in the
+    /// window under `p`. Bounded in time and size: a huge page is cut short
+    /// rather than holding up the click.
+    pub fn labelled_near(p: (f64, f64), radius: f64, target: &str) -> Vec<Element> {
+        let tw = target_words(target);
+        if tw.is_empty() {
+            return Vec::new();
+        }
+        let win = hit(p.0, p.1).and_then(|h| attr(h.0, "AXWindow").or_else(|| attr(h.0, "AXTopLevelUIElement")));
+        let mut out = win.as_ref().map(|w| search(w, p, radius, &tw, 400)).unwrap_or_default();
+        // Nothing by that name around the aim: look through the whole front
+        // window (where the model's point may not even be).
+        if out.is_empty()
+            && let Some(front) = front_window()
+        {
+            out = search(&front, p, f64::INFINITY, &tw, 700);
+        }
+        out
+    }
+
+    fn front_window() -> Option<Owned> {
+        let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
+        let app = attr(sys.0, "AXFocusedApplication")?;
+        let mut pid = 0;
+        if unsafe { AXUIElementGetPid(app.0, &mut pid) } == 0 && pid > 0 && wake(pid) {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"))
+    }
+
+    fn search(win: &Owned, p: (f64, f64), radius: f64, tw: &[String], ms: u64) -> Vec<Element> {
+        let target = tw.join(" ");
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        let mut out = Vec::new();
+        let mut stack = vec![retained(win.0)];
+        let mut seen = 0;
+        while let Some(e) = stack.pop() {
+            seen += 1;
+            if seen > 8000 || Instant::now() > deadline {
+                log::info!("ax: search for {target:?} cut short after {seen} elements");
+                break;
+            }
+            let fr = frame(e.0);
+            // A branch whose box is far from the point holds nothing near it.
+            if let Some((x, y, w, h)) = fr
+                && w > 1.0
+                && h > 1.0
+            {
+                let dx = (x - p.0).max(p.0 - (x + w)).max(0.0);
+                let dy = (y - p.1).max(p.1 - (y + h)).max(0.0);
+                if dx.hypot(dy) > radius {
+                    continue;
+                }
+            }
+            let role = attr_string(e.0, "AXRole").unwrap_or_default();
+            if (actionable(&role) || role == "AXStaticText" || role == "AXImage")
+                && let Some(frame) = fr
+            {
+                let l = label(e.0, &role);
+                if score(&l, tw) > 0 {
+                    out.push(Element { role, label: l, frame });
+                }
+            }
+            stack.extend(children(e.0));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn el(role: &str, label: &str, x: f64, y: f64, w: f64, h: f64) -> Element {
+        Element { role: role.into(), label: label.into(), frame: (x, y, w, h) }
+    }
+
+    #[test]
+    fn target_names() {
+        assert_eq!(target_words("Click the Polish button"), vec!["polish"]);
+        assert_eq!(target_words("Compose"), vec!["compose"]);
+        assert!(score("Polish", &target_words("Polish button")) > score("Polish and refine draft", &target_words("Polish")));
+        assert!(score("Polish", &target_words("Click on Polish button")) > 0);
+        assert_eq!(score("Describe your changes", &target_words("Polish button")), 0);
+        // Found on the real screen: a sentence that mentions it.
+        assert_eq!(score("If so, the new build will open Compose and click Polish without looping.", &target_words("Polish")), 0);
+        assert!(score("Send (⌘Enter)", &target_words("Send button")) > 0);
+    }
+
+    /// The miss from the log: aimed at Polish, landed in the "Describe
+    /// your changes" box beside it, reported "ok", and the model moved on.
+    #[test]
+    fn a_near_miss_moves_onto_the_named_button() {
+        let polish = el("AXButton", "Polish", 455.0, 873.0, 60.0, 26.0);
+        let field = el("AXTextField", "Describe your changes", 200.0, 873.0, 250.0, 26.0);
+        let c = decide((448.0, 885.0), "Click on Polish button", Some(field.clone()), std::slice::from_ref(&polish));
+        assert_eq!(c, Check::Moved { to: polish.clone(), from: Some(field) });
+        let c = decide((480.0, 885.0), "Polish", Some(polish.clone()), std::slice::from_ref(&polish));
+        assert_eq!(c, Check::Hit(polish));
+    }
+
+    #[test]
+    fn a_different_button_is_wrong() {
+        let discard = el("AXButton", "Discard draft", 900.0, 880.0, 30.0, 30.0);
+        let c = decide((910.0, 890.0), "Send", Some(discard.clone()), &[]);
+        assert_eq!(c, Check::Wrong { under: discard });
+    }
+
+    #[test]
+    fn no_information_is_not_a_verdict() {
+        assert_eq!(decide((1.0, 1.0), "", None, &[]), Check::Unknown);
+        assert_eq!(decide((1.0, 1.0), "Polish", None, &[]), Check::Unknown);
+        let blank = el("AXGroup", "", 0.0, 0.0, 900.0, 900.0);
+        assert_eq!(decide((1.0, 1.0), "Polish", Some(blank), &[]), Check::Unknown);
+        // Found on the real screen: the page title named the target.
+        let page = el("AXWebArea", "Polish fixture", 0.0, 119.0, 1470.0, 754.0);
+        assert_eq!(decide((720.0, 450.0), "Polish", Some(page), &[]), Check::Unknown);
+    }
+
+    /// From the real model: asked to click Polish at (340, 494), it aimed
+    /// at (722, 644), but named it right.
+    #[test]
+    fn a_far_miss_is_found_by_name() {
+        let polish = el("AXButton", "Polish", 314.0, 479.0, 53.0, 30.0);
+        let tab = el("AXRadioButton", "Polish fixture", 1268.0, 32.0, 126.0, 41.0);
+        let c = decide((722.0, 644.0), "Polish", None, &[tab.clone(), polish.clone()]);
+        assert_eq!(c, Check::Moved { to: polish, from: None });
+        // A namesake near the aim beats a better name far away.
+        let c = decide((1300.0, 50.0), "Polish", None, &[tab.clone(), el("AXButton", "Polish", 314.0, 479.0, 53.0, 30.0)]);
+        assert_eq!(c, Check::Moved { to: tab, from: None });
+    }
+
+    #[test]
+    fn off_screen_copies_are_ignored() {
+        let hidden = el("AXButton", "Polish", -9999.0, -9999.0, 53.0, 30.0);
+        assert_eq!(decide((300.0, 300.0), "Polish", None, &[hidden]), Check::Unknown);
+    }
+
+    #[test]
+    fn the_closest_of_two_is_chosen() {
+        let a = el("AXButton", "Reply", 100.0, 100.0, 40.0, 20.0);
+        let b = el("AXButton", "Reply", 200.0, 100.0, 40.0, 20.0);
+        let c = decide((205.0, 140.0), "Reply", None, &[a, b.clone()]);
+        assert_eq!(c, Check::Moved { to: b, from: None });
+    }
+}

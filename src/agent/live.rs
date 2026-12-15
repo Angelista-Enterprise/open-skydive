@@ -161,6 +161,9 @@ impl Agent {
         // would only repeat the summary out loud.
         let mut done_reported = false;
         let mut wrapup = Wrapup::default();
+        // Why the last step may not have worked: `done` is held once while
+        // this is set, so the model looks before it says it finished.
+        let mut doubt: Option<String> = None;
         let _ = crate::speech::take_live_barge();
 
         'session: loop {
@@ -295,6 +298,17 @@ impl Agent {
                             let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output: output.into() });
                             continue 'session;
                         }
+                        if is_done
+                            && let Some(why) = doubt.take()
+                        {
+                            log::info!("live: held back done ({why})");
+                            let output = format!(
+                                "not finished: {why}. Look at the newest frame and make sure the task really \
+                                 happened; fix it if not. If it is done, call done again."
+                            );
+                            let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
+                            continue 'session;
+                        }
                         let click_at = match planned.as_ref().map(|p| &p.action) {
                             Some(crate::tools::Action::Click { x, y, .. }) => Some((*x, *y)),
                             _ => None,
@@ -384,6 +398,11 @@ impl Agent {
                                 last_captured = f.captured;
                                 last_frame_sent = Instant::now();
                                 let _ = tx.send(Input::Frame(f.jpeg.to_vec()));
+                                if click_at.is_some() {
+                                    doubt = (!changed).then(|| "the screen didn't change after your last click".to_string());
+                                } else if changed {
+                                    doubt = None;
+                                }
                                 if let Some(p) = click_at {
                                     stuck.record(p, changed);
                                     if !changed {
@@ -411,6 +430,9 @@ impl Agent {
                         if acts {
                             done_reported = false;
                             wrapup.action();
+                        }
+                        if output.starts_with("not clicked") {
+                            doubt = Some("your last click was refused, so it didn't happen".into());
                         }
                         if is_done {
                             done_reported = true;
@@ -914,6 +936,47 @@ mod live_probe {
         }
         let _ = tx.send(Input::Close);
         r
+    }
+
+    /// Where the model clicks for "click X" on a saved screenshot, and
+    /// what it names as the target. Prints screen points for `--ax-at`.
+    /// PROBE_FRAME=shot.jpg PROBE_ASK="Click the Polish button." cargo test --release click_probe -- --ignored --nocapture
+    #[test]
+    #[ignore = "talks to the live model; needs the realtime key"]
+    fn click_probe() {
+        let cfg = crate::config::Config::load().expect("config");
+        let jpeg = std::fs::read(std::env::var("PROBE_FRAME").expect("PROBE_FRAME")).expect("frame");
+        let ask = std::env::var("PROBE_ASK").unwrap_or_else(|_| "Click the Polish button.".into());
+        let screen = (1470, 956);
+        let rounds: usize = std::env::var("PROBE_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        for round in 0..rounds {
+            let (system, specs) = setup(&cfg, screen, (1280, 832), CoordinateSpace::Normalized1000);
+            let (tx, rx) = realtime::connect(&cfg.realtime, &system, &specs).expect("connect");
+            let _ = tx.send(Input::Frame(jpeg.clone()));
+            let _ = tx.send(Input::Text(ask.clone()));
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let mut got = None;
+            while got.is_none() && Instant::now() < deadline {
+                let Ok(out) = rx.recv_timeout(Duration::from_millis(200)) else { continue };
+                if let Output::ToolCall(call) = out {
+                    if call.name == "click" {
+                        got = Some(call.args.clone());
+                    }
+                    let _ = tx.send(Input::ToolResult { call_id: call.id, name: call.name, output: "ok".into() });
+                }
+            }
+            let _ = tx.send(Input::Close);
+            match got {
+                Some(a) => {
+                    let x = a.get("x").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                    let y = a.get("y").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                    let sx = (x / 1000.0 * screen.0 as f64).round();
+                    let sy = (y / 1000.0 * screen.1 as f64).round();
+                    println!("CLICK r{round} screen=({sx}, {sy}) target={:?} args={a}", a.get("target").and_then(|t| t.as_str()).unwrap_or(""));
+                }
+                None => println!("CLICK r{round} none"),
+            }
+        }
     }
 
     #[test]

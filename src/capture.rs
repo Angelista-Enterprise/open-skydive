@@ -282,7 +282,7 @@ impl LiveFeed {
         }
     }
 
-    fn primary_monitor() -> anyhow::Result<xcap::Monitor> {
+    pub(crate) fn primary_monitor() -> anyhow::Result<xcap::Monitor> {
         let monitors = xcap::Monitor::all()?;
         let mut primary = None;
         for m in &monitors {

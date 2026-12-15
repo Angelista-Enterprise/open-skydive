@@ -263,7 +263,7 @@ impl Controller {
 }
 
 /// Direct, unanimated clicks for the reflex engine.
-mod fast {
+pub(crate) mod fast {
     use anyhow::{anyhow, Result};
     use enigo::{Button, Enigo};
 
