@@ -130,6 +130,13 @@ impl Repeats {
         self.seen.push_back((key.to_string(), now));
         true
     }
+
+    /// It failed: an attempt that didn't run doesn't count as a repeat.
+    fn forget(&mut self, key: &str) {
+        if let Some(i) = self.seen.iter().rposition(|(k, _)| k == key) {
+            self.seen.remove(i);
+        }
+    }
 }
 
 pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sender<AgentCmd> {
@@ -1071,11 +1078,15 @@ impl Agent {
             },
         }
 
-        if matches!(
+        // The whole action, not its short description: two different
+        // long URLs (or emails to one person) are not a repeat.
+        let repeat_key = matches!(
             planned.action,
             Action::OpenApp { .. } | Action::OpenUrl { .. } | Action::QuitApp { .. } | Action::ComposeEmail { .. }
         )
-            && !self.repeats.allow(&desc, Instant::now())
+        .then(|| format!("{:?}", planned.action));
+        if let Some(key) = &repeat_key
+            && !self.repeats.allow(key, Instant::now())
         {
             log::info!("skipped a repeated action: {desc}");
             return (
@@ -1094,6 +1105,11 @@ impl Agent {
         }
 
         let result = self.perform(&planned.action);
+        if result.is_err()
+            && let Some(key) = &repeat_key
+        {
+            self.repeats.forget(key);
+        }
         if planned.action.is_input() {
             self.last_input_at = Some(Instant::now());
         }
@@ -1141,6 +1157,7 @@ impl Agent {
                 let a = self.to_screen(*x1, *y1);
                 let b = self.to_screen(*x2, *y2);
                 self.clear_way(a.0, a.1);
+                self.clear_way(b.0, b.1);
                 self.ctl_mut()?.drag(a, b)?;
                 ok("ok")
             }
@@ -1822,6 +1839,12 @@ mod repeat_tests {
         assert!(r.allow("Quitting Safari", t + Duration::from_secs(5)));
         // Once the window has passed, it may run again.
         assert!(r.allow("Opening Brave Browser", t + Duration::from_secs(40)));
+        // A failed attempt doesn't count.
+        let mut r = Repeats::default();
+        assert!(r.allow("Opening Brave Browser", t));
+        r.forget("Opening Brave Browser");
+        assert!(r.allow("Opening Brave Browser", t));
+        assert!(r.allow("Opening Brave Browser", t));
     }
 }
 

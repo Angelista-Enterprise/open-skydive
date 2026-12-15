@@ -138,6 +138,9 @@ impl Agent {
         let fps = if rt.frames_per_second > 0.0 { rt.frames_per_second } else { 1.0 };
         let frame_every = Duration::from_secs_f32(1.0 / fps.clamp(0.2, 4.0));
         let mut last_frame_at = Instant::now() - Duration::from_secs(10);
+        // The capture time of the last frame sent: a still screen is not
+        // sent again (each frame costs the model context).
+        let mut last_captured = Instant::now() - Duration::from_secs(10);
         let mut last_frame_sent = Instant::now() - Duration::from_secs(10);
         let mut user_text = String::new();
         let mut model_text = String::new();
@@ -208,6 +211,8 @@ impl Agent {
                         }
                         self.shared.ui.lock().live_partial = user_text.clone();
                         if done && !user_text.trim().is_empty() {
+                            // A new request: whatever Stop cut off is over.
+                            halted = false;
                             let t = std::mem::take(&mut user_text);
                             self.shared.ui.lock().live_partial.clear();
                             self.shared.push_feed(FeedKind::User, t.trim().to_string());
@@ -216,8 +221,9 @@ impl Agent {
                         self.shared.repaint();
                     }
                     Ok(Output::ModelTranscript { text, done }) => {
+                        // (Not a sign the turn is open: transcripts can
+                        // arrive after the turn is complete.)
                         if !done {
-                            turn_open = true;
                             crate::speech::note_live_said(&text);
                         }
                         if done {
@@ -240,8 +246,12 @@ impl Agent {
                         }
                     }
                     Ok(Output::ToolCall(call)) => {
-                        turn_open = true;
                         log::info!("live: tool call {} {}", call.name, call.args);
+                        if realtime::take_cancelled(&call.id) {
+                            log::info!("live: skipped {}: the model cancelled it", call.name);
+                            continue 'session;
+                        }
+                        turn_open = true;
                         // Stop may be waiting in the other channel: honour it first.
                         if self.shared.stop_requested() {
                             self.halt(player.as_ref(), true, &mut halted);
@@ -282,6 +292,17 @@ impl Agent {
                             Some(crate::tools::Action::Click { x, y, .. }) => Some((*x, *y)),
                             _ => None,
                         };
+                        // Opening an app, page or compose window takes a
+                        // moment to show: wait for it rather than for calm.
+                        let opens = matches!(
+                            planned.as_ref().map(|p| &p.action),
+                            Some(
+                                crate::tools::Action::OpenApp { .. }
+                                    | crate::tools::Action::OpenUrl { .. }
+                                    | crate::tools::Action::ComposeEmail { .. }
+                                    | crate::tools::Action::QuitApp { .. }
+                            )
+                        );
                         // Clicking again where clicks just did nothing: refuse.
                         if let Some(p) = click_at
                             && stuck.refuses(p)
@@ -297,6 +318,13 @@ impl Agent {
                         let acted_at = Instant::now();
                         let (result, after) = self.execute(&call);
                         log::info!("live: {} -> {}", call.name, clip(&result, 200));
+                        // Typed during a review: it cancelled the action and
+                        // is the user's new direction.
+                        for t in std::mem::take(&mut self.pending) {
+                            self.shared.push_feed(FeedKind::User, t.clone());
+                            self.log("user", &t);
+                            let _ = tx.send(Input::Text(t));
+                        }
                         if self.hangup {
                             hung_up = true;
                             break 'session;
@@ -314,6 +342,16 @@ impl Agent {
                             // input (typing, tab) barely changes the screen,
                             // so it only waits for it to settle.
                             let seen = match (&before, click_at) {
+                                (Some(b), None) if opens => {
+                                    let (f, changed) = self.feed.wait_reaction(
+                                        b,
+                                        acted_at,
+                                        CHANGE_MIN,
+                                        Duration::from_millis(4000),
+                                        Duration::from_millis(1200),
+                                    );
+                                    f.map(|f| (f, changed))
+                                }
                                 (Some(b), Some(_)) => {
                                     let (f, changed) = self.feed.wait_reaction(
                                         b,
@@ -335,6 +373,7 @@ impl Agent {
                                 }
                                 self.frame_size = (f.width, f.height);
                                 last_frame_at = f.at;
+                                last_captured = f.captured;
                                 last_frame_sent = Instant::now();
                                 let _ = tx.send(Input::Frame(f.jpeg.to_vec()));
                                 if let Some(p) = click_at {
@@ -342,11 +381,17 @@ impl Agent {
                                     if !changed {
                                         log::info!("live: click at ({:.0}, {:.0}) changed nothing", p.0, p.1);
                                         output.push_str(
-                                            "; but nothing visibly changed for 2.5 seconds. Fine if you clicked \
-                                             into a text box (type next); otherwise the click probably missed, \
-                                             so check the newest frame before trying again.",
+                                            "; but the screen barely changed in 2.5 seconds. Fine if it was a \
+                                             small change (a text box getting the cursor: type next; a \
+                                             checkbox); otherwise the click probably missed, so check the \
+                                             newest frame before trying again.",
                                         );
                                     }
+                                } else if opens && !changed {
+                                    output.push_str(
+                                        "; nothing has appeared on screen yet (it may still be loading). Don't \
+                                         open it again; look at the newest frame before the next step.",
+                                    );
                                 } else if changed {
                                     stuck.reset();
                                 }
@@ -365,6 +410,11 @@ impl Agent {
                         if !matches!(self.shared.status(), Status::Review(_) | Status::Paused) {
                             self.shared.set_status(Status::Listening);
                         }
+                    }
+                    Ok(Output::CallsEnd) => {
+                        // The next calls are planned after seeing these
+                        // results (and the screens that came with them).
+                        batch_jumped = false;
                     }
                     Ok(Output::Restarted) => {
                         log::info!("live: reconnected on a fresh session");
@@ -397,6 +447,7 @@ impl Agent {
                         break 'session;
                     }
                     Ok(super::AgentCmd::Message(t)) | Ok(super::AgentCmd::Chat(t)) => {
+                        halted = false;
                         self.shared.push_feed(FeedKind::User, t.clone());
                         self.log("user", &t);
                         let _ = tx.send(Input::Text(t));
@@ -429,10 +480,13 @@ impl Agent {
                         && let Some(f) = self.feed.wait_newer_than(last_frame_at, Duration::ZERO)
                         && f.at > last_frame_at
                     {
-                        self.frame_size = (f.width, f.height);
                         last_frame_at = f.at;
-                        last_frame_sent = Instant::now();
-                        let _ = tx.send(Input::Frame(f.jpeg.to_vec()));
+                        if f.captured > last_captured {
+                            self.frame_size = (f.width, f.height);
+                            last_captured = f.captured;
+                            last_frame_sent = Instant::now();
+                            let _ = tx.send(Input::Frame(f.jpeg.to_vec()));
+                        }
                     }
                     if self.shared.stop_requested() {
                         self.halt(player.as_ref(), turn_open, &mut halted);
@@ -505,6 +559,7 @@ fn batch_gate(acts: bool, is_done: bool, batch_jumped: bool, done_reported: bool
 struct StuckClicks {
     spot: Option<(f64, f64)>,
     misses: u32,
+    last_miss: Option<Instant>,
 }
 
 impl StuckClicks {
@@ -515,24 +570,32 @@ impl StuckClicks {
         (a.0 - b.0).hypot(a.1 - b.1) <= Self::NEAR
     }
 
+    /// Misses older than this are forgotten: the page has likely moved on.
+    const FORGET: Duration = Duration::from_secs(20);
+
     fn refuses(&self, p: (f64, f64)) -> bool {
-        self.misses >= 2 && self.spot.is_some_and(|s| Self::near(s, p))
+        self.misses >= 2
+            && self.last_miss.is_some_and(|t| t.elapsed() < Self::FORGET)
+            && self.spot.is_some_and(|s| Self::near(s, p))
     }
 
     fn record(&mut self, p: (f64, f64), changed: bool) {
         if changed {
             self.reset();
-        } else if self.spot.is_some_and(|s| Self::near(s, p)) {
+            return;
+        }
+        let fresh = self.last_miss.is_some_and(|t| t.elapsed() < Self::FORGET);
+        if fresh && self.spot.is_some_and(|s| Self::near(s, p)) {
             self.misses += 1;
         } else {
             self.spot = Some(p);
             self.misses = 1;
         }
+        self.last_miss = Some(Instant::now());
     }
 
     fn reset(&mut self) {
-        self.spot = None;
-        self.misses = 0;
+        *self = Self::default();
     }
 }
 
@@ -585,6 +648,18 @@ mod tests {
         assert!(s.refuses((114.0, 271.0)));
         // Somewhere else is fine.
         assert!(!s.refuses((60.0, 193.0)));
+    }
+
+    #[test]
+    fn old_misses_are_forgotten() {
+        let mut s = StuckClicks::default();
+        s.record((98.0, 268.0), false);
+        s.record((98.0, 268.0), false);
+        assert!(s.refuses((98.0, 268.0)));
+        s.last_miss = Some(std::time::Instant::now() - StuckClicks::FORGET);
+        assert!(!s.refuses((98.0, 268.0)), "the page has moved on since");
+        s.record((98.0, 268.0), false);
+        assert!(!s.refuses((98.0, 268.0)), "a stale miss starts a new count");
     }
 
     #[test]

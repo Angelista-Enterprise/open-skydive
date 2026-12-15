@@ -240,9 +240,11 @@ impl Protocol for Gemini {
                 };
                 out.push(Event::Out(Output::ToolCall(ToolCall { id, name: name.into(), args })));
             }
+            out.push(Event::Out(Output::CallsEnd));
         }
         if let Some(ids) = v.pointer("/toolCallCancellation/ids").and_then(Value::as_array) {
             log::info!("gemini: tool calls cancelled: {ids:?}");
+            super::note_cancelled(ids.iter().filter_map(Value::as_str).map(String::from));
         }
         if let Some(u) = v.get("sessionResumptionUpdate") {
             let resumable = u.get("resumable").and_then(Value::as_bool).unwrap_or(false);
@@ -537,8 +539,13 @@ mod tests {
             vec![
                 Event::Out(Output::ToolCall(ToolCall { id: "fc-1".into(), name: "click".into(), args: json!({"x": 10, "y": 20}) })),
                 Event::Out(Output::ToolCall(ToolCall { id: "gemini_call_1".into(), name: "done".into(), args: json!({}) })),
+                Event::Out(Output::CallsEnd),
             ]
         );
+        // A cancellation is known at once, even with the calls still queued.
+        g.decode(r#"{"toolCallCancellation":{"ids":["fc-1"]}}"#);
+        assert!(crate::realtime::take_cancelled("fc-1"));
+        assert!(!crate::realtime::take_cancelled("fc-1"), "asked once, then forgotten");
         let msg = g.encode(Input::ToolResult { call_id: "fc-1".into(), name: "click".into(), output: "clicked".into() });
         let v: Value = serde_json::from_str(&msg[0]).unwrap();
         assert_eq!(

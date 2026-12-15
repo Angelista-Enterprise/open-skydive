@@ -136,16 +136,13 @@ impl Controller {
     pub fn click(&mut self, x: i32, y: i32, button: Button, count: u32) -> Result<()> {
         self.move_to(x, y)?;
         self.check()?;
+        let (x, y) = self.clamp(x, y);
         let _busy = BusyGuard::new(&self.shared);
-        for i in 0..count.max(1) {
-            if i > 0 {
-                std::thread::sleep(Duration::from_millis(40));
-            }
-            self.enigo
-                .button(button, Direction::Click)
-                .map_err(|e| anyhow!("click: {e}"))?;
-        }
-        Ok(())
+        // Events that carry their own position and click count: a plain
+        // button press goes where the OS thinks the cursor is (it can lag
+        // the move) and is counted as a double-click when it follows the
+        // previous click within the double-click time, wherever that was.
+        fast::click(&mut self.enigo, x, y, button, count.clamp(1, 3))
     }
 
     /// Reflex-speed click: jump straight to (x, y) and click there, with no
