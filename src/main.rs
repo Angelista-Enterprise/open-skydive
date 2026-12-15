@@ -16,6 +16,7 @@ mod control;
 mod demo;
 mod guard;
 mod intent;
+mod lessons;
 mod llm;
 mod mcp;
 mod realtime;
