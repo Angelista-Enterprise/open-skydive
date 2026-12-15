@@ -21,7 +21,6 @@ enum CallEnd {
     /// It could not start, or it dropped: the reason, for the user.
     Failed(String),
 }
-
 impl Agent {
     pub(super) fn live(&mut self) {
         self.hangup = false;
@@ -164,6 +163,11 @@ impl Agent {
         // Why the last step may not have worked: `done` is held once while
         // this is set, so the model looks before it says it finished.
         let mut doubt = Doubt::default();
+        // A stronger model to ask when the call gets stuck.
+        let mut desk = crate::advisor::Desk::new(crate::advisor::Advisor::new(&cfg));
+        if let Some(name) = desk.name() {
+            log::info!("live: advisor is {name}");
+        }
         let _ = crate::speech::take_live_barge();
 
         'session: loop {
@@ -220,6 +224,7 @@ impl Agent {
                             self.repeats.user_asked();
                             doubt.user();
                             let t = std::mem::take(&mut user_text);
+                            desk.user(&t);
                             self.shared.ui.lock().live_partial.clear();
                             self.shared.push_feed(FeedKind::User, t.trim().to_string());
                             self.log("user", t.trim());
@@ -292,6 +297,20 @@ impl Agent {
                             self.shared.agent_cursor_visible.store(true, Ordering::SeqCst);
                             cursor_used_at = Some(Instant::now());
                         }
+                        if call.name == "think" {
+                            let q = call.args.get("question").and_then(|v| v.as_str()).unwrap_or("what next?").to_string();
+                            let jpeg = self.feed.latest().map(|f| f.jpeg);
+                            let advice = desk.consult(crate::advisor::Trouble::Asked(q), jpeg.as_ref().map(|j| j.as_slice()));
+                            let output = if !advice.is_empty() {
+                                advice.trim_start().to_string()
+                            } else if desk.name().is_none() {
+                                "no advisor is set up: decide from the newest frame yourself.".to_string()
+                            } else {
+                                "no advice this time: decide from the newest frame yourself.".to_string()
+                            };
+                            let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
+                            continue 'session;
+                        }
                         let planned = crate::tools::parse(&call).ok();
                         let acts = planned.as_ref().is_some_and(|p| p.action.is_input());
                         let is_done = call.name == "done";
@@ -304,9 +323,11 @@ impl Agent {
                             && let Some(why) = doubt.hold_done()
                         {
                             log::info!("live: held back done ({why})");
+                            let jpeg = self.feed.latest().map(|f| f.jpeg);
+                            let advice = desk.consult(crate::advisor::Trouble::Unsure(why.into()), jpeg.as_ref().map(|j| j.as_slice()));
                             let output = format!(
                                 "not finished: {why}. Look at the newest frame and make sure the task really \
-                                 happened; fix it if not. If it is done, call done again."
+                                 happened; fix it if not. If it is done, call done again.{advice}"
                             );
                             let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
                             continue 'session;
@@ -331,10 +352,15 @@ impl Agent {
                             && stuck.refuses(p)
                         {
                             log::info!("live: refused a third click on a spot that did nothing ({:.0}, {:.0})", p.0, p.1);
-                            let output = "refused: the last two clicks here didn't change the screen, so this spot is \
-                                          wrong. Look at the newest frame, find the exact element, and click a \
-                                          different spot (or use a keyboard shortcut).";
-                            let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output: output.into() });
+                            let jpeg = self.feed.latest().map(|f| f.jpeg);
+                            let advice = desk.consult(crate::advisor::Trouble::Stuck, jpeg.as_ref().map(|j| j.as_slice()));
+                            let output = format!(
+                                "refused: the last two clicks here didn't change the screen, so this spot is \
+                                 wrong. Look at the newest frame, find the exact element, and click a \
+                                 different spot (or use a keyboard shortcut).{advice}"
+                            );
+                            desk.step(&call.name, &call.args.to_string(), &output);
+                            let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
                             continue 'session;
                         }
                         let before = self.feed.latest();
@@ -347,6 +373,7 @@ impl Agent {
                             wrapup.user();
                             self.repeats.user_asked();
                             doubt.user();
+                            desk.user(&t);
                             self.shared.push_feed(FeedKind::User, t.clone());
                             self.log("user", &t);
                             let _ = tx.send(Input::Text(t));
@@ -434,7 +461,14 @@ impl Agent {
                         }
                         if output.starts_with("not clicked") {
                             doubt.refused();
+                            let jpeg = self.feed.latest().map(|f| f.jpeg);
+                            let advice = desk.consult(
+                                crate::advisor::Trouble::Refused(clip(&output, 200)),
+                                jpeg.as_ref().map(|j| j.as_slice()),
+                            );
+                            output.push_str(&advice);
                         }
+                        desk.step(&call.name, &call.args.to_string(), &output);
                         if is_done {
                             done_reported = true;
                             wrapup.done();
@@ -484,6 +518,7 @@ impl Agent {
                         wrapup.user();
                         self.repeats.user_asked();
                         doubt.user();
+                        desk.user(&t);
                         self.shared.push_feed(FeedKind::User, t.clone());
                         self.log("user", &t);
                         let _ = tx.send(Input::Text(t));
@@ -751,6 +786,16 @@ fn setup(
     system.push_str(&super::extensions_prompt(&active_skills, false));
     let mut specs = crate::tools::specs();
     specs.extend(super::extension_specs(&active_skills));
+    if crate::advisor::model_config(cfg).is_some() {
+        system.push_str(THINK_PROMPT);
+        specs.push(crate::llm::ToolSpec {
+            name: "think",
+            description: "Ask a stronger model what to do next. It sees the current screen, the request and your last steps, and answers with exact steps.",
+            parameters: serde_json::json!({"type": "object", "properties": {
+                "question": {"type": "string", "description": "What you are unsure about, e.g. 'Which button sends the reply?'"}
+            }, "required": ["question"]}),
+        });
+    }
     (system, specs)
 }
 
@@ -760,6 +805,10 @@ fn clip(s: &str, max: usize) -> String {
         None => s.to_string(),
     }
 }
+
+const THINK_PROMPT: &str = " When you can't tell what to click, a step failed, or a task needs \
+several steps you haven't planned, call think first instead of guessing. When a result includes \
+ADVISOR advice, follow it.";
 
 const LIVE_PROMPT: &str = "\n\nLIVE SESSION: You are in a live voice call. You see a continuous \
 video of the screen (the newest frame is the current state) and hear the user directly. The user \
@@ -821,6 +870,21 @@ mod tests {
         w.line();
         w.action();
         assert!(w.allows());
+    }
+
+    #[test]
+    fn a_call_can_think_when_there_is_an_advisor() {
+        use crate::config::{Config, CoordinateSpace};
+        let mut cfg = Config::default();
+        cfg.model.vision = false;
+        let (system, specs) = super::setup(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Normalized1000);
+        assert!(!specs.iter().any(|s| s.name == "think"), "no advisor: no think tool");
+        assert!(!system.contains("call think"));
+        cfg.model.vision = true;
+        let (system, specs) = super::setup(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Normalized1000);
+        assert!(specs.iter().any(|s| s.name == "think"));
+        assert!(system.contains("call think first instead of guessing"));
+        assert!(system.contains("ADVISOR"));
     }
 
     #[test]
@@ -1146,4 +1210,3 @@ mod live_probe {
         assert_eq!(red, 0, "{red} runs talked before acting, repeated an action, or never acted");
     }
 }
-

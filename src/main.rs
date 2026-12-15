@@ -5,6 +5,7 @@
 //! drawing, instant takeover, review pauses before sensitive actions, and
 //! any model you like (local or hosted).
 
+mod advisor;
 mod agent;
 mod apps;
 mod ax;

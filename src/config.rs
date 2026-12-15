@@ -377,6 +377,11 @@ pub struct Config {
     /// Optional vision model that describes the screen for a text-only
     /// `model` (for example a Hermes model). Used when `model.vision = false`.
     pub eyes: Option<ModelConfig>,
+    /// Optional stronger model a live call consults when it gets stuck (a
+    /// refused or dead click, a doubtful `done`) or asks to `think`. When
+    /// unset, the main `model` is used if it can see.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisor: Option<ModelConfig>,
     pub voice: VoiceConfig,
     pub capture: CaptureConfig,
     pub behavior: BehaviorConfig,
