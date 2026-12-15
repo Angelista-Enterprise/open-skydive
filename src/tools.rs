@@ -18,7 +18,7 @@ pub enum AnnotateKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    Click { x: f64, y: f64, button: String, clicks: u32 },
+    Click { x: f64, y: f64, button: String, clicks: u32, target: Option<String> },
     Move { x: f64, y: f64 },
     Drag { x1: f64, y1: f64, x2: f64, y2: f64 },
     Scroll { x: f64, y: f64, dx: i32, dy: i32 },
@@ -61,12 +61,18 @@ impl Action {
     /// Short present-tense description for the bar and overlay.
     pub fn describe(&self) -> String {
         match self {
-            Action::Click { button, clicks, .. } => match (button.as_str(), clicks) {
-                ("right", _) => "Right-clicking".into(),
-                (_, 2) => "Double-clicking".into(),
-                (_, 3) => "Triple-clicking".into(),
-                _ => "Clicking".into(),
-            },
+            Action::Click { button, clicks, target, .. } => {
+                let verb = match (button.as_str(), clicks) {
+                    ("right", _) => "Right-clicking",
+                    (_, 2) => "Double-clicking",
+                    (_, 3) => "Triple-clicking",
+                    _ => "Clicking",
+                };
+                match target {
+                    Some(t) => format!("{verb} \u{201c}{}\u{201d}", ellipsize(t, 40)),
+                    None => verb.into(),
+                }
+            }
             Action::Move { .. } => "Moving".into(),
             Action::Drag { .. } => "Dragging".into(),
             Action::Scroll { dy, .. } => if *dy > 0 { "Scrolling up".into() } else { "Scrolling down".into() },
@@ -136,14 +142,15 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "click",
-            description: "Move the mouse to (x, y) and click. Coordinates are in the coordinate space described in the system prompt.",
+            description: "Move the mouse to (x, y) and click. Coordinates are in the coordinate space described in the system prompt. Name what you are clicking in `target`: the click is checked against what is really there, moved onto it if you are a little off, and refused if something else is there.",
             parameters: json!({"type": "object", "properties": {
                 "x": xy(), "y": xy(),
+                "target": {"type": "string", "description": "The visible label or name of what you are clicking, exactly as on screen, e.g. 'Polish', 'Compose', 'Send', 'Search mail'"},
                 "button": {"type": "string", "enum": ["left", "right", "middle"]},
                 "clicks": {"type": "integer", "description": "1 = click, 2 = double-click, 3 = triple-click"},
                 "sensitive": sensitive_prop(),
                 "reason": {"type": "string", "description": "If sensitive: what this does, e.g. 'Send the email to Dana'"}
-            }, "required": ["x", "y"]}),
+            }, "required": ["x", "y", "target"]}),
         },
         ToolSpec {
             name: "move_mouse",
@@ -368,6 +375,7 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
                 "triple_click" => 3,
                 _ => num(&a, "clicks").map(|c| c.clamp(1.0, 3.0) as u32).unwrap_or(1),
             },
+            target: string(&a, "target").filter(|t| !t.trim().is_empty()),
         },
         "move_mouse" | "move" | "hover" | "mouse_move" => Action::Move { x: req_num(&a, "x")?, y: req_num(&a, "y")? },
         "drag" | "left_click_drag" => Action::Drag {
@@ -476,10 +484,12 @@ mod tests {
     #[test]
     fn parses_click_variants() {
         let p = parse(&call("click", json!({"x": 10, "y": "20", "sensitive": true, "reason": "Send"}))).unwrap();
-        assert_eq!(p.action, Action::Click { x: 10.0, y: 20.0, button: "left".into(), clicks: 1 });
+        assert_eq!(p.action, Action::Click { x: 10.0, y: 20.0, button: "left".into(), clicks: 1, target: None });
         assert!(p.sensitive);
         let p = parse(&call("double_click", json!({"coordinate": [5, 6]}))).unwrap();
-        assert_eq!(p.action, Action::Click { x: 5.0, y: 6.0, button: "left".into(), clicks: 2 });
+        assert_eq!(p.action, Action::Click { x: 5.0, y: 6.0, button: "left".into(), clicks: 2, target: None });
+        let p = parse(&call("click", json!({"x": 1, "y": 2, "target": "Polish"}))).unwrap();
+        assert_eq!(p.action, Action::Click { x: 1.0, y: 2.0, button: "left".into(), clicks: 1, target: Some("Polish".into()) });
     }
 
     #[test]
