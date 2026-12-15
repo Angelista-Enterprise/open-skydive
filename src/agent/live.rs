@@ -296,8 +296,27 @@ impl Agent {
                         // acts again: wait for the screen to settle and send
                         // that frame ahead of the result.
                         if acts && output.starts_with("ok") {
-                            if let Some(f) = self.feed.wait_settled(acted_at, Duration::from_millis(1500)) {
-                                let changed = before.as_ref().is_none_or(|b| screen_changed(b, &f));
+                            // A click is judged by whether the screen reacts
+                            // within a few seconds (pages can be slow); other
+                            // input (typing, tab) barely changes the screen,
+                            // so it only waits for it to settle.
+                            let seen = match (&before, click_at) {
+                                (Some(b), Some(_)) => {
+                                    let (f, changed) = self.feed.wait_reaction(
+                                        b,
+                                        acted_at,
+                                        CHANGE_MIN,
+                                        Duration::from_millis(2500),
+                                        Duration::from_millis(1200),
+                                    );
+                                    f.map(|f| (f, changed))
+                                }
+                                _ => self.feed.wait_settled(acted_at, Duration::from_millis(1500)).map(|f| {
+                                    let changed = before.as_ref().is_none_or(|b| f.difference(b) >= CHANGE_MIN);
+                                    (f, changed)
+                                }),
+                            };
+                            if let Some((f, changed)) = seen {
                                 self.frame_size = (f.width, f.height);
                                 last_frame_at = f.at;
                                 last_frame_sent = Instant::now();
@@ -307,8 +326,8 @@ impl Agent {
                                     if !changed {
                                         log::info!("live: click at ({:.0}, {:.0}) changed nothing", p.0, p.1);
                                         output.push_str(
-                                            "; but the screen didn't change, so the click probably missed. Check \
-                                             the newest frame before trying again.",
+                                            "; but nothing on screen changed for 2.5 seconds, so the click \
+                                             probably missed. Check the newest frame before trying again.",
                                         );
                                     }
                                 } else if changed {
@@ -431,11 +450,9 @@ fn drop_reason(e: &str) -> String {
     }
 }
 
-/// A frame differs from the one before an action by more than noise (a
+/// How much the screen fingerprint must move to count as a reaction (a
 /// blinking caret or a hover tint stays below this).
-fn screen_changed(before: &crate::capture::Frame, after: &crate::capture::Frame) -> bool {
-    after.difference(before) >= 0.3
-}
+const CHANGE_MIN: f32 = 0.3;
 
 /// Clicks that left the screen unchanged, at about the same spot. Two such
 /// misses and the next click there is refused, so the model looks again

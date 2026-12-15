@@ -12,12 +12,27 @@ const OVERLAY_LEVEL: isize = 1000;
 
 /// Apply the tweaks. Cheap; call periodically from the UI thread so it
 /// also covers display changes. Returns true once the overlay was found.
+/// Send the window with this title behind every other app's windows.
+pub fn send_to_back(title: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    for w in NSApplication::sharedApplication(mtm).windows().iter() {
+        if w.title().to_string() == title && w.isVisible() {
+            w.orderBack(None);
+        }
+    }
+}
+
 pub fn pin_windows(bar_title: &str, overlay_title: &str) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
     let app = NSApplication::sharedApplication(mtm);
-    let screen = NSScreen::mainScreen(mtm);
+    // The primary display (menu bar), where the agent's clicks and the
+    // screen capture are. `mainScreen` follows the focused window and put
+    // the overlay on a second monitor.
+    let screen = NSScreen::screens(mtm).firstObject().or_else(|| NSScreen::mainScreen(mtm));
     let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
         | NSWindowCollectionBehavior::FullScreenAuxiliary
         | NSWindowCollectionBehavior::Stationary
