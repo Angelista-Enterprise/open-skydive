@@ -108,6 +108,8 @@ pub struct Agent {
     /// A click refused because something else was at its point: the
     /// same click again goes through (the model looked and insists).
     refused_click: Option<((i32, i32), String)>,
+    /// The element the last click was checked against (Accessibility).
+    pub(super) last_clicked: Option<ax::Element>,
 }
 
 /// Opening or quitting the same thing again and again is a loop: the model
@@ -170,6 +172,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 browser: None,
                 repeats: Repeats::default(),
                 refused_click: None,
+                last_clicked: None,
             };
             agent.main_loop();
         })
@@ -1246,6 +1249,11 @@ impl Agent {
                     },
                 };
                 self.refused_click = None;
+                self.last_clicked = match &check {
+                    ax::Check::Hit(e) => Some(e.clone()),
+                    ax::Check::Moved { to, .. } => Some(to.clone()),
+                    _ => None,
+                };
                 self.clear_way(sx, sy);
                 self.ripple(sx, sy);
                 self.ctl_mut()?.click(sx, sy, button_from(button), *clicks)?;
