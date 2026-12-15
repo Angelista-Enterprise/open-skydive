@@ -57,6 +57,7 @@ OPTIONS:
     --ax-click <X> <Y> <TARGET>
                       Test aid: check a click at (X, Y) meant for TARGET the way the
                       agent does, then click (moved or refused as the check says)
+    --ax-type <TEXT>  Test aid: type TEXT where the focus is and report where it went
     -h, --help        Show this help
     -V, --version     Show the version
 
@@ -147,6 +148,17 @@ fn main() -> anyhow::Result<()> {
                 let f = capture::encode_frame(&img, 1280, 80);
                 std::fs::write(&path, &f.jpeg[..])?;
                 println!("{path} {}x{}", f.width, f.height);
+                return Ok(());
+            }
+            "--ax-type" => {
+                // Test aid: type TEXT into whatever has focus, then report
+                // where it went the way the agent does. Types for real.
+                use enigo::Keyboard;
+                let text = args.next().unwrap_or_default();
+                let mut e = enigo::Enigo::new(&enigo::Settings::default()).map_err(|e| anyhow::anyhow!("{e}"))?;
+                e.text(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                println!("typed={:?}", ax::typed(ax::focused(), &text));
                 return Ok(());
             }
             "--ax-at" => {

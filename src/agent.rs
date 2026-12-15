@@ -1273,7 +1273,7 @@ impl Agent {
             }
             Action::Type { text } => {
                 self.ctl_mut()?.type_text(text)?;
-                ok("ok")
+                ok(&typed_result(text))
             }
             Action::Key { combo } => {
                 // cmd+q quits whatever is in front: say which, so the model
@@ -1903,6 +1903,31 @@ fn extensions_prompt(active_skills: &[skills::Skill], chat: bool) -> String {
         });
     }
     s
+}
+
+/// The result of typing, saying where the text really went.
+fn typed_result(text: &str) -> String {
+    if !ax::trusted() {
+        return "ok".into();
+    }
+    // Fields update a moment after the last key.
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let verdict = ax::typed(ax::focused(), text);
+    log::info!("typed check: {verdict:?}");
+    match verdict {
+        ax::Typed::Landed(e) => format!("ok; typed into {}", e.describe()),
+        ax::Typed::Missing(e) => format!(
+            "typed, but {} has focus and doesn't contain the text. Check the newest frame: the text may \
+             have gone somewhere else; click the right field and type again.",
+            e.describe()
+        ),
+        ax::Typed::NoField(e) => format!(
+            "typed, but no text box had focus ({} did), so the keys likely went to the page or app, not \
+             into a field. Click the field first, then type.",
+            e.map(|e| e.describe()).unwrap_or_else(|| "nothing".into())
+        ),
+        ax::Typed::Unknown => "ok".into(),
+    }
 }
 
 /// Whether a reply is read out with the Mac's voice. Never during a live
