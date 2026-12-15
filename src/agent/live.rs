@@ -155,6 +155,12 @@ impl Agent {
         let mut hung_up = false;
         let mut last_error: Option<String> = None;
         let mut stuck = StuckClicks::default();
+        // An action in the model's current batch opened a new window or
+        // page: the rest of that batch was planned blind, so it waits.
+        let mut batch_jumped = false;
+        // The last `done` hasn't been followed by any action: another one
+        // would only repeat the summary out loud.
+        let mut done_reported = false;
         let _ = crate::speech::take_live_barge();
 
         'session: loop {
@@ -186,6 +192,7 @@ impl Agent {
                     Ok(Output::Interrupted) => {
                         log::info!("live: model interrupted");
                         turn_open = false;
+                        batch_jumped = false;
                         halted = false;
                         muted_since = None;
                         if let Some(p) = &player {
@@ -265,6 +272,12 @@ impl Agent {
                         }
                         let planned = crate::tools::parse(&call).ok();
                         let acts = planned.as_ref().is_some_and(|p| p.action.is_input());
+                        let is_done = call.name == "done";
+                        if let Some(output) = batch_gate(acts, is_done, batch_jumped, done_reported) {
+                            log::info!("live: held back {} ({})", call.name, if is_done { "done already" } else { "planned blind" });
+                            let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output: output.into() });
+                            continue 'session;
+                        }
                         let click_at = match planned.as_ref().map(|p| &p.action) {
                             Some(crate::tools::Action::Click { x, y, .. }) => Some((*x, *y)),
                             _ => None,
@@ -317,6 +330,9 @@ impl Agent {
                                 }),
                             };
                             if let Some((f, changed)) = seen {
+                                if before.as_ref().is_some_and(|b| f.difference(b) >= BIG_CHANGE) {
+                                    batch_jumped = true;
+                                }
                                 self.frame_size = (f.width, f.height);
                                 last_frame_at = f.at;
                                 last_frame_sent = Instant::now();
@@ -338,6 +354,12 @@ impl Agent {
                             // Show the new screen right after acting.
                             last_frame_sent = Instant::now() - frame_every;
                         }
+                        if acts {
+                            done_reported = false;
+                        }
+                        if is_done {
+                            done_reported = true;
+                        }
                         let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
                         if !matches!(self.shared.status(), Status::Review(_) | Status::Paused) {
                             self.shared.set_status(Status::Listening);
@@ -346,6 +368,7 @@ impl Agent {
                     Ok(Output::Restarted) => {
                         log::info!("live: reconnected on a fresh session");
                         turn_open = false;
+                        batch_jumped = false;
                         halted = false;
                         muted_since = None;
                         self.shared.push_feed(FeedKind::System, "Live call reconnected. Say again what you need.");
@@ -353,6 +376,7 @@ impl Agent {
                     Ok(Output::TurnComplete) => {
                         log::info!("live: turn complete");
                         turn_open = false;
+                        batch_jumped = false;
                         halted = false;
                         muted_since = None;
                         if !matches!(self.shared.status(), Status::Review(_) | Status::Paused) {
@@ -453,6 +477,25 @@ fn drop_reason(e: &str) -> String {
 /// How much the screen fingerprint must move to count as a reaction (a
 /// blinking caret or a hover tint stays below this).
 const CHANGE_MIN: f32 = 0.3;
+/// A change this big is a new window, dialog or page, not a focus ring or
+/// a few typed letters.
+const BIG_CHANGE: f32 = 1.5;
+
+/// Whether to hold back a tool call (and what to tell the model):
+/// actions planned before a new window/page appeared, and a second `done`
+/// with nothing done since the first.
+fn batch_gate(acts: bool, is_done: bool, batch_jumped: bool, done_reported: bool) -> Option<&'static str> {
+    if is_done && done_reported {
+        return Some("already reported as done; nothing more to do. Don't repeat the summary, just listen.");
+    }
+    if batch_jumped && (acts || is_done) {
+        return Some(
+            "not run: the previous action opened a new window or page, and this step was planned before \
+             you could see it. Look at the newest frame, then do the next step if it still fits.",
+        );
+    }
+    None
+}
 
 /// Clicks that left the screen unchanged, at about the same spot. Two such
 /// misses and the next click there is refused, so the model looks again
@@ -506,13 +549,29 @@ need to wait for permission for ordinary steps. If the user interrupts, stop and
 step at a time: after each action you get the new screen, so check it worked before the next step \
 (open the compose window, see it open, then type). If a result says the screen didn't change, the \
 click missed: look again and pick a different spot, don't repeat it. Only call done once you have \
-seen the finished result on screen. After a task, say briefly what you did and keep listening; the \
+seen the finished result on screen. To write an email use compose_email, which fills in the \
+fields for you. After a task, say briefly what you did and keep listening; the \
 call stays open. Speak English unless \
 the user clearly speaks to you in another language.";
 
 #[cfg(test)]
 mod tests {
     use super::StuckClicks;
+
+    #[test]
+    fn blind_steps_and_repeated_done_are_held() {
+        use super::batch_gate;
+        // Compose opened a new window: the typing planned with it waits.
+        assert!(batch_gate(true, false, true, false).is_some());
+        assert!(batch_gate(false, true, true, false).is_some());
+        // Talking or reading a skill isn't an action.
+        assert!(batch_gate(false, false, true, false).is_none());
+        // A normal step goes ahead.
+        assert!(batch_gate(true, false, false, false).is_none());
+        // done twice in a row: the second is dropped.
+        assert!(batch_gate(false, true, false, true).is_some());
+        assert!(batch_gate(true, false, false, true).is_none());
+    }
 
     #[test]
     fn two_dead_clicks_then_refused() {

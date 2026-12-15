@@ -29,6 +29,9 @@ pub enum Action {
     /// `app`: the browser to open it in; None picks one (see the agent).
     OpenUrl { url: String, app: Option<String> },
     QuitApp { name: String },
+    /// A new email with these fields filled in; `client` "mail" for Apple
+    /// Mail, otherwise Gmail in the browser. Never sends.
+    ComposeEmail { to: String, subject: String, body: String, client: Option<String> },
     Annotate {
         kind: AnnotateKind,
         /// Model-space coordinates: x,y (,x2,y2) or a point list for Draw.
@@ -73,6 +76,7 @@ impl Action {
             Action::OpenApp { name } => format!("Opening {name}"),
             Action::OpenUrl { url, .. } => format!("Opening {}", ellipsize(url, 48)),
             Action::QuitApp { name } => format!("Quitting {name}"),
+            Action::ComposeEmail { to, .. } => format!("Writing an email to {to}"),
             Action::Annotate { kind, .. } => match kind {
                 AnnotateKind::Circle => "Circling".into(),
                 AnnotateKind::Box => "Highlighting".into(),
@@ -104,6 +108,7 @@ impl Action {
                 | Action::OpenApp { .. }
                 | Action::OpenUrl { .. }
                 | Action::QuitApp { .. }
+                | Action::ComposeEmail { .. }
         ) || matches!(self, Action::Reflex(s) if s.action != ReflexAction::Move)
     }
 }
@@ -190,6 +195,16 @@ pub fn specs() -> Vec<ToolSpec> {
                 "url": {"type": "string"},
                 "app": {"type": "string", "description": "Browser to use, e.g. \"Brave Browser\""}
             }, "required": ["url"]}),
+        },
+        ToolSpec {
+            name: "compose_email",
+            description: "Open a new email with To, Subject and body already filled in. This is the reliable way to write an email: don't click Compose and type into fields. client: \"gmail\" (default; opens in the browser) or \"mail\" (Apple Mail). It never sends: check the draft on screen, and send only if the user asked, with sensitive: true.",
+            parameters: json!({"type": "object", "properties": {
+                "to": {"type": "string", "description": "Recipient address(es), comma-separated"},
+                "subject": {"type": "string"},
+                "body": {"type": "string"},
+                "client": {"type": "string", "enum": ["gmail", "mail"]}
+            }, "required": ["to"]}),
         },
         ToolSpec {
             name: "quit_app",
@@ -387,6 +402,12 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
             url: req_str(&a, "url")?,
             app: string(&a, "app").or_else(|| string(&a, "browser")).filter(|s| !s.trim().is_empty()),
         },
+        "compose_email" | "write_email" | "draft_email" => Action::ComposeEmail {
+            to: string(&a, "to").or_else(|| string(&a, "recipient")).ok_or_else(|| anyhow!("missing 'to'"))?,
+            subject: string(&a, "subject").unwrap_or_default(),
+            body: string(&a, "body").unwrap_or_default(),
+            client: string(&a, "client").filter(|s| !s.trim().is_empty()),
+        },
         "quit_app" | "close_app" | "quit" => Action::QuitApp {
             name: string(&a, "name").or_else(|| string(&a, "app")).ok_or_else(|| anyhow!("missing 'name'"))?,
         },
@@ -467,6 +488,11 @@ mod tests {
         assert_eq!(p.action, Action::OpenUrl { url: "x.com".into(), app: Some("Brave Browser".into()) });
         let p = parse(&call("open_url", json!({"url": "x.com", "app": " "}))).unwrap();
         assert_eq!(p.action, Action::OpenUrl { url: "x.com".into(), app: None });
+        let p = parse(&call("compose_email", json!({"to": "a@b.com", "subject": "Hi"}))).unwrap();
+        assert_eq!(
+            p.action,
+            Action::ComposeEmail { to: "a@b.com".into(), subject: "Hi".into(), body: String::new(), client: None }
+        );
         let p = parse(&call("quit_app", json!({"name": "Safari"}))).unwrap();
         assert_eq!(p.action, Action::QuitApp { name: "Safari".into() });
         assert!(specs().iter().any(|s| s.name == "quit_app"));

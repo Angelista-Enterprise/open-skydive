@@ -3193,6 +3193,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-speech",
  "parking_lot 0.13.0",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",
