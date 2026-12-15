@@ -163,7 +163,7 @@ impl Agent {
         let mut wrapup = Wrapup::default();
         // Why the last step may not have worked: `done` is held once while
         // this is set, so the model looks before it says it finished.
-        let mut doubt: Option<String> = None;
+        let mut doubt = Doubt::default();
         let _ = crate::speech::take_live_barge();
 
         'session: loop {
@@ -217,6 +217,7 @@ impl Agent {
                             // A new request: whatever Stop cut off is over.
                             halted = false;
                             wrapup.user();
+                            doubt.user();
                             let t = std::mem::take(&mut user_text);
                             self.shared.ui.lock().live_partial.clear();
                             self.shared.push_feed(FeedKind::User, t.trim().to_string());
@@ -299,7 +300,7 @@ impl Agent {
                             continue 'session;
                         }
                         if is_done
-                            && let Some(why) = doubt.take()
+                            && let Some(why) = doubt.hold_done()
                         {
                             log::info!("live: held back done ({why})");
                             let output = format!(
@@ -343,6 +344,7 @@ impl Agent {
                         // is the user's new direction.
                         for t in std::mem::take(&mut self.pending) {
                             wrapup.user();
+                            doubt.user();
                             self.shared.push_feed(FeedKind::User, t.clone());
                             self.log("user", &t);
                             let _ = tx.send(Input::Text(t));
@@ -398,11 +400,7 @@ impl Agent {
                                 last_captured = f.captured;
                                 last_frame_sent = Instant::now();
                                 let _ = tx.send(Input::Frame(f.jpeg.to_vec()));
-                                if click_at.is_some() {
-                                    doubt = (!changed).then(|| "the screen didn't change after your last click".to_string());
-                                } else if changed {
-                                    doubt = None;
-                                }
+                                doubt.step(click_at.is_some(), changed);
                                 if let Some(p) = click_at {
                                     stuck.record(p, changed);
                                     if !changed {
@@ -432,7 +430,7 @@ impl Agent {
                             wrapup.action();
                         }
                         if output.starts_with("not clicked") {
-                            doubt = Some("your last click was refused, so it didn't happen".into());
+                            doubt.refused();
                         }
                         if is_done {
                             done_reported = true;
@@ -481,6 +479,7 @@ impl Agent {
                     Ok(super::AgentCmd::Message(t)) | Ok(super::AgentCmd::Chat(t)) => {
                         halted = false;
                         wrapup.user();
+                        doubt.user();
                         self.shared.push_feed(FeedKind::User, t.clone());
                         self.log("user", &t);
                         let _ = tx.send(Input::Text(t));
@@ -678,6 +677,36 @@ impl Wrapup {
     }
 }
 
+/// Why the last step may not have worked. While set, the model's next
+/// `done` is turned back once so it looks before it says it finished.
+#[derive(Default)]
+struct Doubt(Option<&'static str>);
+
+impl Doubt {
+    /// An action whose effect on the screen was measured.
+    fn step(&mut self, click: bool, changed: bool) {
+        if click && !changed {
+            self.0 = Some("the screen didn't change after your last click");
+        } else if changed {
+            self.0 = None;
+        }
+    }
+
+    fn refused(&mut self) {
+        self.0 = Some("your last click was refused, so it didn't happen");
+    }
+
+    /// The user spoke or typed: what comes next is about their new words.
+    fn user(&mut self) {
+        self.0 = None;
+    }
+
+    /// The reason to hold this `done`, if any (only once).
+    fn hold_done(&mut self) -> Option<&'static str> {
+        self.0.take()
+    }
+}
+
 /// What a live call starts with: the instructions and the tools.
 fn setup(
     cfg: &crate::config::Config,
@@ -776,6 +805,38 @@ mod tests {
         for p in [&live, &chat] {
             assert!(!p.contains("   "), "stray spaces in the prompt");
         }
+    }
+
+    #[test]
+    fn done_is_held_once_after_a_doubtful_click() {
+        use super::Doubt;
+        // A click that changed nothing, then done: held once, then allowed.
+        let mut d = Doubt::default();
+        d.step(true, false);
+        assert!(d.hold_done().is_some());
+        assert!(d.hold_done().is_none(), "the model looked and insists");
+        // A refused click is doubtful too.
+        d.refused();
+        assert!(d.hold_done().is_some());
+        // Something that worked afterwards clears it.
+        d.step(true, false);
+        d.step(false, true);
+        assert!(d.hold_done().is_none());
+        // Typing that barely changes the screen keeps the doubt.
+        d.step(true, false);
+        d.step(false, false);
+        assert!(d.hold_done().is_some());
+    }
+
+    #[test]
+    fn a_new_request_clears_doubt_about_the_old_one() {
+        use super::Doubt;
+        let mut d = Doubt::default();
+        d.step(true, false);
+        // The user moved on ("never mind, open YouTube"): the next done is
+        // about that, not the old click.
+        d.user();
+        assert!(d.hold_done().is_none());
     }
 
     #[test]
