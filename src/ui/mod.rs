@@ -421,6 +421,15 @@ impl eframe::App for App {
         self.show_overlay(&ctx);
         self.show_chat(&ctx);
 
+        // The agent is about to click where the chat window is.
+        let lower = std::mem::take(&mut self.shared.ui.lock().lower_chat);
+        #[cfg(target_os = "macos")]
+        if lower {
+            macos::send_to_back(chat::TITLE);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = lower;
+
         self.frames += 1;
         #[cfg(target_os = "macos")]
         if self.frames % 30 == 2 {

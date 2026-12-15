@@ -136,6 +136,13 @@ pub struct UiState {
     /// A live call ended without the user hanging up: turn the microphone
     /// off rather than let phrases go quietly to the turn-based agent.
     pub mic_off: bool,
+    /// Where the chat window is on screen (points), when it's open. It is
+    /// hidden from the model's screen capture, so the agent must not click
+    /// into it by mistake.
+    pub chat_rect: Option<egui::Rect>,
+    /// The agent is about to click where the chat window is: the UI sends
+    /// the window behind the others and clears this.
+    pub lower_chat: bool,
 }
 
 pub struct Shared {

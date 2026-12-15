@@ -60,6 +60,9 @@ pub struct ChatWindow {
     settings: Option<SettingsPage>,
 }
 
+/// The chat window's title (also how AppKit finds it).
+pub const TITLE: &str = "Open Skydive";
+
 pub fn viewport_id() -> ViewportId {
     ViewportId::from_hash_of(VIEWPORT)
 }
@@ -101,7 +104,7 @@ impl ChatWindow {
         let size = vec2(1080.0_f32.min(screen.x - 80.0), 740.0_f32.min(bar_top - top).max(440.0));
         let y = (bar_top - size.y).max(top);
         ViewportBuilder::default()
-            .with_title("Open Skydive")
+            .with_title(TITLE)
             .with_app_id("open-skydive")
             .with_inner_size(size)
             .with_min_inner_size(vec2(620.0, 440.0))
@@ -196,6 +199,8 @@ impl ChatWindow {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.open = false;
         }
+        let rect = if self.open { ctx.input(|i| i.viewport().outer_rect) } else { None };
+        self.shared.ui.lock().chat_rect = rect;
         let pal = Palette::for_mode(ui.visuals().dark_mode);
         let running = self.shared.running.load(Ordering::SeqCst);
         match (running, self.task_started) {
