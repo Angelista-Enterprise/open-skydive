@@ -156,6 +156,8 @@ pub struct App {
     /// these frames instead of one `bar.png` at frame 150.
     snapshot_frames: Option<Vec<u64>>,
     frames: u64,
+    /// Mouse passthrough currently applied to the bar window.
+    click_through: bool,
     /// Sent messages, oldest first, for Up/Down recall in the input.
     history: Vec<String>,
     history_idx: Option<usize>,
@@ -224,6 +226,7 @@ impl App {
                 .ok()
                 .map(|s| s.split(',').filter_map(|f| f.trim().parse().ok()).collect()),
             frames: 0,
+            click_through: false,
             history: Vec::new(),
             history_idx: None,
             task_started: None,
@@ -420,6 +423,27 @@ impl eframe::App for App {
         }
         self.show_overlay(&ctx);
         self.show_chat(&ctx);
+
+        // The bar/orb is left out of the model's screen capture: when the
+        // agent clicks where it is, let the click through to the app below.
+        let bar_rect = ctx.input(|i| i.viewport().outer_rect);
+        let through = {
+            let mut u = self.shared.ui.lock();
+            u.bar_rect = bar_rect;
+            let on = u.bar_click_through_until.is_some_and(|t| Instant::now() < t);
+            if !on {
+                u.bar_click_through_until = None;
+            }
+            on
+        };
+        if through != self.click_through {
+            ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(through));
+            self.click_through = through;
+            self.shared.ui.lock().bar_click_through = through;
+        }
+        if through {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
 
         // The agent is about to click where the chat window is.
         let lower = std::mem::take(&mut self.shared.ui.lock().lower_chat);

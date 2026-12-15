@@ -27,6 +27,7 @@ log = "0.4.35"
 parking_lot = "0.13.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls", "multipart"] }
 serde = { version = "1.0.230", features = ["derive"] }
+percent-encoding = "2.3"
 serde_json = "1.0.157"
 toml = "1.2.3"
 tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }

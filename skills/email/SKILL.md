@@ -27,6 +27,13 @@ the button instead.
 - `delete` moves the selected message to Trash; `ctrl+cmd+a` archives.
 
 ## Composing
+**Use `compose_email`** with `to`, `subject` and `body` (and `client: "mail"`
+for Apple Mail). It opens a new message with every field filled in, so
+there's nothing to click or tab through. Then look at the frame: check the
+address, subject and body, and fix anything wrong by clicking that field.
+
+Only if `compose_email` can't be used (a reply or forward, or another web
+mail):
 1. Open a new message and fill **To** first. Type the name, wait for the
    suggestion list, and pick the right contact — check the email address
    shown, not just the name. If several people match, `ask_user`.

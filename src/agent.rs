@@ -906,7 +906,20 @@ impl Agent {
     /// model can aim at what's behind it: move it out of the way first, or
     /// the click lands on our own window.
     fn clear_way(&self, x: i32, y: i32) {
-        let covers = self.shared.ui.lock().chat_rect.is_some_and(|r| r.contains(egui::pos2(x as f32, y as f32)));
+        let p = egui::pos2(x as f32, y as f32);
+        // The floating bar/orb: let this click pass through it.
+        if self.shared.ui.lock().bar_rect.is_some_and(|r| r.expand(4.0).contains(p)) {
+            log::info!("letting the click at ({x}, {y}) through the bar");
+            self.shared.ui.lock().bar_click_through_until = Some(Instant::now() + Duration::from_millis(1500));
+            self.shared.repaint();
+            let until = Instant::now() + Duration::from_millis(500);
+            while !self.shared.ui.lock().bar_click_through && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // The window server applies the change after the frame.
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let covers = self.shared.ui.lock().chat_rect.is_some_and(|r| r.contains(p));
         if !covers {
             return;
         }
@@ -1058,7 +1071,10 @@ impl Agent {
             },
         }
 
-        if matches!(planned.action, Action::OpenApp { .. } | Action::OpenUrl { .. } | Action::QuitApp { .. })
+        if matches!(
+            planned.action,
+            Action::OpenApp { .. } | Action::OpenUrl { .. } | Action::QuitApp { .. } | Action::ComposeEmail { .. }
+        )
             && !self.repeats.allow(&desc, Instant::now())
         {
             log::info!("skipped a repeated action: {desc}");
@@ -1173,6 +1189,12 @@ impl Agent {
                     None => "ok".to_string(),
                 })
             }
+            Action::OpenUrl { url, app } if url.trim().to_lowercase().starts_with("mailto:") => {
+                // The user's mail handler, not a browser tab.
+                let _ = app;
+                open_target(url.trim())?;
+                ok("ok; opened in the default mail app")
+            }
             Action::OpenUrl { url, app } => {
                 let url = if url.contains("://") { url.clone() } else { format!("https://{url}") };
                 let front = crate::apps::front().filter(|f| crate::apps::is_browser(f));
@@ -1188,6 +1210,24 @@ impl Agent {
                         ok("ok; opened in the default browser")
                     }
                 }
+            }
+            Action::ComposeEmail { to, subject, body, client } => {
+                if client.as_deref().is_some_and(|c| c.trim().eq_ignore_ascii_case("mail")) {
+                    open_url_in(&mailto_url(to, subject, body), "Mail")?;
+                    return ok("ok; a new Apple Mail message is open with To, Subject and body filled in. \
+                               Check it on screen; it is not sent.");
+                }
+                let url = gmail_compose_url(to, subject, body);
+                let front = crate::apps::front().filter(|f| crate::apps::is_browser(f));
+                match front.or_else(|| self.browser.clone()) {
+                    Some(b) => {
+                        open_url_in(&url, &b)?;
+                        self.browser = Some(b);
+                    }
+                    None => open_target(&url)?,
+                }
+                ok("ok; a Gmail compose window is opening with To, Subject and body filled in. Check it on \
+                    screen; it is not sent. If Gmail shows a sign-in page, ask the user to sign in.")
             }
             Action::QuitApp { name } => {
                 let said = crate::apps::quit(name);
@@ -1541,6 +1581,34 @@ fn open_app(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Characters left as they are in an email link; everything else is
+/// percent-encoded (spaces as %20, new lines as %0A).
+const MAIL_KEEP: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'@');
+
+fn mail_enc(s: &str) -> String {
+    percent_encoding::utf8_percent_encode(s, MAIL_KEEP).to_string()
+}
+
+/// Gmail's full-page compose view with the fields filled in.
+fn gmail_compose_url(to: &str, subject: &str, body: &str) -> String {
+    format!(
+        "https://mail.google.com/mail/?view=cm&fs=1&to={}&su={}&body={}",
+        mail_enc(to.trim()),
+        mail_enc(subject),
+        mail_enc(body)
+    )
+}
+
+fn mailto_url(to: &str, subject: &str, body: &str) -> String {
+    let to: Vec<String> = to.split(',').map(|a| mail_enc(a.trim())).filter(|a| !a.is_empty()).collect();
+    format!("mailto:{}?subject={}&body={}", to.join(","), mail_enc(subject), mail_enc(body))
+}
+
 /// Open a web page in a named browser.
 fn open_url_in(url: &str, browser: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
@@ -1722,6 +1790,20 @@ fn extensions_prompt(active_skills: &[skills::Skill], chat: bool) -> String {
 /// thing over it, and the microphone isn't muted for that voice.
 fn speaks_aloud(speak_replies: bool, live: bool) -> bool {
     speak_replies && !live
+}
+
+#[cfg(test)]
+mod mail_tests {
+    use super::{gmail_compose_url, mailto_url};
+
+    #[test]
+    fn email_links_are_encoded() {
+        assert_eq!(
+            gmail_compose_url(" a@b.com ", "Hi & bye", "Line one\nLine two?"),
+            "https://mail.google.com/mail/?view=cm&fs=1&to=a@b.com&su=Hi%20%26%20bye&body=Line%20one%0ALine%20two%3F"
+        );
+        assert_eq!(mailto_url("a@b.com, c@d.org", "Hi", "x=1"), "mailto:a@b.com,c@d.org?subject=Hi&body=x%3D1");
+    }
 }
 
 #[cfg(test)]
