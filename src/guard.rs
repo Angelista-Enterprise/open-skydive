@@ -156,7 +156,7 @@ mod tests {
             Verdict::Review(_)
         ));
         assert!(matches!(
-            check(&planned(Action::Click { x: 1.0, y: 1.0, button: "left".into(), clicks: 1, target: None }, true)),
+            check(&planned(Action::Click { at: Some((1.0, 1.0)), button: "left".into(), clicks: 1, target: None }, true)),
             Verdict::Review(_)
         ));
     }

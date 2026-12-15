@@ -310,7 +310,7 @@ impl Agent {
                             continue 'session;
                         }
                         let click_at = match planned.as_ref().map(|p| &p.action) {
-                            Some(crate::tools::Action::Click { x, y, .. }) => Some((*x, *y)),
+                            Some(crate::tools::Action::Click { at: Some(p), .. }) => Some(*p),
                             _ => None,
                         };
                         // Opening an app, page or compose window takes a

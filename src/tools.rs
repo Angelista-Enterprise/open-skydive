@@ -18,7 +18,8 @@ pub enum AnnotateKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    Click { x: f64, y: f64, button: String, clicks: u32, target: Option<String> },
+    /// `at` is where the model aimed; without it the click goes by `target`'s name.
+    Click { at: Option<(f64, f64)>, button: String, clicks: u32, target: Option<String> },
     Move { x: f64, y: f64 },
     Drag { x1: f64, y1: f64, x2: f64, y2: f64 },
     Scroll { x: f64, y: f64, dx: i32, dy: i32 },
@@ -142,7 +143,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "click",
-            description: "Move the mouse to (x, y) and click. Coordinates are in the coordinate space described in the system prompt. Name what you are clicking in `target`: the click is checked against what is really there, moved onto it if you are a little off, and refused if something else is there.",
+            description: "Click an element. Name it in `target` (its label as on screen) and give its (x, y) in the coordinate space described in the system prompt. The click is checked against what is really there and moved onto the named element when the point is off. If you can't place it, give just `target` and it is found by name.",
             parameters: json!({"type": "object", "properties": {
                 "x": xy(), "y": xy(),
                 "target": {"type": "string", "description": "The visible label or name of what you are clicking, exactly as on screen, e.g. 'Polish', 'Compose', 'Send', 'Search mail'"},
@@ -150,7 +151,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 "clicks": {"type": "integer", "description": "1 = click, 2 = double-click, 3 = triple-click"},
                 "sensitive": sensitive_prop(),
                 "reason": {"type": "string", "description": "If sensitive: what this does, e.g. 'Send the email to Dana'"}
-            }, "required": ["x", "y", "target"]}),
+            }, "required": ["target"]}),
         },
         ToolSpec {
             name: "move_mouse",
@@ -363,9 +364,15 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
     let reason = string(&a, "reason");
     let name = call.name.to_lowercase();
     let action = match name.as_str() {
-        "click" | "left_click" | "double_click" | "right_click" | "triple_click" => Action::Click {
-            x: req_num(&a, "x")?,
-            y: req_num(&a, "y")?,
+        "click" | "left_click" | "double_click" | "right_click" | "triple_click" => {
+            let target = string(&a, "target").filter(|t| !t.trim().is_empty());
+            let at = match (num(&a, "x"), num(&a, "y")) {
+                (Some(x), Some(y)) => Some((x, y)),
+                _ if target.is_some() => None,
+                _ => return Err(anyhow!("click needs x and y, or a target to click by name")),
+            };
+            Action::Click {
+            at,
             button: match name.as_str() {
                 "right_click" => "right".into(),
                 _ => string(&a, "button").unwrap_or_else(|| "left".into()),
@@ -375,8 +382,9 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
                 "triple_click" => 3,
                 _ => num(&a, "clicks").map(|c| c.clamp(1.0, 3.0) as u32).unwrap_or(1),
             },
-            target: string(&a, "target").filter(|t| !t.trim().is_empty()),
-        },
+            target,
+        }
+        }
         "move_mouse" | "move" | "hover" | "mouse_move" => Action::Move { x: req_num(&a, "x")?, y: req_num(&a, "y")? },
         "drag" | "left_click_drag" => Action::Drag {
             x1: num(&a, "x1").or(num(&a, "x")).ok_or_else(|| anyhow!("missing x1"))?,
@@ -484,12 +492,19 @@ mod tests {
     #[test]
     fn parses_click_variants() {
         let p = parse(&call("click", json!({"x": 10, "y": "20", "sensitive": true, "reason": "Send"}))).unwrap();
-        assert_eq!(p.action, Action::Click { x: 10.0, y: 20.0, button: "left".into(), clicks: 1, target: None });
+        assert_eq!(p.action, Action::Click { at: Some((10.0, 20.0)), button: "left".into(), clicks: 1, target: None });
         assert!(p.sensitive);
         let p = parse(&call("double_click", json!({"coordinate": [5, 6]}))).unwrap();
-        assert_eq!(p.action, Action::Click { x: 5.0, y: 6.0, button: "left".into(), clicks: 2, target: None });
+        assert_eq!(p.action, Action::Click { at: Some((5.0, 6.0)), button: "left".into(), clicks: 2, target: None });
         let p = parse(&call("click", json!({"x": 1, "y": 2, "target": "Polish"}))).unwrap();
-        assert_eq!(p.action, Action::Click { x: 1.0, y: 2.0, button: "left".into(), clicks: 1, target: Some("Polish".into()) });
+        assert_eq!(p.action, Action::Click { at: Some((1.0, 2.0)), button: "left".into(), clicks: 1, target: Some("Polish".into()) });
+    }
+
+    #[test]
+    fn a_click_can_be_by_name_only() {
+        let p = parse(&call("click", json!({"target": "Compose"}))).unwrap();
+        assert_eq!(p.action, Action::Click { at: None, button: "left".into(), clicks: 1, target: Some("Compose".into()) });
+        assert!(parse(&call("click", json!({}))).is_err(), "no point and no name: nothing to click");
     }
 
     #[test]
