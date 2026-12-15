@@ -154,6 +154,7 @@ impl Agent {
         let mut halted = false;
         let mut hung_up = false;
         let mut last_error: Option<String> = None;
+        let mut stuck = StuckClicks::default();
         let _ = crate::speech::take_live_barge();
 
         'session: loop {
@@ -262,19 +263,63 @@ impl Agent {
                             self.shared.agent_cursor_visible.store(true, Ordering::SeqCst);
                             cursor_used_at = Some(Instant::now());
                         }
+                        let planned = crate::tools::parse(&call).ok();
+                        let acts = planned.as_ref().is_some_and(|p| p.action.is_input());
+                        let click_at = match planned.as_ref().map(|p| &p.action) {
+                            Some(crate::tools::Action::Click { x, y, .. }) => Some((*x, *y)),
+                            _ => None,
+                        };
+                        // Clicking again where clicks just did nothing: refuse.
+                        if let Some(p) = click_at
+                            && stuck.refuses(p)
+                        {
+                            log::info!("live: refused a third click on a spot that did nothing ({:.0}, {:.0})", p.0, p.1);
+                            let output = "refused: the last two clicks here didn't change the screen, so this spot is \
+                                          wrong. Look at the newest frame, find the exact element, and click a \
+                                          different spot (or use a keyboard shortcut).";
+                            let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output: output.into() });
+                            continue 'session;
+                        }
+                        let before = self.feed.latest();
+                        let acted_at = Instant::now();
                         let (result, after) = self.execute(&call);
                         log::info!("live: {} -> {}", call.name, clip(&result, 200));
                         if self.hangup {
                             hung_up = true;
                             break 'session;
                         }
-                        let output = match after {
+                        let mut output = match after {
                             After::Finish => format!("{result} (task complete; keep listening)"),
                             _ => result,
                         };
+                        // Let the model see what the action did before it
+                        // acts again: wait for the screen to settle and send
+                        // that frame ahead of the result.
+                        if acts && output.starts_with("ok") {
+                            if let Some(f) = self.feed.wait_settled(acted_at, Duration::from_millis(1500)) {
+                                let changed = before.as_ref().is_none_or(|b| screen_changed(b, &f));
+                                self.frame_size = (f.width, f.height);
+                                last_frame_at = f.at;
+                                last_frame_sent = Instant::now();
+                                let _ = tx.send(Input::Frame(f.jpeg.to_vec()));
+                                if let Some(p) = click_at {
+                                    stuck.record(p, changed);
+                                    if !changed {
+                                        log::info!("live: click at ({:.0}, {:.0}) changed nothing", p.0, p.1);
+                                        output.push_str(
+                                            "; but the screen didn't change, so the click probably missed. Check \
+                                             the newest frame before trying again.",
+                                        );
+                                    }
+                                } else if changed {
+                                    stuck.reset();
+                                }
+                            }
+                        } else {
+                            // Show the new screen right after acting.
+                            last_frame_sent = Instant::now() - frame_every;
+                        }
                         let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
-                        // Show the new screen right after acting.
-                        last_frame_sent = Instant::now() - frame_every;
                         if !matches!(self.shared.status(), Status::Review(_) | Status::Paused) {
                             self.shared.set_status(Status::Listening);
                         }
@@ -386,6 +431,50 @@ fn drop_reason(e: &str) -> String {
     }
 }
 
+/// A frame differs from the one before an action by more than noise (a
+/// blinking caret or a hover tint stays below this).
+fn screen_changed(before: &crate::capture::Frame, after: &crate::capture::Frame) -> bool {
+    after.difference(before) >= 0.3
+}
+
+/// Clicks that left the screen unchanged, at about the same spot. Two such
+/// misses and the next click there is refused, so the model looks again
+/// instead of clicking the same wrong place over and over.
+#[derive(Default)]
+struct StuckClicks {
+    spot: Option<(f64, f64)>,
+    misses: u32,
+}
+
+impl StuckClicks {
+    /// Model coordinates this close count as the same spot.
+    const NEAR: f64 = 30.0;
+
+    fn near(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).hypot(a.1 - b.1) <= Self::NEAR
+    }
+
+    fn refuses(&self, p: (f64, f64)) -> bool {
+        self.misses >= 2 && self.spot.is_some_and(|s| Self::near(s, p))
+    }
+
+    fn record(&mut self, p: (f64, f64), changed: bool) {
+        if changed {
+            self.reset();
+        } else if self.spot.is_some_and(|s| Self::near(s, p)) {
+            self.misses += 1;
+        } else {
+            self.spot = Some(p);
+            self.misses = 1;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.spot = None;
+        self.misses = 0;
+    }
+}
+
 fn clip(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}…", &s[..i]),
@@ -396,6 +485,41 @@ fn clip(s: &str, max: usize) -> String {
 const LIVE_PROMPT: &str = "\n\nLIVE SESSION: You are in a live voice call. You see a continuous \
 video of the screen (the newest frame is the current state) and hear the user directly. Talk \
 like a person on a call: short, natural sentences. Act with the tools while you talk; you don't \
-need to wait for permission for ordinary steps. If the user interrupts, stop and listen. After a \
-task, say briefly what you did and keep listening; the call stays open. Speak English unless \
+need to wait for permission for ordinary steps. If the user interrupts, stop and listen. Work one \
+step at a time: after each action you get the new screen, so check it worked before the next step \
+(open the compose window, see it open, then type). If a result says the screen didn't change, the \
+click missed: look again and pick a different spot, don't repeat it. Only call done once you have \
+seen the finished result on screen. After a task, say briefly what you did and keep listening; the \
+call stays open. Speak English unless \
 the user clearly speaks to you in another language.";
+
+#[cfg(test)]
+mod tests {
+    use super::StuckClicks;
+
+    #[test]
+    fn two_dead_clicks_then_refused() {
+        let mut s = StuckClicks::default();
+        assert!(!s.refuses((98.0, 268.0)));
+        s.record((98.0, 268.0), false);
+        assert!(!s.refuses((100.0, 268.0)));
+        s.record((100.0, 268.0), false);
+        // The loop from the log: the same sidebar item again.
+        assert!(s.refuses((114.0, 271.0)));
+        // Somewhere else is fine.
+        assert!(!s.refuses((60.0, 193.0)));
+    }
+
+    #[test]
+    fn a_click_that_works_clears_it() {
+        let mut s = StuckClicks::default();
+        s.record((98.0, 268.0), false);
+        s.record((98.0, 268.0), true);
+        assert!(!s.refuses((98.0, 268.0)));
+        s.record((98.0, 268.0), false);
+        s.record((300.0, 500.0), false);
+        assert!(!s.refuses((98.0, 268.0)), "a miss elsewhere starts a new count");
+        s.reset();
+        assert!(!s.refuses((300.0, 500.0)));
+    }
+}
