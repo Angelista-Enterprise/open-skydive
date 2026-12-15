@@ -99,12 +99,8 @@ impl Agent {
             RealtimeProvider::OpenAi => CoordinateSpace::Image,
         };
         self.sync_extensions(&cfg);
-        let mut system = self.system_prompt(&cfg, &cfg.model, false);
-        system.push_str(LIVE_PROMPT);
-        let active_skills = crate::skills::active(&cfg.skills);
-        system.push_str(&super::extensions_prompt(&active_skills, false));
-        let mut specs = crate::tools::specs();
-        specs.extend(super::extension_specs(&active_skills));
+        let screen = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
+        let (system, specs) = setup(&cfg, screen, self.frame_size, self.coord_space);
 
         self.shared.set_status(Status::Thinking);
         let (tx, rx) = match realtime::connect(&rt, &system, &specs) {
@@ -164,6 +160,7 @@ impl Agent {
         // The last `done` hasn't been followed by any action: another one
         // would only repeat the summary out loud.
         let mut done_reported = false;
+        let mut wrapup = Wrapup::default();
         let _ = crate::speech::take_live_barge();
 
         'session: loop {
@@ -187,6 +184,9 @@ impl Agent {
                             continue 'session;
                         }
                         muted_since = None;
+                        if !wrapup.allows() {
+                            continue 'session;
+                        }
                         if let Some(p) = &player {
                             p.play(&pcm, rate);
                             crate::speech::set_live_playing(true);
@@ -213,6 +213,7 @@ impl Agent {
                         if done && !user_text.trim().is_empty() {
                             // A new request: whatever Stop cut off is over.
                             halted = false;
+                            wrapup.user();
                             let t = std::mem::take(&mut user_text);
                             self.shared.ui.lock().live_partial.clear();
                             self.shared.push_feed(FeedKind::User, t.trim().to_string());
@@ -234,6 +235,12 @@ impl Agent {
                         if done && !model_text.trim().is_empty() {
                             let t = std::mem::take(&mut model_text);
                             let t = t.trim().to_string();
+                            let heard = wrapup.allows();
+                            wrapup.line();
+                            if !heard {
+                                log::info!("live: not repeating after the task: {}", clip(&t, 120));
+                                continue 'session;
+                            }
                             self.shared.push_feed(FeedKind::Assistant, t.clone());
                             self.log("assistant", &t);
                             let secs = (3.0 + t.chars().count() as f32 / 14.0).min(12.0);
@@ -321,6 +328,7 @@ impl Agent {
                         // Typed during a review: it cancelled the action and
                         // is the user's new direction.
                         for t in std::mem::take(&mut self.pending) {
+                            wrapup.user();
                             self.shared.push_feed(FeedKind::User, t.clone());
                             self.log("user", &t);
                             let _ = tx.send(Input::Text(t));
@@ -330,7 +338,7 @@ impl Agent {
                             break 'session;
                         }
                         let mut output = match after {
-                            After::Finish => format!("{result} (task complete; keep listening)"),
+                            After::Finish => format!("{result} (finished; no need to say anything more)"),
                             _ => result,
                         };
                         // Let the model see what the action did before it
@@ -402,9 +410,11 @@ impl Agent {
                         }
                         if acts {
                             done_reported = false;
+                            wrapup.action();
                         }
                         if is_done {
                             done_reported = true;
+                            wrapup.done();
                         }
                         let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
                         if !matches!(self.shared.status(), Status::Review(_) | Status::Paused) {
@@ -448,6 +458,7 @@ impl Agent {
                     }
                     Ok(super::AgentCmd::Message(t)) | Ok(super::AgentCmd::Chat(t)) => {
                         halted = false;
+                        wrapup.user();
                         self.shared.push_feed(FeedKind::User, t.clone());
                         self.log("user", &t);
                         let _ = tx.send(Input::Text(t));
@@ -599,6 +610,68 @@ impl StuckClicks {
     }
 }
 
+/// Speech after a finished task. The model answers every tool result with
+/// a turn of its own, so once a task is done it gets several chances to
+/// say so and often takes two ("Done." "Done."). One line is enough: after
+/// it, the model's speech isn't played until the user says something or it
+/// acts again.
+#[derive(Default)]
+struct Wrapup {
+    /// `done` was called and nothing has been done since.
+    finished: bool,
+    /// The model spoke a line since its last action.
+    spoke: bool,
+    /// The one line has been said: drop the model's speech.
+    hush: bool,
+}
+
+impl Wrapup {
+    fn allows(&self) -> bool {
+        !self.hush
+    }
+
+    /// An action (click, type, open): a new step, so it may talk again.
+    fn action(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The user spoke or typed: whatever they asked gets an answer.
+    fn user(&mut self) {
+        *self = Self::default();
+    }
+
+    fn done(&mut self) {
+        self.finished = true;
+        if self.spoke {
+            self.hush = true;
+        }
+    }
+
+    /// The model finished saying a line.
+    fn line(&mut self) {
+        self.spoke = true;
+        if self.finished {
+            self.hush = true;
+        }
+    }
+}
+
+/// What a live call starts with: the instructions and the tools.
+fn setup(
+    cfg: &crate::config::Config,
+    screen: (i32, i32),
+    frame: (u32, u32),
+    space: CoordinateSpace,
+) -> (String, Vec<crate::llm::ToolSpec>) {
+    let mut system = super::instructions(cfg, screen, frame, space, false, true);
+    system.push_str(LIVE_PROMPT);
+    let active_skills = crate::skills::active(&cfg.skills);
+    system.push_str(&super::extensions_prompt(&active_skills, false));
+    let mut specs = crate::tools::specs();
+    specs.extend(super::extension_specs(&active_skills));
+    (system, specs)
+}
+
 fn clip(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}…", &s[..i]),
@@ -607,16 +680,17 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 const LIVE_PROMPT: &str = "\n\nLIVE SESSION: You are in a live voice call. You see a continuous \
-video of the screen (the newest frame is the current state) and hear the user directly. Talk \
-like a person on a call: short, natural sentences. Act with the tools while you talk; you don't \
-need to wait for permission for ordinary steps. If the user interrupts, stop and listen. Work one \
-step at a time: after each action you get the new screen, so check it worked before the next step \
-(open the compose window, see it open, then type). If a result says the screen didn't change, the \
-click missed: look again and pick a different spot, don't repeat it. Only call done once you have \
-seen the finished result on screen. To write an email use compose_email, which fills in the \
-fields for you. After a task, say briefly what you did and keep listening; the \
-call stays open. Speak English unless \
-the user clearly speaks to you in another language.";
+video of the screen (the newest frame is the current state) and hear the user directly. The user \
+wants it done, not described: start acting right away, with no preamble. Stay silent while you \
+work; tool results are for you, not something to report. When the whole request is finished, \
+call done, and either say nothing or one line of at most five words (\"Done.\", \"It's open.\"). \
+Never say the same thing twice. Speak more only to answer a question the user asked, or to ask \
+when you truly cannot go on. If the user interrupts, stop and listen. After each action you get \
+the new screen: check it worked before building on it (open the compose window, see it open, \
+then type). If a result says the screen didn't change, the click missed: look again and pick a \
+different spot, don't repeat it. To write an email use compose_email, which fills in the fields \
+for you. The call stays open after a task. Speak English unless the user clearly speaks to you \
+in another language.";
 
 #[cfg(test)]
 mod tests {
@@ -635,6 +709,51 @@ mod tests {
         // done twice in a row: the second is dropped.
         assert!(batch_gate(false, true, false, true).is_some());
         assert!(batch_gate(true, false, false, true).is_none());
+    }
+
+    /// Timelines the live model produced (live_probe): which lines the
+    /// user hears.
+    #[test]
+    fn one_line_after_a_finished_task() {
+        use super::Wrapup;
+        // compose_email, done, "Done.", "Done.": the second isn't played.
+        let mut w = Wrapup::default();
+        w.action();
+        w.done();
+        assert!(w.allows());
+        w.line();
+        assert!(!w.allows(), "the repeat is dropped");
+        // wait, "I've drafted the email.", done, "I have successfully
+        // drafted the email.": the line before done was the summary.
+        let mut w = Wrapup::default();
+        w.action();
+        w.line();
+        assert!(w.allows(), "talking between steps isn't cut");
+        w.done();
+        assert!(!w.allows());
+        // The user asks something: the answer is heard.
+        w.user();
+        assert!(w.allows());
+        // A new action after the task: it may speak again.
+        w.done();
+        w.line();
+        w.action();
+        assert!(w.allows());
+    }
+
+    #[test]
+    fn live_prompt_does_not_ask_to_narrate() {
+        use crate::config::{Config, CoordinateSpace};
+        let cfg = Config::default();
+        let (live, _) = super::setup(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Normalized1000);
+        let chat = crate::agent::instructions(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Image, false, false);
+        assert!(!live.contains("Begin each turn"), "a call must not announce each step");
+        assert!(!live.contains("say briefly what you did"));
+        assert!(live.contains("Don't narrate"));
+        assert!(chat.contains("Begin each turn"), "chat keeps its status line");
+        for p in [&live, &chat] {
+            assert!(!p.contains("   "), "stray spaces in the prompt");
+        }
     }
 
     #[test]
@@ -673,5 +792,166 @@ mod tests {
         assert!(!s.refuses((98.0, 268.0)), "a miss elsewhere starts a new count");
         s.reset();
         assert!(!s.refuses((300.0, 500.0)));
+    }
+}
+
+/// Talks to the real realtime model with the app's real setup and a typed
+/// request, answering every action with "ok" (nothing is clicked or typed).
+/// Measures what the user hears and waits for: words spoken before the
+/// first action, time to it, and repeated actions.
+/// `cargo test --release live_probe -- --ignored --nocapture`
+#[cfg(test)]
+mod live_probe {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct Run {
+        words_before_action: usize,
+        words_total: usize,
+        first_action: Option<f32>,
+        calls: Vec<String>,
+        repeats: usize,
+        said: String,
+        lines: usize,
+        trace: Vec<String>,
+    }
+
+    fn words(s: &str) -> usize {
+        s.split_whitespace().count()
+    }
+
+    fn blank_frame(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb([245, 245, 245]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img).write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+        out.into_inner()
+    }
+
+    fn run(cfg: &crate::config::Config, request: &str) -> Run {
+        let (system, specs) = setup(cfg, (1470, 956), (1280, 832), CoordinateSpace::Normalized1000);
+        let (tx, rx) = realtime::connect(&cfg.realtime, &system, &specs).expect("connect");
+        let _ = tx.send(Input::Frame(blank_frame(1280, 832)));
+        let t0 = Instant::now();
+        let _ = tx.send(Input::Text(request.into()));
+        let mut r = Run { words_before_action: 0, words_total: 0, first_action: None, calls: vec![], repeats: 0, said: String::new(), lines: 0, trace: vec![] };
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut finished_at: Option<Instant> = None;
+        let mut wrapup = Wrapup::default();
+        let deadline = t0 + Duration::from_secs(40);
+        loop {
+            if Instant::now() > deadline || finished_at.is_some_and(|t| t.elapsed() > Duration::from_secs(4)) {
+                break;
+            }
+            let Ok(out) = rx.recv_timeout(Duration::from_millis(200)) else { continue };
+            let at = t0.elapsed().as_secs_f32();
+            match &out {
+                Output::ModelTranscript { text, done: true } => r.trace.push(format!("{at:.1} said-end {text:?}")),
+                Output::ToolCall(c) => r.trace.push(format!("{at:.1} call {}", c.name)),
+                Output::CallsEnd => r.trace.push(format!("{at:.1} calls-end")),
+                Output::TurnComplete => r.trace.push(format!("{at:.1} turn-complete")),
+                _ => {}
+            }
+            match out {
+                Output::ModelTranscript { text, done } => {
+                    if !wrapup.allows() {
+                        if done {
+                            wrapup.line();
+                            r.said.push_str(&format!(" [not played: {}]", text.trim()));
+                        }
+                        continue;
+                    }
+                    if !done {
+                        let n = words(&text);
+                        r.words_total += n;
+                        if r.first_action.is_none() {
+                            r.words_before_action += n;
+                        }
+                        r.said.push_str(&text);
+                    } else {
+                        if !text.trim().is_empty() {
+                            r.lines += 1;
+                            wrapup.line();
+                        }
+                        r.said.push_str(" | ");
+                    }
+                }
+                Output::ToolCall(call) => {
+                    let is_action = !matches!(call.name.as_str(), "use_skill" | "done" | "say" | "ask_user" | "wait");
+                    if is_action {
+                        wrapup.action();
+                    } else if call.name == "done" {
+                        wrapup.done();
+                    }
+                    if is_action && r.first_action.is_none() {
+                        r.first_action = Some(t0.elapsed().as_secs_f32());
+                    }
+                    // Opening or composing the same thing twice is a repeat
+                    // even with reworded arguments.
+                    let key = match call.name.as_str() {
+                        "compose_email" | "open_app" | "open_url" => call.name.clone(),
+                        _ => format!("{} {}", call.name, call.args),
+                    };
+                    let n = seen.entry(key).or_default();
+                    *n += 1;
+                    if *n > 1 {
+                        r.repeats += 1;
+                    }
+                    r.calls.push(call.name.clone());
+                    let output = match call.name.as_str() {
+                        "done" => {
+                            finished_at = Some(Instant::now());
+                            "done (finished; no need to say anything more)".to_string()
+                        }
+                        "use_skill" => crate::skills::use_skill(&cfg.skills, &call.args).unwrap_or_else(|e| format!("error: {e}")),
+                        _ => "ok".to_string(),
+                    };
+                    let _ = tx.send(Input::ToolResult { call_id: call.id, name: call.name, output });
+                }
+                Output::Error(e) => panic!("realtime error: {e}"),
+                Output::Closed => break,
+                _ => {}
+            }
+        }
+        let _ = tx.send(Input::Close);
+        r
+    }
+
+    #[test]
+    #[ignore = "talks to the live model; needs the realtime key"]
+    fn live_probe() {
+        let cfg = crate::config::Config::load().expect("config");
+        let requests = [
+            "Open the Calculator app.",
+            "Write an email to test@example.com saying hi from Open Skydive.",
+            "Open YouTube.",
+        ];
+        let rounds: usize = std::env::var("PROBE_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+        let mut red = 0;
+        // One session at a time: the key's quota refuses parallel ones.
+        for round in 0..rounds {
+            for q in requests {
+                let r = run(&cfg, q);
+                let bad = r.words_before_action > 3 || r.lines > 1 || r.repeats > 0 || r.first_action.is_none();
+                red += bad as usize;
+                println!(
+                    "{} r{round} {:<62} before={:>2}w lines={} total={:>3}w first={:>5} calls={:?} repeats={}\n     said: {}",
+                    if bad { "RED  " } else { "green" },
+                    q,
+                    r.words_before_action,
+                    r.lines,
+                    r.words_total,
+                    r.first_action.map(|t| format!("{t:.1}s")).unwrap_or("none".into()),
+                    r.calls,
+                    r.repeats,
+                    r.said.trim(),
+                );
+                if bad || std::env::var("PROBE_TRACE").is_ok() {
+                    for t in &r.trace {
+                        println!("       {t}");
+                    }
+                }
+            }
+        }
+        assert_eq!(red, 0, "{red} runs talked before acting, repeated an action, or never acted");
     }
 }

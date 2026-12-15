@@ -289,6 +289,10 @@ pub(crate) fn tool_response(call_id: &str, name: &str, output: &str) -> Value {
         Ok(v @ Value::Object(_)) => v,
         _ => json!({ "result": output }),
     };
+    let mut response = response;
+    if SILENT_TOOLS.contains(&name) {
+        response["scheduling"] = json!("SILENT");
+    }
     json!({ "toolResponse": { "functionResponses": [{
         "id": call_id,
         "name": name,
@@ -306,8 +310,16 @@ pub(crate) fn function_declaration(t: &ToolSpec) -> Value {
     if !params.as_object().is_none_or(|p| p.is_empty()) && !empty {
         d["parameters"] = params;
     }
+    if SILENT_TOOLS.contains(&t.name) {
+        d["behavior"] = json!("NON_BLOCKING");
+    }
     d
 }
+
+/// Tools whose result needs no reply. `done` ends a task: answered the
+/// usual way, the model says its summary again ("I've opened it." twice).
+/// Non-blocking with a SILENT result, it just stops.
+const SILENT_TOOLS: &[&str] = &["done"];
 
 /// Turn a JSON Schema into the OpenAPI subset Gemini function declarations
 /// accept: known keys only, upper-case types, string enums, nullable
@@ -526,6 +538,16 @@ mod tests {
         let ev = g.decode(r#"{"serverContent":{"interrupted":true}}"#);
         assert_eq!(ev[0], Event::Out(Output::Interrupted));
         assert_eq!(ev[1], Event::Out(Output::ModelTranscript { text: "Sure, I".into(), done: true }));
+    }
+
+    #[test]
+    fn done_needs_no_reply() {
+        let spec = ToolSpec { name: "done", description: "d", parameters: json!({"type": "object", "properties": {}}) };
+        assert_eq!(function_declaration(&spec)["behavior"], "NON_BLOCKING");
+        let v = tool_response("fc-9", "done", "done");
+        assert_eq!(v["toolResponse"]["functionResponses"][0]["response"]["scheduling"], "SILENT");
+        let v = tool_response("fc-1", "click", "ok");
+        assert!(v["toolResponse"]["functionResponses"][0]["response"].get("scheduling").is_none());
     }
 
     #[test]

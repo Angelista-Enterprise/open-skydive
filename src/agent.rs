@@ -843,8 +843,22 @@ impl Agent {
     }
 
     fn system_prompt(&self, cfg: &Config, m: &ModelConfig, text_only: bool) -> String {
-        let (sw, sh) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
-        let (w, h) = self.frame_size;
+        let _ = m;
+        let screen = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
+        instructions(cfg, screen, self.frame_size, self.coord_space, text_only, false)
+    }
+}
+
+/// The base system prompt: how to see the screen, aim, and work.
+fn instructions(
+    cfg: &Config,
+    (sw, sh): (i32, i32),
+    (w, h): (u32, u32),
+    space: CoordinateSpace,
+    text_only: bool,
+    live: bool,
+) -> String {
+    {
         let os = std::env::consts::OS;
         let os_name = match os {
             "macos" => "macOS (use cmd for shortcuts)",
@@ -862,8 +876,20 @@ impl Agent {
                  earlier frames show how it changed (loading, animations, your last actions)."
             )
         };
-        let coords = coordinate_rules(self.coord_space, w, h);
-        let _ = m;
+        let coords = coordinate_rules(space, w, h);
+        // In a voice call every word is spoken and the next step waits for
+        // it: announcing a step and then confirming it doubles the time and
+        // sounds like the request read back. In chat, a line per turn is
+        // the live status the user reads.
+        let narrate = if live {
+            "- Don't narrate. Never announce a step, read the request back, or describe what \
+               you just did: the user is watching the screen. Work silently, then speak once.\n"
+        } else {
+            "- Begin each turn with one short sentence (under 15 words) saying what you see or \
+               are doing; it is shown live to the user. Then call tools.\n\
+             - Keep spoken replies short and natural, one or two sentences, like a person on \
+               a call.\n"
+        };
         format!(
             "You are Open Skydive, an assistant that operates this computer for the user in real \
              time. You see the screen and act with the mouse and keyboard while the user watches, \
@@ -873,16 +899,12 @@ impl Agent {
              - Be fast. When confident, do several actions in one turn (e.g. click a field, \
                type, press enter) instead of one per turn. Prefer keyboard shortcuts, open_app \
                and open_url over hunting with the mouse.\n\
-             - Begin each turn with one short sentence (under 15 words) saying what you see or \
-               are doing; it is shown live to the user. Then call tools.\n\
-             - Verify results in the next frames before building on them. If something didn't \
+             {narrate}- Verify results in the next frames before building on them. If something didn't \
                work, try another way.\n\
              - The user's newest message always takes priority over earlier instructions.\n\
              - The user often speaks, and speech arrives in pieces as they pause: a message \
                like \"and then open LinkedIn\" continues the earlier request, so do the whole \
                thing. Only call done when every part of what they asked is finished.\n\
-             - Keep spoken replies short and natural, one or two sentences, like a person on \
-               a call.\n\
              - When the user wants to learn how to do something or asks where something is, \
                show them: use annotate (circle, arrow, box, spotlight or text, with a short \
                label) to point on screen instead of clicking, and explain with say.\n\
@@ -904,7 +926,9 @@ impl Agent {
             chrono::Local::now().format("%A %Y-%m-%d"),
         )
     }
+}
 
+impl Agent {
     // ------------------------------------------------------------------
     // Actions
     // ------------------------------------------------------------------
