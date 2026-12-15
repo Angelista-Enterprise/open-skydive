@@ -20,7 +20,9 @@ pub enum AnnotateKind {
 pub enum Action {
     /// `at` is where the model aimed; without it the click goes by `target`'s name.
     Click { at: Option<(f64, f64)>, button: String, clicks: u32, target: Option<String> },
-    Move { x: f64, y: f64 },
+    /// Hover. Like a click, `target` names what to hover; the point is
+    /// moved onto it when off, and it alone is enough.
+    Move { at: Option<(f64, f64)>, target: Option<String> },
     Drag { x1: f64, y1: f64, x2: f64, y2: f64 },
     Scroll { x: f64, y: f64, dx: i32, dy: i32 },
     Type { text: String },
@@ -155,8 +157,9 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "move_mouse",
-            description: "Move the mouse to (x, y) without clicking (hover).",
-            parameters: json!({"type": "object", "properties": {"x": xy(), "y": xy()}, "required": ["x", "y"]}),
+            description: "Hover without clicking. Name what you hover in `target`, as for click; (x, y) is optional when it has a name.",
+            parameters: json!({"type": "object", "properties": {"x": xy(), "y": xy(),
+                "target": {"type": "string", "description": "The visible label of what to hover, e.g. 'File'"}}}),
         },
         ToolSpec {
             name: "drag",
@@ -385,7 +388,15 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
             target,
         }
         }
-        "move_mouse" | "move" | "hover" | "mouse_move" => Action::Move { x: req_num(&a, "x")?, y: req_num(&a, "y")? },
+        "move_mouse" | "move" | "hover" | "mouse_move" => {
+            let target = string(&a, "target").filter(|t| !t.trim().is_empty());
+            let at = match (num(&a, "x"), num(&a, "y")) {
+                (Some(x), Some(y)) => Some((x, y)),
+                _ if target.is_some() => None,
+                _ => return Err(anyhow!("move_mouse needs x and y, or a target to hover by name")),
+            };
+            Action::Move { at, target }
+        }
         "drag" | "left_click_drag" => Action::Drag {
             x1: num(&a, "x1").or(num(&a, "x")).ok_or_else(|| anyhow!("missing x1"))?,
             y1: num(&a, "y1").or(num(&a, "y")).ok_or_else(|| anyhow!("missing y1"))?,
@@ -487,6 +498,15 @@ mod tests {
 
     fn call(name: &str, args: Value) -> ToolCall {
         ToolCall { id: "1".into(), name: name.into(), args }
+    }
+
+    #[test]
+    fn hover_by_name() {
+        let p = parse(&call("move_mouse", json!({"target": "File"}))).expect("a hover can be given by name alone");
+        assert!(matches!(p.action, Action::Move { at: None, target: Some(ref t) } if t == "File"));
+        let p = parse(&call("move_mouse", json!({"x": 10, "y": 20, "target": "Edit"}))).unwrap();
+        assert!(matches!(p.action, Action::Move { at: Some((10.0, 20.0)), target: Some(_) }));
+        assert!(parse(&call("move_mouse", json!({}))).is_err());
     }
 
     #[test]
