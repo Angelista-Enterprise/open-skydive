@@ -202,20 +202,35 @@ video {
   background: #0a2463;
   box-shadow: 0 8px 30px #0a24632a;
 }
+/* The reel is vertical: let its section run wider than the text column
+   and size the video by the window's height. */
 .demo {
+  --w: min(92vw, 1100px);
+  width: var(--w);
+  margin-left: calc((100% - var(--w)) / 2);
   display: grid;
-  grid-template-columns: 1fr 300px;
-  gap: 44px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: clamp(32px, 5vw, 72px);
   align-items: center;
 }
+.demo {
+  padding: 48px 0 64px;
+}
+.demo > div {
+  max-width: 520px;
+  justify-self: end;
+}
 video.phone {
-  width: 100%;
+  width: auto;
+  /* Fits under the sticky contents bar when you jump to #demo. */
+  height: min(calc(100vh - 140px), 780px);
+  min-height: 480px;
   margin: 0;
   aspect-ratio: 9 / 16;
-  border: 8px solid #0b0d12;
-  border-radius: 30px;
+  border: 6px solid #0b0d12;
+  border-radius: 32px;
   background: #0b0d12;
-  box-shadow: 0 18px 50px #0a246347;
+  box-shadow: 0 22px 60px #0a246352;
 }
 .note {
   font-size: 15px;
@@ -530,8 +545,14 @@ footer .brand {
   .chute {
     display: none;
   }
+  .demo > div {
+    justify-self: stretch;
+  }
   video.phone {
-    max-width: 320px;
+    width: 100%;
+    max-width: 380px;
+    height: auto;
+    min-height: 0;
     margin: 0 auto;
   }
   .links {
