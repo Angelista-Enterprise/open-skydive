@@ -54,7 +54,7 @@ OPTIONS:
     --ax-at <X> <Y> [TARGET] [RADIUS]
                       Print what is on screen at (X, Y) in screen points, and what a
                       click there meant for TARGET would do (moves nothing)
-    --ax-click <X> <Y> <TARGET>
+    --ax-click <X|-> <Y|-> <TARGET>
                       Test aid: check a click at (X, Y) meant for TARGET the way the
                       agent does, then click (moved or refused as the check says)
     -h, --help        Show this help
@@ -117,10 +117,14 @@ fn main() -> anyhow::Result<()> {
                 // Test aid: check a click like the agent does, click, and put
                 // the pointer back. Clicks for real.
                 use enigo::Mouse;
-                let x: f64 = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("--ax-click X Y TARGET"))?;
-                let y: f64 = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("--ax-click X Y TARGET"))?;
+                // X and Y of "-": click by name only, like a click without a point.
+                let x: Option<f64> = args.next().and_then(|v| v.parse().ok());
+                let y: Option<f64> = args.next().and_then(|v| v.parse().ok());
                 let target = args.next().unwrap_or_default();
-                let under = ax::element_at(x, y);
+                let (x, y, under) = match (x, y) {
+                    (Some(x), Some(y)) => (x, y, ax::element_at(x, y)),
+                    _ => (720.0, 450.0, None),
+                };
                 let on = matches!(ax::decide((x, y), &target, under.clone(), &[]), ax::Check::Hit(_));
                 let near = if on { Vec::new() } else { ax::labelled_near((x, y), ax::SNAP, &target) };
                 let check = ax::decide((x, y), &target, under, &near);

@@ -995,6 +995,20 @@ impl Agent {
         check
     }
 
+    /// The element named `target` in the front window, for a click by name.
+    fn find_named(&self, target: &str) -> Option<ax::Element> {
+        if !ax::trusted() || ax::target_words(target).is_empty() {
+            return None;
+        }
+        let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
+        let middle = (w as f64 / 2.0, h as f64 / 2.0);
+        let found = ax::labelled_near(middle, 0.0, target);
+        match ax::decide(middle, target, None, &found) {
+            ax::Check::Moved { to, .. } => Some(to),
+            _ => None,
+        }
+    }
+
     /// Screen points back to the model's coordinates.
     fn screen_to_model(&self, sx: i32, sy: i32) -> (f64, f64) {
         let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
@@ -1205,9 +1219,28 @@ impl Agent {
     fn perform(&mut self, action: &Action) -> Result<(String, After)> {
         let ok = |s: &str| Ok((s.to_string(), After::Continue));
         match action {
-            Action::Click { x, y, button, clicks, target } => {
-                let (mut sx, mut sy) = self.to_screen(*x, *y);
-                let check = self.check_click((sx, sy), target.as_deref());
+            Action::Click { at, button, clicks, target } => {
+                let (mut sx, mut sy, check) = match at {
+                    Some((x, y)) => {
+                        let (sx, sy) = self.to_screen(*x, *y);
+                        (sx, sy, self.check_click((sx, sy), target.as_deref()))
+                    }
+                    None => {
+                        let name = target.as_deref().unwrap_or("");
+                        match self.find_named(name) {
+                            Some(e) => {
+                                let (cx, cy) = e.center();
+                                (cx.round() as i32, cy.round() as i32, ax::Check::Hit(e))
+                            }
+                            None => {
+                                return ok(&format!(
+                                    "not clicked: nothing named \u{201c}{name}\u{201d} was found in the front window. \
+                                     Look at the newest frame and give x and y."
+                                ));
+                            }
+                        }
+                    }
+                };
                 let said = match &check {
                     ax::Check::Hit(e) => format!("ok; clicked {}", e.describe()),
                     ax::Check::Moved { to, from } => {
