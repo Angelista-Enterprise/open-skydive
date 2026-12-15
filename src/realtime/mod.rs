@@ -58,6 +58,9 @@ pub enum Output {
     ToolCall(ToolCall),
     /// The user started talking over the model: flush playback now.
     Interrupted,
+    /// The connection was replaced by a fresh session: the model no longer
+    /// remembers the conversation so far.
+    Restarted,
     TurnComplete,
     Error(String),
     Closed,
@@ -159,6 +162,8 @@ pub(crate) trait Protocol: Send {
     fn can_resume(&self) -> bool {
         false
     }
+    /// Give up on resuming: the next connection starts a fresh session.
+    fn forget_resumption(&mut self) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -171,6 +176,15 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a read waits before the loop checks for input to send.
 const POLL: Duration = Duration::from_millis(5);
+/// Waits before each try at a fresh session after a drop: a busy server
+/// closes calls (Gemini: 1011 "high demand") and refuses new ones briefly.
+const RETRY_WAITS: [Duration; 3] = if cfg!(test) {
+    [Duration::from_millis(10); 3]
+} else {
+    [Duration::from_millis(300), Duration::from_secs(1), Duration::from_secs(3)]
+};
+/// Drops within a minute of each other before the call gives up.
+const MAX_DROPS: u32 = 3;
 
 fn tcp_of(ws: &Ws) -> &TcpStream {
     match ws.get_ref() {
@@ -291,31 +305,30 @@ enum Flow {
 
 impl Session {
     fn run(&mut self, input: &Receiver<Input>) {
-        let mut resumes = 0;
+        let mut drops = 0;
+        let mut last_drop: Option<Instant> = None;
         loop {
             let flow = match self.step(input) {
                 Ok(flow) => flow,
-                Err(StepError::Closed(why)) | Err(StepError::Failed(why))
-                    if self.proto.can_resume() && resumes < 3 =>
-                {
-                    log::info!("realtime: connection dropped ({why}); resuming");
-                    resumes += 1;
-                    self.reconnect()
-                }
-                Err(StepError::Closed(why)) => {
-                    if !why.is_empty() {
-                        let _ = self.out.send(Output::Error(why));
+                Err(StepError::Closed(why)) | Err(StepError::Failed(why)) => {
+                    // A call that ran a while since its last drop starts a
+                    // fresh count; quick repeated drops end it.
+                    if last_drop.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
+                        drops = 0;
                     }
-                    Flow::Stop
+                    last_drop = Some(Instant::now());
+                    drops += 1;
+                    if drops > MAX_DROPS {
+                        let why = if why.is_empty() { "the connection closed".to_string() } else { why };
+                        let _ = self.out.send(Output::Error(why));
+                        Flow::Stop
+                    } else {
+                        log::info!("realtime: connection dropped ({why}); reconnecting");
+                        self.reconnect(&why)
+                    }
                 }
-                Err(StepError::Failed(why)) => {
-                    let _ = self.out.send(Output::Error(why));
-                    Flow::Stop
-                }
-                Err(StepError::Resume) => {
-                    resumes = 0;
-                    self.reconnect()
-                }
+                // The server asked us to move: not a drop.
+                Err(StepError::Resume) => self.reconnect(""),
             };
             if let Flow::Stop = flow {
                 return;
@@ -323,24 +336,51 @@ impl Session {
         }
     }
 
-    fn reconnect(&mut self) -> Flow {
+    /// Resume the session when the provider can; otherwise (or when the
+    /// server refuses: "session not found or expired") start a fresh one,
+    /// a few times, so a drop doesn't end the call.
+    fn reconnect(&mut self, why: &str) -> Flow {
         let _ = self.ws.close(None);
         let _ = self.ws.flush();
-        match open(self.proto.as_mut()) {
-            Ok((ws, early)) => {
-                self.ws = ws;
-                for o in early {
-                    if self.out.send(o).is_err() {
-                        return Flow::Stop;
-                    }
+        let mut last_err = None;
+        if self.proto.can_resume() {
+            match open(self.proto.as_mut()) {
+                Ok(opened) => return self.adopt(opened),
+                Err(e) => {
+                    log::warn!("realtime: could not resume ({e:#}); starting a new session");
+                    self.proto.forget_resumption();
+                    last_err = Some(e);
                 }
-                Flow::Continue
-            }
-            Err(e) => {
-                let _ = self.out.send(Output::Error(format!("could not resume the session: {e:#}")));
-                Flow::Stop
             }
         }
+        for wait in RETRY_WAITS {
+            std::thread::sleep(wait);
+            match open(self.proto.as_mut()) {
+                Ok(opened) => {
+                    let _ = self.out.send(Output::Restarted);
+                    return self.adopt(opened);
+                }
+                Err(e) => {
+                    log::warn!("realtime: new session failed ({e:#})");
+                    last_err = Some(e);
+                }
+            }
+        }
+        let detail = last_err.map(|e| format!("{e:#}")).unwrap_or_default();
+        let msg = if why.is_empty() { detail } else { format!("{why} (reconnecting failed: {detail})") };
+        let _ = self.out.send(Output::Error(msg));
+        Flow::Stop
+    }
+
+    /// Switch to a newly opened connection.
+    fn adopt(&mut self, (ws, early): (Ws, Vec<Output>)) -> Flow {
+        self.ws = ws;
+        for o in early {
+            if self.out.send(o).is_err() {
+                return Flow::Stop;
+            }
+        }
+        Flow::Continue
     }
 
     fn send(&mut self, text: String) -> Result<(), StepError> {
@@ -731,6 +771,73 @@ mod tests {
         assert_eq!(got[1], "text hi");
         assert_eq!(got[2], "frame 2");
         assert_eq!(got.len(), 3);
+    }
+
+    /// Accept one connection, answer the setup, then run `then`.
+    fn serve_one(listener: &std::net::TcpListener, then: impl FnOnce(&mut WebSocket<TcpStream>)) {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(tcp).unwrap();
+        assert_eq!(ws.read().unwrap().into_text().unwrap().as_str(), "setup");
+        ws.send(Message::text("ready")).unwrap();
+        then(&mut ws);
+    }
+
+    fn busy_close(ws: &mut WebSocket<TcpStream>) {
+        use tungstenite::protocol::frame::{coding::CloseCode, CloseFrame};
+        let _ = ws.close(Some(CloseFrame { code: CloseCode::Error, reason: "high demand".into() }));
+        let _ = ws.flush();
+        // Let the client read the close before the socket goes.
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn dropped_call_reconnects_on_a_fresh_session() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            serve_one(&listener, busy_close);
+            serve_one(&listener, |ws| {
+                let t = ws.read().unwrap().into_text().unwrap().to_string();
+                ws.send(Message::text(format!("echo {t}"))).unwrap();
+                let _ = ws.read();
+            });
+        });
+        let (tx, rx) = start(Box::new(Echo { url: format!("ws://127.0.0.1:{port}/") }), 1.0).unwrap();
+        assert_eq!(rx.recv().unwrap(), Output::Ready);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Output::Restarted);
+        tx.send(Input::Text("again".into())).unwrap();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).expect("echo after reconnecting") {
+                Output::ModelTranscript { text, .. } if text == "echo text again" => break,
+                Output::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        tx.send(Input::Close).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dropped_call_gives_up_with_the_reason() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            serve_one(&listener, busy_close);
+            // Then the server is gone: every reconnect is refused.
+            drop(listener);
+        });
+        let (_tx, rx) = start(Box::new(Echo { url: format!("ws://127.0.0.1:{port}/") }), 1.0).unwrap();
+        assert_eq!(rx.recv().unwrap(), Output::Ready);
+        let err = loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("an error") {
+                Output::Error(e) => break e,
+                Output::Restarted => panic!("nothing to reconnect to"),
+                _ => {}
+            }
+        };
+        assert!(err.contains("high demand"), "{err}");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Output::Closed);
+        server.join().unwrap();
     }
 
     #[test]

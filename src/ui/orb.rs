@@ -161,8 +161,23 @@ enum Button {
     Mic,
 }
 
-/// The pill's words and button for the current state.
-fn pill_state(status: &Status, listening: bool, speaking: bool, running: bool, chatting: bool) -> (String, Button) {
+/// The pill's words and button for the current state. In a live call the
+/// button hangs up.
+fn pill_state(status: &Status, listening: bool, speaking: bool, running: bool, chatting: bool, live: bool) -> (String, Button) {
+    if live {
+        let label = match status {
+            Status::Review(r) => format!("Review · {:.0}s", r.remaining().as_secs_f32().ceil()),
+            Status::Paused => "Paused".into(),
+            Status::Thinking => "Connecting".into(),
+            Status::Acting(s) => match first_word(s) {
+                Some(w) => format!("Live · {w}"),
+                None => "Live · Working".into(),
+            },
+            _ if speaking => "Live · Speaking".into(),
+            _ => "Live · Listening".into(),
+        };
+        return (label, Button::Stop);
+    }
     match status {
         Status::Review(r) => (format!("Review · {:.0}s", r.remaining().as_secs_f32().ceil()), Button::Stop),
         Status::Paused => ("Paused".into(), Button::Stop),
@@ -230,7 +245,8 @@ impl App {
         let t = self.time();
         let status = self.shared.status();
         let listening = self.voice.is_listening() || self.fake_listen;
-        let speaking = crate::speech::is_speaking();
+        let live = self.voice.in_call();
+        let speaking = crate::speech::is_speaking() || (live && crate::speech::live_audible());
         let running = self.shared.running.load(Ordering::SeqCst);
         let chatting = self.shared.chatting.load(Ordering::SeqCst);
         let mood = Mood::of(&status, listening, speaking);
@@ -265,7 +281,7 @@ impl App {
         let card = self.menu_open || !notices.is_empty() || matches!(status, Status::Review(_) | Status::Paused);
         let card_a = ctx.animate_bool_with_time(Id::unique("orb-card"), card, 0.16);
 
-        let (label, button) = pill_state(&status, listening, speaking, running, chatting);
+        let (label, button) = pill_state(&status, listening, speaking, running, chatting, live);
         let galley = ui.painter().layout_no_wrap(label, body(12.0), pal.text);
         let pill_w = (11.0 + galley.size().x + 7.0 + BTN + 3.0).ceil();
 
@@ -318,6 +334,7 @@ impl App {
             Button::MicOff => icons::close(p, btn_rect.center(), 15.0, pal.text),
             Button::Mic => icons::mic(p, btn_rect.center(), 13.0, pal.text),
         }
+        let btn = if live { btn.on_hover_text("End the live call") } else { btn };
         if btn.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             self.pill_button(button, running || chatting);
         }
@@ -370,6 +387,12 @@ impl App {
 
     fn pill_button(&mut self, button: Button, busy: bool) {
         match button {
+            Button::Stop if self.voice.in_call() => {
+                // Hang up: the call, its voice and the microphone stop.
+                log::info!("live: hung up from the pill");
+                self.voice.stop();
+                crate::speech::stop();
+            }
             Button::Stop => {
                 if busy {
                     self.stop();
@@ -444,22 +467,40 @@ impl App {
     }
 
     fn compact_paused(&mut self, ui: &mut Ui, pal: &Palette) {
-        ui.label(RichText::new("You're in control").strong().size(13.0));
-        ui.add(
-            egui::Label::new(
-                RichText::new("Paused when you moved the mouse. Resume, or click the orb to redirect it.")
-                    .size(12.5)
-                    .color(pal.muted),
-            )
-            .wrap(),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if pill(ui, pal, "Resume", true).clicked() {
-                self.send(AgentCmd::Resume);
-            }
-            if pill(ui, pal, "Stop", false).clicked() {
-                self.stop();
-            }
+        let info = super::PauseInfo::read(&self.shared);
+        ui.horizontal(|ui| {
+            super::pause_badge(ui, pal);
+            ui.label(RichText::new("Paused").strong().size(13.5));
+        });
+        let hint = if info.by_voice {
+            "You asked to wait. Say \u{201c}continue\u{201d} or press Resume."
+        } else {
+            "You moved the mouse. Resume to carry on, or click the orb to change the task."
+        };
+        ui.add(egui::Label::new(RichText::new(hint).size(12.5).color(pal.muted)).wrap());
+        if let Some(task) = &info.task {
+            Frame::NONE
+                .fill(pal.raised)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(9, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(task).size(12.5).color(pal.text)).truncate())
+                        .on_hover_text(task);
+                });
+        }
+        // In a row: a bare right-to-left layout fills all the height it is
+        // given, and the card is measured in a 4000 pt tall space, so the
+        // window grew to the height of the screen.
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if pill(ui, pal, "Resume", true).clicked() {
+                    self.send(AgentCmd::Resume);
+                }
+                if pill(ui, pal, "Stop", false).clicked() {
+                    self.stop();
+                }
+            });
         });
     }
 
@@ -506,13 +547,13 @@ mod tests {
 
     #[test]
     fn pill_words_follow_the_state() {
-        let (l, b) = pill_state(&Status::Idle, false, false, false, false);
+        let (l, b) = pill_state(&Status::Idle, false, false, false, false, false);
         assert_eq!((l.as_str(), b), ("Ready", Button::Mic));
-        let (l, b) = pill_state(&Status::Idle, true, false, false, false);
+        let (l, b) = pill_state(&Status::Idle, true, false, false, false, false);
         assert_eq!((l.as_str(), b), ("Listening", Button::MicOff));
-        let (l, b) = pill_state(&Status::Acting("Clicking \u{201c}Export\u{201d}".into()), true, false, true, false);
+        let (l, b) = pill_state(&Status::Acting("Clicking \u{201c}Export\u{201d}".into()), true, false, true, false, false);
         assert_eq!((l.as_str(), b), ("Working · Clicking", Button::Stop));
-        let (l, _) = pill_state(&Status::Idle, false, true, false, false);
+        let (l, _) = pill_state(&Status::Idle, false, true, false, false, false);
         assert_eq!(l, "Speaking");
         let review = Status::Review(Review {
             description: "Clicking".into(),
@@ -520,9 +561,22 @@ mod tests {
             started: Instant::now(),
             duration: Duration::from_secs(3),
         });
-        assert_eq!(pill_state(&review, false, false, true, false).0, "Review · 3s");
+        assert_eq!(pill_state(&review, false, false, true, false, false).0, "Review · 3s");
         assert_eq!(Mood::of(&Status::Thinking, true, true), Mood::Thinking);
         assert_eq!(Mood::of(&Status::Idle, true, false), Mood::Listening);
+    }
+
+    #[test]
+    fn live_call_pill_hangs_up() {
+        // In a call the button is always the hang-up, even while listening.
+        let (l, b) = pill_state(&Status::Listening, true, false, true, false, true);
+        assert_eq!((l.as_str(), b), ("Live · Listening", Button::Stop));
+        let (l, _) = pill_state(&Status::Listening, true, true, true, false, true);
+        assert_eq!(l, "Live · Speaking");
+        let (l, _) = pill_state(&Status::Acting("Clicking \u{201c}Send\u{201d}".into()), true, false, true, false, true);
+        assert_eq!(l, "Live · Clicking");
+        let (l, b) = pill_state(&Status::Thinking, true, false, false, false, true);
+        assert_eq!((l.as_str(), b), ("Connecting", Button::Stop));
     }
 
     #[test]

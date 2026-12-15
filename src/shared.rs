@@ -133,6 +133,9 @@ pub struct UiState {
     pub mic_toggle: bool,
     /// The microphone is on (mirrored by the bar for the chat window).
     pub listening: bool,
+    /// A live call ended without the user hanging up: turn the microphone
+    /// off rather than let phrases go quietly to the turn-based agent.
+    pub mic_off: bool,
 }
 
 pub struct Shared {

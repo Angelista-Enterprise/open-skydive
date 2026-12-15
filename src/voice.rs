@@ -47,6 +47,9 @@ pub struct Voice {
     agent: Sender<AgentCmd>,
     stream: Option<cpal::Stream>,
     buf: Arc<Buf>,
+    /// This microphone session opened a live call (it may still be
+    /// connecting): turning the microphone off hangs it up.
+    live_requested: bool,
 }
 
 impl Voice {
@@ -55,6 +58,7 @@ impl Voice {
             shared,
             agent,
             stream: None,
+            live_requested: false,
             buf: Arc::new(Buf {
                 samples: Mutex::new(Vec::new()),
                 rate: AtomicU32::new(TARGET_RATE),
@@ -65,6 +69,11 @@ impl Voice {
 
     pub fn is_listening(&self) -> bool {
         self.stream.is_some()
+    }
+
+    /// A live call is on (or connecting) from this microphone session.
+    pub fn in_call(&self) -> bool {
+        self.live_requested && self.is_listening()
     }
 
     pub fn toggle(&mut self) {
@@ -152,6 +161,7 @@ impl Voice {
         let rt = self.shared.config.read().realtime.clone();
         log::info!("microphone on (live call: {})", rt.enabled && rt.api_key().is_some());
         if rt.enabled && rt.api_key().is_some() {
+            self.live_requested = true;
             let _ = self.agent.send(AgentCmd::Live(true));
         }
         self.shared.ui.lock().live_transcript.clear();
@@ -160,7 +170,9 @@ impl Voice {
 
     pub fn stop(&mut self) {
         log::info!("microphone off");
-        if self.shared.live.load(Ordering::SeqCst) {
+        // Also while the call is still connecting (`live` not yet set):
+        // the agent reads this after `Live(true)` and ends the call.
+        if std::mem::take(&mut self.live_requested) || self.shared.live.load(Ordering::SeqCst) {
             let _ = self.agent.send(AgentCmd::Live(false));
         }
         self.buf.recording.store(false, Ordering::SeqCst);

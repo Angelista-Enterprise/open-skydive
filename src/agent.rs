@@ -98,6 +98,9 @@ pub struct Agent {
     /// A reply was already shown/spoken in this task, so `done` needn't
     /// repeat it.
     replied: bool,
+    /// The user hung up the live call while an action was waiting (the
+    /// review loop read the `Live(false)`): the call ends after it.
+    hangup: bool,
 }
 
 pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sender<AgentCmd> {
@@ -124,6 +127,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 force_hermes: false,
                 replaying: false,
                 replied: false,
+                hangup: false,
             };
             agent.main_loop();
         })
@@ -400,6 +404,7 @@ impl Agent {
         self.shared.running.store(false, Ordering::SeqCst);
         self.shared.stop.store(false, Ordering::SeqCst);
         self.shared.takeover.store(false, Ordering::SeqCst);
+        self.shared.voice_paused.store(false, Ordering::SeqCst);
         self.shared.agent_cursor_visible.store(false, Ordering::SeqCst);
         self.feed.set_active(false);
         self.usage.end();
@@ -1311,7 +1316,8 @@ impl Agent {
     /// The user took the mouse. Wait for Resume, a new message, or Stop.
     fn wait_resume(&mut self) -> bool {
         self.shared.set_status(Status::Paused);
-        let by_voice = self.shared.voice_paused.swap(false, Ordering::SeqCst);
+        // Kept set for the whole pause: the paused card says why it paused.
+        let by_voice = self.shared.voice_paused.load(Ordering::SeqCst);
         self.shared.push_feed(
             FeedKind::System,
             if by_voice {
@@ -1343,6 +1349,7 @@ impl Agent {
             self.shared.set_agent_pos(x, y);
         }
         self.shared.takeover.store(false, Ordering::SeqCst);
+        self.shared.voice_paused.store(false, Ordering::SeqCst);
         self.shared.agent_cursor_visible.store(true, Ordering::SeqCst);
         self.shared.push_feed(FeedKind::System, "Resumed.");
         self.last_input_at = Some(Instant::now());
@@ -1375,6 +1382,11 @@ impl Agent {
                     return ReviewOutcome::Cancelled;
                 }
                 Ok(AgentCmd::Stop) | Ok(AgentCmd::NewSession) => {
+                    self.shared.request_stop();
+                    return ReviewOutcome::Stopped;
+                }
+                Ok(AgentCmd::Live(false)) => {
+                    self.hangup = true;
                     self.shared.request_stop();
                     return ReviewOutcome::Stopped;
                 }

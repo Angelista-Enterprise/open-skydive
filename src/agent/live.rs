@@ -14,8 +14,53 @@ use crossbeam_channel::{select, tick};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+/// How a live call ended.
+enum CallEnd {
+    /// The user hung up (turned the microphone off) or the app is closing.
+    HungUp,
+    /// It could not start, or it dropped: the reason, for the user.
+    Failed(String),
+}
+
 impl Agent {
     pub(super) fn live(&mut self) {
+        self.hangup = false;
+        let end = self.call();
+        self.hangup = false;
+        self.shared.stop.store(false, Ordering::SeqCst);
+        if let CallEnd::Failed(why) = end {
+            // Don't leave the microphone on with the call gone: phrases would
+            // quietly go to the turn-based agent and its other voice.
+            log::info!("live: call ended on its own: {why}");
+            let mut ui = self.shared.ui.lock();
+            ui.notices.retain(|n| !n.starts_with("The live call"));
+            ui.notices.push(format!("The live call ended: {why}. The microphone is off; click it to call again."));
+            ui.mic_off = true;
+            drop(ui);
+            self.shared.repaint();
+        }
+    }
+
+    /// Stop (the chat's stop button, Escape, the hotkey) during a call:
+    /// silence the model now and drop the rest of its turn, words and
+    /// actions. The call stays open.
+    fn halt(&self, player: Option<&Player>, turn_open: bool, halted: &mut bool) {
+        self.shared.stop.store(false, Ordering::SeqCst);
+        if let Some(p) = player {
+            p.flush();
+        }
+        crate::speech::set_live_playing(false);
+        if turn_open && !*halted {
+            *halted = true;
+            log::info!("live: stopped by the user");
+            self.shared.push_feed(FeedKind::System, "Stopped.");
+        }
+        if !matches!(self.shared.status(), Status::Review(_) | Status::Paused) {
+            self.shared.set_status(Status::Listening);
+        }
+    }
+
+    fn call(&mut self) -> CallEnd {
         let cfg = self.cfg();
         let mut rt = cfg.realtime.clone();
         if rt.language.as_deref().is_none_or(|l| l.trim().is_empty()) {
@@ -27,7 +72,7 @@ impl Agent {
                 "Open Skydive can't see your screen yet. Turn it on in System Settings → Privacy & \
                  Security → Screen Recording, then reopen Open Skydive.",
             );
-            return;
+            return CallEnd::Failed("Screen Recording is off for Open Skydive".into());
         }
         if self.ctl.is_none() {
             match Controller::new(self.shared.clone()) {
@@ -35,7 +80,7 @@ impl Agent {
                 Err(e) => {
                     self.shared
                         .push_feed(FeedKind::Error, format!("{e:#}. Grant Accessibility permission and try again."));
-                    return;
+                    return CallEnd::Failed("Accessibility is off for Open Skydive".into());
                 }
             }
         }
@@ -46,7 +91,7 @@ impl Agent {
         let Some(first) = first else {
             self.shared.push_feed(FeedKind::Error, "No screen frames for the live session.");
             self.feed.set_active(false);
-            return;
+            return CallEnd::Failed("no screen frames arrived".into());
         };
         self.frame_size = (first.width, first.height);
         self.coord_space = match rt.provider {
@@ -69,7 +114,7 @@ impl Agent {
                 self.shared.push_feed(FeedKind::Error, format!("Live session: {e:#}"));
                 self.feed.set_active(false);
                 self.shared.set_status(Status::Idle);
-                return;
+                return CallEnd::Failed(drop_reason(&format!("{e:#}")));
             }
         };
         let player = match Player::new() {
@@ -105,6 +150,10 @@ impl Agent {
         // The agent's on-screen cursor shows while it uses the mouse, then
         // fades so it doesn't sit over the user's own pointer.
         let mut cursor_used_at: Option<Instant> = None;
+        // Stop was pressed mid-turn: drop the rest of that turn.
+        let mut halted = false;
+        let mut hung_up = false;
+        let mut last_error: Option<String> = None;
         let _ = crate::speech::take_live_barge();
 
         'session: loop {
@@ -118,6 +167,12 @@ impl Agent {
                     Ok(Output::Ready) => {}
                     Ok(Output::Audio(pcm, rate)) => {
                         turn_open = true;
+                        if self.shared.stop_requested() {
+                            self.halt(player.as_ref(), true, &mut halted);
+                        }
+                        if halted {
+                            continue 'session;
+                        }
                         if muted_since.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
                             continue 'session;
                         }
@@ -130,6 +185,7 @@ impl Agent {
                     Ok(Output::Interrupted) => {
                         log::info!("live: model interrupted");
                         turn_open = false;
+                        halted = false;
                         muted_since = None;
                         if let Some(p) = &player {
                             p.flush();
@@ -178,10 +234,20 @@ impl Agent {
                     Ok(Output::ToolCall(call)) => {
                         turn_open = true;
                         log::info!("live: tool call {} {}", call.name, call.args);
+                        // Stop may be waiting in the other channel: honour it first.
+                        if self.shared.stop_requested() {
+                            self.halt(player.as_ref(), true, &mut halted);
+                        }
+                        if halted {
+                            let output = "cancelled: the user pressed Stop. Don't continue; wait for their next request.";
+                            let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output: output.into() });
+                            continue 'session;
+                        }
                         self.shared.stop.store(false, Ordering::SeqCst);
                         // Each action is a fresh request from the call; the
                         // user using their own mouse earlier doesn't block it.
                         self.shared.takeover.store(false, Ordering::SeqCst);
+                        self.shared.voice_paused.store(false, Ordering::SeqCst);
                         if self.shared.status() == Status::Paused {
                             self.shared.set_status(Status::Listening);
                         }
@@ -198,6 +264,10 @@ impl Agent {
                         }
                         let (result, after) = self.execute(&call);
                         log::info!("live: {} -> {}", call.name, clip(&result, 200));
+                        if self.hangup {
+                            hung_up = true;
+                            break 'session;
+                        }
                         let output = match after {
                             After::Finish => format!("{result} (task complete; keep listening)"),
                             _ => result,
@@ -209,9 +279,17 @@ impl Agent {
                             self.shared.set_status(Status::Listening);
                         }
                     }
+                    Ok(Output::Restarted) => {
+                        log::info!("live: reconnected on a fresh session");
+                        turn_open = false;
+                        halted = false;
+                        muted_since = None;
+                        self.shared.push_feed(FeedKind::System, "Live call reconnected. Say again what you need.");
+                    }
                     Ok(Output::TurnComplete) => {
                         log::info!("live: turn complete");
                         turn_open = false;
+                        halted = false;
                         muted_since = None;
                         if !matches!(self.shared.status(), Status::Review(_) | Status::Paused) {
                             self.shared.set_status(Status::Listening);
@@ -219,26 +297,22 @@ impl Agent {
                     }
                     Ok(Output::Error(e)) => {
                         log::warn!("live: error {e}");
+                        last_error = Some(e.clone());
                         self.shared.push_feed(FeedKind::Error, format!("Live session: {e}"));
                     }
                     Ok(Output::Closed) | Err(_) => break 'session,
                 },
                 recv(self.rx) -> cmd => match cmd {
-                    Ok(super::AgentCmd::Live(false)) | Ok(super::AgentCmd::NewSession) | Err(_) => break 'session,
+                    Ok(super::AgentCmd::Live(false)) | Ok(super::AgentCmd::NewSession) | Err(_) => {
+                        hung_up = true;
+                        break 'session;
+                    }
                     Ok(super::AgentCmd::Message(t)) | Ok(super::AgentCmd::Chat(t)) => {
                         self.shared.push_feed(FeedKind::User, t.clone());
                         self.log("user", &t);
                         let _ = tx.send(Input::Text(t));
                     }
-                    Ok(super::AgentCmd::Stop) => {
-                        // Stop what it's doing and saying; stay connected.
-                        if let Some(p) = &player {
-                            p.flush();
-                        }
-                        self.shared.push_feed(FeedKind::System, "Stopped.");
-                        self.shared.stop.store(false, Ordering::SeqCst);
-                        let _ = tx.send(Input::Text("Stop. Don't continue the previous action.".into()));
-                    }
+                    Ok(super::AgentCmd::Stop) => self.halt(player.as_ref(), turn_open, &mut halted),
                     Ok(super::AgentCmd::Resume) => self.shared.takeover.store(false, Ordering::SeqCst),
                     Ok(_) => {}
                 },
@@ -272,10 +346,7 @@ impl Agent {
                         let _ = tx.send(Input::Frame(f.jpeg.to_vec()));
                     }
                     if self.shared.stop_requested() {
-                        if let Some(p) = &player {
-                            p.flush();
-                        }
-                        self.shared.stop.store(false, Ordering::SeqCst);
+                        self.halt(player.as_ref(), turn_open, &mut halted);
                     }
                 }
             }
@@ -298,6 +369,20 @@ impl Agent {
         log::info!("live: session ended");
         self.shared.push_feed(FeedKind::System, "Live session ended.");
         self.shared.set_status(Status::Idle);
+        if hung_up {
+            CallEnd::HungUp
+        } else {
+            CallEnd::Failed(last_error.map_or_else(|| "the connection closed".into(), |e| drop_reason(&e)))
+        }
+    }
+}
+
+/// A short reason for a call that dropped, for the notice.
+fn drop_reason(e: &str) -> String {
+    if e.contains("high demand") || e.contains("overloaded") || e.contains("UNAVAILABLE") {
+        "the model is busy right now".into()
+    } else {
+        clip(e, 140)
     }
 }
 

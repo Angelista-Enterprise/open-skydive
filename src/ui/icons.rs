@@ -68,6 +68,14 @@ pub fn stop_square(p: &Painter, c: Pos2, size: f32, color: Color32) {
     p.rect_filled(Rect::from_center_size(c, vec2(size * 0.36, size * 0.36)), size * 0.06, color);
 }
 
+/// Two rounded bars.
+pub fn pause(p: &Painter, c: Pos2, size: f32, color: Color32) {
+    let bar = vec2(size * 0.15, size * 0.46);
+    for dx in [-size * 0.13, size * 0.13] {
+        p.rect_filled(Rect::from_center_size(c + vec2(dx, 0.0), bar), bar.x * 0.45, color);
+    }
+}
+
 pub fn sliders(p: &Painter, c: Pos2, size: f32, color: Color32, bg: Color32) {
     let st = Stroke::new(size * 0.08, color);
     for (dy, kx) in [(-0.2, 0.15), (0.2, -0.18)] {

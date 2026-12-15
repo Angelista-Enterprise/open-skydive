@@ -180,8 +180,15 @@ impl App {
         *shared.egui_ctx.lock() = Some(cc.egui_ctx.clone());
         shared.ui.lock().usage_hours_this_week = usage.hours_this_week();
         let voice = Voice::new(shared.clone(), agent.clone());
-        // `OPEN_SKYDIVE_SNAPSHOT_VIEW`: settings | bar | menu | listening.
+        // `OPEN_SKYDIVE_SNAPSHOT_VIEW`: settings | bar | menu | listening |
+        // paused | paused-voice.
         let view = std::env::var("OPEN_SKYDIVE_SNAPSHOT_VIEW").unwrap_or_default();
+        if view.starts_with("paused") {
+            shared.running.store(true, Ordering::SeqCst);
+            shared.voice_paused.store(view == "paused-voice", Ordering::SeqCst);
+            shared.push_feed(FeedKind::User, "Book a table for two at a quiet place near the office on Friday at 7");
+            shared.set_status(Status::Paused);
+        }
         let chat = Arc::new(parking_lot::Mutex::new(chat::ChatWindow::new(
             shared.clone(),
             agent.clone(),
@@ -386,6 +393,10 @@ impl eframe::App for App {
             if self.voice.is_listening() && !self.shared.voice_to_chat.load(Ordering::SeqCst) {
                 self.warm_feed();
             }
+        }
+        let mic_off = std::mem::take(&mut self.shared.ui.lock().mic_off);
+        if mic_off && self.voice.is_listening() {
+            self.voice.stop();
         }
         self.shared.ui.lock().listening = self.voice.is_listening();
 
@@ -706,7 +717,7 @@ impl App {
             Status::Thinking => ("Thinking…".to_string(), true),
             Status::Acting(s) => (format!("{s}…"), true),
             Status::Review(_) => ("Waiting for your review…".to_string(), true),
-            Status::Paused => ("Paused · you're in control".to_string(), false),
+            Status::Paused => ("Paused · type to change the task".to_string(), false),
         };
         let hint_color = if shimmer {
             let k = 0.55 + 0.45 * (t * 3.0).sin().abs();
@@ -983,6 +994,12 @@ impl App {
     }
 
     fn paused_banner(&mut self, ui: &mut Ui, pal: &Palette) {
+        let info = PauseInfo::read(&self.shared);
+        let hint = if info.by_voice {
+            "You asked to wait. Say \u{201c}continue\u{201d}, type to change the task, or resume."
+        } else {
+            "You moved the mouse. Type to change the task, or resume."
+        };
         Frame::NONE
             .fill(pal.accent_soft)
             .corner_radius(CornerRadius::same(14))
@@ -990,13 +1007,10 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    pause_badge(ui, pal);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("You're in control").strong().size(13.5));
-                        ui.label(
-                            RichText::new("Open Skydive paused when you moved the mouse. Type to redirect it, or resume.")
-                                .size(12.5)
-                                .color(pal.muted),
-                        );
+                        ui.label(RichText::new("Paused").strong().size(13.5));
+                        ui.label(RichText::new(hint).size(12.5).color(pal.muted));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if pill(ui, pal, "Resume", true).clicked() {
@@ -1202,6 +1216,48 @@ fn round_button(
     }
     paint(p, rect.center());
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Why the agent is paused and the request it was working on, for the
+/// paused cards in the orb, the bar and the chat window.
+pub(crate) struct PauseInfo {
+    /// A spoken or typed "wait", not the mouse.
+    pub by_voice: bool,
+    /// The user's latest request, on one line.
+    pub task: Option<String>,
+}
+
+impl PauseInfo {
+    /// Locks `shared.ui`: don't call it while holding that lock.
+    pub fn read(shared: &Shared) -> Self {
+        let by_voice = shared.voice_paused.load(Ordering::SeqCst);
+        let task = shared
+            .ui
+            .lock()
+            .feed
+            .iter()
+            .rev()
+            .find(|f| f.kind == FeedKind::User)
+            .map(|f| f.text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|t| !t.is_empty());
+        Self { by_voice, task }
+    }
+
+    /// The reason, for a "Paused · …" line.
+    pub fn why(&self) -> &'static str {
+        if self.by_voice {
+            "you asked to wait"
+        } else {
+            "you moved the mouse"
+        }
+    }
+}
+
+/// A round tinted badge with the pause icon, before a "Paused" title.
+fn pause_badge(ui: &mut Ui, pal: &Palette) {
+    let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+    ui.painter().circle_filled(r.center(), 11.0, pal.warn_soft);
+    icons::pause(ui.painter(), r.center(), 18.0, pal.warn);
 }
 
 fn pill(ui: &mut Ui, pal: &Palette, text: &str, primary: bool) -> Response {

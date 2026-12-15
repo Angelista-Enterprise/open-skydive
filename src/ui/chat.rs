@@ -722,6 +722,7 @@ impl ChatWindow {
                 ui.add_space(6.0);
             }
             Status::Paused => {
+                let why = super::PauseInfo::read(&self.shared).why();
                 Frame::NONE
                     .fill(pal.raised)
                     .corner_radius(CornerRadius::same(14))
@@ -729,7 +730,8 @@ impl ChatWindow {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Paused · you're in control").size(13.0).color(pal.text));
+                            super::pause_badge(ui, pal);
+                            ui.label(RichText::new(format!("Paused · {why}")).size(13.0).color(pal.text));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if pill(ui, pal, "Resume", true).clicked() {
                                     self.send(AgentCmd::Resume);
