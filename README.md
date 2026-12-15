@@ -12,7 +12,7 @@ Talk or type. It sees your screen, moves the mouse, clicks, types, talks back, a
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS%2012.3%2B-lightgrey.svg)](#permissions)
 [![MCP](https://img.shields.io/badge/MCP-client-8A2BE2.svg)](#skills-and-mcp)
 
-[Quick start](#quick-start) · [Using it](#using-it) · [Models](#choose-a-model) · [Live calls](#live-calls) · [Skills and MCP](#skills-and-mcp) · [Benchmarks](#benchmarks) · [Under the hood](#under-the-hood)
+[Website](https://rikinshah787.github.io/open-skydive/) · [Quick start](#quick-start) · [Using it](#using-it) · [Models](#choose-a-model) · [Live calls](#live-calls) · [Skills and MCP](#skills-and-mcp) · [Benchmarks](#benchmarks) · [Under the hood](#under-the-hood)
 
 <br>
 
