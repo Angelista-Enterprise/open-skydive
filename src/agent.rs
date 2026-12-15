@@ -1376,11 +1376,17 @@ impl Agent {
                         (sx, sy, check)
                     }
                     None => match self.find_named(name) {
-                        Some(e) => {
+                        Ok(e) => {
                             let (cx, cy) = e.center();
                             (cx.round() as i32, cy.round() as i32, ax::Check::Hit(e))
                         }
-                        None => {
+                        Err(true) => {
+                            return ok(&format!(
+                                "not moved: \u{201c}{name}\u{201d} is in a window on another display, which \
+                                 you can't see or reach. Ask the user to move that window to the main display."
+                            ));
+                        }
+                        Err(false) => {
                             return ok(&format!(
                                 "not moved: nothing named \u{201c}{name}\u{201d} was found in the front window. \
                                  Look at the newest frame and give x and y."
