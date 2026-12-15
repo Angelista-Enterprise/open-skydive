@@ -28,6 +28,12 @@ use tungstenite::handshake::client::Request;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{HandshakeError, Message, WebSocket};
 
+/// Tools whose result needs no reply. `done` ends a task: answered the
+/// usual way, the model says its summary again ("I've opened it." twice).
+/// Gemini gets it non-blocking with a SILENT result; OpenAI gets no
+/// `response.create` for it.
+pub(crate) const SILENT_TOOLS: &[&str] = &["done"];
+
 /// What the app sends into a live session.
 #[derive(Debug, Clone)]
 pub enum Input {

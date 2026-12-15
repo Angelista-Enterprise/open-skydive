@@ -290,7 +290,7 @@ pub(crate) fn tool_response(call_id: &str, name: &str, output: &str) -> Value {
         _ => json!({ "result": output }),
     };
     let mut response = response;
-    if SILENT_TOOLS.contains(&name) {
+    if super::SILENT_TOOLS.contains(&name) {
         response["scheduling"] = json!("SILENT");
     }
     json!({ "toolResponse": { "functionResponses": [{
@@ -310,16 +310,11 @@ pub(crate) fn function_declaration(t: &ToolSpec) -> Value {
     if !params.as_object().is_none_or(|p| p.is_empty()) && !empty {
         d["parameters"] = params;
     }
-    if SILENT_TOOLS.contains(&t.name) {
+    if super::SILENT_TOOLS.contains(&t.name) {
         d["behavior"] = json!("NON_BLOCKING");
     }
     d
 }
-
-/// Tools whose result needs no reply. `done` ends a task: answered the
-/// usual way, the model says its summary again ("I've opened it." twice).
-/// Non-blocking with a SILENT result, it just stops.
-const SILENT_TOOLS: &[&str] = &["done"];
 
 /// Turn a JSON Schema into the OpenAPI subset Gemini function declarations
 /// accept: known keys only, upper-case types, string enums, nullable
