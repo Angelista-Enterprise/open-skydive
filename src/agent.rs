@@ -988,24 +988,34 @@ impl Agent {
         let near = if on_it || ax::target_words(target).is_empty() {
             Vec::new()
         } else {
-            ax::labelled_near(pf, ax::SNAP, target)
+            let mut near = ax::labelled_near(pf, ax::SNAP, target);
+            near.retain(|e| ax::on_display(e, self.display()));
+            near
         };
         let check = ax::decide(pf, target, under, &near);
         log::info!("click check at {p:?} for {target:?} in {:?}: {check:?}", t.elapsed());
         check
     }
 
-    /// The element named `target` in the front window, for a click by name.
-    fn find_named(&self, target: &str) -> Option<ax::Element> {
-        if !ax::trusted() || ax::target_words(target).is_empty() {
-            return None;
-        }
+    /// The main display's size in points: all the model sees and acts on.
+    fn display(&self) -> (f64, f64) {
         let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
-        let middle = (w as f64 / 2.0, h as f64 / 2.0);
-        let found = ax::labelled_near(middle, 0.0, target);
-        match ax::decide(middle, target, None, &found) {
-            ax::Check::Moved { to, .. } => Some(to),
-            _ => None,
+        (w as f64, h as f64)
+    }
+
+    /// The element named `target` in the front window, for a click by name.
+    /// `Err(true)` when the only match is on another display.
+    fn find_named(&self, target: &str) -> Result<ax::Element, bool> {
+        if !ax::trusted() || ax::target_words(target).is_empty() {
+            return Err(false);
+        }
+        let (w, h) = self.display();
+        let middle = (w / 2.0, h / 2.0);
+        let (here, away): (Vec<_>, Vec<_>) =
+            ax::labelled_near(middle, 0.0, target).into_iter().partition(|e| ax::on_display(e, (w, h)));
+        match ax::decide(middle, target, None, &here) {
+            ax::Check::Moved { to, .. } => Ok(to),
+            _ => Err(matches!(ax::decide(middle, target, None, &away), ax::Check::Moved { .. })),
         }
     }
 
@@ -1228,11 +1238,17 @@ impl Agent {
                     None => {
                         let name = target.as_deref().unwrap_or("");
                         match self.find_named(name) {
-                            Some(e) => {
+                            Ok(e) => {
                                 let (cx, cy) = e.center();
                                 (cx.round() as i32, cy.round() as i32, ax::Check::Hit(e))
                             }
-                            None => {
+                            Err(true) => {
+                                return ok(&format!(
+                                    "not clicked: \u{201c}{name}\u{201d} is in a window on another display, which \
+                                     you can't see or reach. Ask the user to move that window to the main display."
+                                ));
+                            }
+                            Err(false) => {
                                 return ok(&format!(
                                     "not clicked: nothing named \u{201c}{name}\u{201d} was found in the front window. \
                                      Look at the newest frame and give x and y."

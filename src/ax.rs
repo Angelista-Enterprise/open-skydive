@@ -189,6 +189,15 @@ pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Ele
     }
 }
 
+/// Whether an element's centre is on the main display (`size` in points,
+/// origin top-left). Only that display is captured and controlled, so an
+/// element named like the target but on another display is not the one
+/// the model saw.
+pub fn on_display(e: &Element, size: (f64, f64)) -> bool {
+    let (x, y) = e.center();
+    (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y)
+}
+
 /// Where typed text went, judged from the focused element afterwards.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Typed {
@@ -619,6 +628,17 @@ mod tests {
         // A namesake near the aim beats a better name far away.
         let c = decide((1300.0, 50.0), "Polish", None, &[tab.clone(), el("AXButton", "Polish", 314.0, 479.0, 53.0, 30.0)]);
         assert_eq!(c, Check::Moved { to: tab, from: None });
+    }
+
+    #[test]
+    fn only_the_main_display_counts() {
+        let main = (1470.0, 956.0);
+        assert!(on_display(&el("AXButton", "Polish", 314.0, 479.0, 53.0, 30.0), main));
+        // A window on a second display to the right, and one above.
+        assert!(!on_display(&el("AXButton", "Polish", 1800.0, 300.0, 53.0, 30.0), main));
+        assert!(!on_display(&el("AXButton", "Polish", 300.0, -700.0, 53.0, 30.0), main));
+        // Mostly on the main display, its edge past it: still reachable.
+        assert!(on_display(&el("AXButton", "Polish", 1440.0, 300.0, 53.0, 30.0), main));
     }
 
     #[test]
