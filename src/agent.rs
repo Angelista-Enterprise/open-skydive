@@ -1343,10 +1343,41 @@ impl Agent {
                 self.ctl_mut()?.click(sx, sy, button_from(button), *clicks)?;
                 ok(&said)
             }
-            Action::Move { x, y } => {
-                let (sx, sy) = self.to_screen(*x, *y);
+            Action::Move { at, target } => {
+                let name = target.as_deref().unwrap_or("");
+                let (mut sx, mut sy, check) = match at {
+                    Some((x, y)) => {
+                        let (sx, sy) = self.to_screen(*x, *y);
+                        let check = if target.is_some() { self.check_click((sx, sy), target.as_deref()) } else { ax::Check::Unknown };
+                        (sx, sy, check)
+                    }
+                    None => match self.find_named(name) {
+                        Some(e) => {
+                            let (cx, cy) = e.center();
+                            (cx.round() as i32, cy.round() as i32, ax::Check::Hit(e))
+                        }
+                        None => {
+                            return ok(&format!(
+                                "not moved: nothing named \u{201c}{name}\u{201d} was found in the front window. \
+                                 Look at the newest frame and give x and y."
+                            ));
+                        }
+                    },
+                };
+                let said = match &check {
+                    ax::Check::Hit(e) => format!("ok; over {}", e.describe()),
+                    ax::Check::Moved { to, .. } => {
+                        let (cx, cy) = to.center();
+                        (sx, sy) = (cx.round() as i32, cy.round() as i32);
+                        let (mx, my) = self.screen_to_model(sx, sy);
+                        format!("ok; your point was off, so moved onto {} at ({mx:.0}, {my:.0})", to.describe())
+                    }
+                    // Hovering is harmless: go where asked, but say what is there.
+                    ax::Check::Wrong { under } => format!("ok; but the pointer is over {}, not \u{201c}{name}\u{201d}", under.describe()),
+                    ax::Check::Unknown => "ok".into(),
+                };
                 self.ctl_mut()?.move_to(sx, sy)?;
-                ok("ok")
+                ok(&said)
             }
             Action::Drag { x1, y1, x2, y2 } => {
                 let a = self.to_screen(*x1, *y1);
