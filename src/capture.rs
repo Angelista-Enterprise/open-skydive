@@ -22,6 +22,9 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub at: Instant,
+    /// When this image was really captured. `at` is moved forward while
+    /// the screen is still (no new frames come then); this is not.
+    pub captured: Instant,
     /// Tiny grayscale fingerprint used to tell when the screen has settled.
     pub signature: Arc<[u8]>,
 }
@@ -214,8 +217,12 @@ impl LiveFeed {
             if n >= 2 {
                 let last = &b.recent[n - 1];
                 let prev = &b.recent[n - 2];
+                // At least one real capture since `after`: re-stamped
+                // copies of the old screen are not a settled new one (a
+                // page that takes a second to react would look done).
                 if last.at > after
                     && prev.at > after
+                    && last.captured > after
                     && last.difference(prev) < 1.5
                     && last.at.duration_since(after) > Duration::from_millis(120)
                 {
@@ -458,6 +465,7 @@ pub fn encode_frame(img: &RgbaImage, max_width: u32, quality: u8) -> Frame {
         width: src.width(),
         height: src.height(),
         at,
+        captured: at,
         signature: signature.into(),
     }
 }
@@ -664,11 +672,15 @@ mod tests {
     }
 
     /// Feed `img` like a static screen: re-stamped every 50 ms for `for_ms`.
+    /// Put `frame` on screen for a while: captured once when it appears,
+    /// then re-stamped like a still screen.
     fn show(feed: &LiveFeed, frame: &Frame, for_ms: u64) {
         let until = Instant::now() + Duration::from_millis(for_ms);
+        let captured = Instant::now();
         while Instant::now() < until {
             let mut f = frame.clone();
             f.at = Instant::now();
+            f.captured = captured;
             feed.buffers.lock().recent.push_back(f);
             feed.new_frame.notify_all();
             std::thread::sleep(Duration::from_millis(50));
@@ -695,6 +707,33 @@ mod tests {
         t.join().unwrap();
         assert!(changed, "the page reacted after a second");
         assert!(frame.expect("a frame").difference(&before) > 100.0);
+    }
+
+    #[test]
+    fn a_still_old_screen_is_not_settled() {
+        // The bug: compose_email's window took a second to open, and the
+        // re-stamped old screen was taken as the settled result.
+        let feed = idle_feed();
+        let before = encode_frame(&solid(96, 60, 10), 96, 70);
+        let after_img = encode_frame(&solid(96, 60, 200), 96, 70);
+        let acted = Instant::now();
+        let f2 = feed.clone();
+        let (b2, a2) = (before.clone(), after_img.clone());
+        let t = std::thread::spawn(move || {
+            let mut old = b2.clone();
+            old.captured = acted - Duration::from_millis(500);
+            for _ in 0..16 {
+                let mut f = old.clone();
+                f.at = Instant::now();
+                f2.buffers.lock().recent.push_back(f);
+                f2.new_frame.notify_all();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            show(&f2, &a2, 600);
+        });
+        let frame = feed.wait_settled(acted, Duration::from_millis(2500));
+        t.join().unwrap();
+        assert!(frame.expect("a frame").difference(&before) > 100.0, "waited for the new screen");
     }
 
     #[test]

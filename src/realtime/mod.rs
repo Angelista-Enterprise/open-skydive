@@ -56,6 +56,9 @@ pub enum Output {
     UserTranscript { text: String, done: bool },
     ModelTranscript { text: String, done: bool },
     ToolCall(ToolCall),
+    /// The end of one message of tool calls: the calls before this were
+    /// planned together, before the model saw any of their results.
+    CallsEnd,
     /// The user started talking over the model: flush playback now.
     Interrupted,
     /// The connection was replaced by a fresh session: the model no longer
@@ -64,6 +67,32 @@ pub enum Output {
     TurnComplete,
     Error(String),
     Closed,
+}
+
+/// Tool calls the server cancelled (the user talked over the model). They
+/// can already be queued for the agent behind other calls, so the set is
+/// filled when the cancellation arrives, not when it is read.
+static CANCELLED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+pub(crate) fn note_cancelled(ids: impl IntoIterator<Item = String>) {
+    let mut c = CANCELLED.lock();
+    c.extend(ids);
+    let n = c.len();
+    if n > 64 {
+        c.drain(..n - 64);
+    }
+}
+
+/// Whether the server cancelled this call (forgetting it once asked).
+pub fn take_cancelled(id: &str) -> bool {
+    let mut c = CANCELLED.lock();
+    match c.iter().position(|x| x == id) {
+        Some(i) => {
+            c.remove(i);
+            true
+        }
+        None => false,
+    }
 }
 
 /// The model a provider uses when none is configured.
@@ -430,6 +459,16 @@ impl Session {
                 }
                 Ok(other) => {
                     self.flush_audio(&mut pcm)?;
+                    // The screen after an action goes ahead of its result,
+                    // so the model judges the step by what it did.
+                    if matches!(other, Input::ToolResult { .. })
+                        && let Some(jpeg) = self.pending_frame.take()
+                    {
+                        self.last_frame = Some(Instant::now());
+                        for m in self.proto.encode(Input::Frame(jpeg)) {
+                            self.send(m)?;
+                        }
+                    }
                     for m in self.proto.encode(other) {
                         self.send(m)?;
                     }

@@ -397,8 +397,8 @@ pub fn interruption(heard: &str) -> Option<String> {
 /// Like [`interruption`], needing `min_novel` new words unless one of them
 /// is a stop word.
 pub fn interruption_with(heard: &str, min_novel: usize) -> Option<String> {
-    let said: HashSet<String> = words(&STATE.lock().recent).into_iter().collect();
-    let novel: Vec<String> = words(heard).into_iter().filter(|w| !said.contains(w)).collect();
+    let said: HashSet<String> = spoken_words(&STATE.lock().recent).into_iter().collect();
+    let novel: Vec<String> = spoken_words(heard).into_iter().filter(|w| !sounds_said(w, &said)).collect();
     let command = novel.iter().any(|w| BARGE_WORDS.contains(&w.as_str()));
     (command || novel.len() >= min_novel.max(1)).then(|| novel.join(" "))
 }
@@ -438,6 +438,48 @@ pub fn is_echo(heard: &str) -> bool {
         return false;
     }
     echo_of(heard, &st.recent)
+}
+
+/// Words as heard aloud: contractions spelled out ("i've" -> "i have"), so
+/// a recogniser that hears the model's "I've" as "have" still matches.
+fn spoken_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for w in words(s) {
+        let w = w.replace('\u{2019}', "'");
+        let Some((head, tail)) = w.split_once('\'') else {
+            out.push(w);
+            continue;
+        };
+        let (head, extra) = match tail {
+            "ve" => (head, Some("have")),
+            "re" => (head, Some("are")),
+            "ll" => (head, Some("will")),
+            "m" => (head, Some("am")),
+            "d" => (head, Some("would")),
+            "s" => (head, Some("is")),
+            "t" if head.ends_with('n') => (&head[..head.len() - 1], Some("not")),
+            _ => (head, None),
+        };
+        if !head.is_empty() {
+            out.push(head.to_string());
+        }
+        out.extend(extra.map(String::from));
+    }
+    out
+}
+
+/// A heard word that is the model's own word, allowing for the recogniser
+/// mangling endings ("submit" for "submitted", "polishing" for "polish").
+fn sounds_said(w: &str, said: &HashSet<String>) -> bool {
+    if said.contains(w) {
+        return true;
+    }
+    let stem = |s: &str| s.chars().take(5).collect::<String>();
+    w.chars().count() >= 4 && said.iter().any(|s| s.chars().count() >= 4 && {
+        let (a, b) = (stem(w), stem(s));
+        let n = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+        n >= 4 && (n == a.chars().count().min(b.chars().count()) || n >= 5)
+    })
 }
 
 fn words(s: &str) -> Vec<String> {
@@ -598,6 +640,24 @@ fn spawn(_text: &str, _voice: Option<&str>) -> std::io::Result<Child> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_voice_misheard_is_still_echo() {
+        // From a real call: the model said this, the microphone heard
+        // "action have submit", and the model cut itself off.
+        let said: HashSet<String> =
+            spoken_words("I've submitted the request to polish the email text.").into_iter().collect();
+        let novel: Vec<String> =
+            spoken_words("action have submit").into_iter().filter(|w| !sounds_said(w, &said)).collect();
+        assert_eq!(novel, vec!["action".to_string()], "one stray word is not the user talking");
+        // The user really talking over it still counts.
+        let novel = spoken_words("no click the blue button instead")
+            .into_iter()
+            .filter(|w| !sounds_said(w, &said))
+            .count();
+        assert!(novel >= 3);
+        assert_eq!(spoken_words("don't it's"), vec!["do", "not", "it", "is"]);
+    }
 
     #[test]
     fn strips_markdown() {
