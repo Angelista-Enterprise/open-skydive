@@ -101,6 +101,35 @@ pub struct Agent {
     /// The user hung up the live call while an action was waiting (the
     /// review loop read the `Live(false)`): the call ends after it.
     hangup: bool,
+    /// The browser the agent last opened, for web pages opened after it.
+    browser: Option<String>,
+    /// Recent open/quit actions, to stop the model repeating one in a loop.
+    repeats: Repeats,
+}
+
+/// Opening or quitting the same thing again and again is a loop: the model
+/// didn't see the effect yet. The third identical one within the window is
+/// refused with a note to look at the screen instead.
+#[derive(Default)]
+struct Repeats {
+    seen: std::collections::VecDeque<(String, Instant)>,
+}
+
+impl Repeats {
+    const WINDOW: Duration = Duration::from_secs(30);
+    const ALLOWED: usize = 2;
+
+    /// Record `key` at `now`; false if it already ran `ALLOWED` times
+    /// within the window (and so shouldn't run again).
+    fn allow(&mut self, key: &str, now: Instant) -> bool {
+        self.seen.retain(|(_, t)| now.duration_since(*t) < Self::WINDOW);
+        let times = self.seen.iter().filter(|(k, _)| k == key).count();
+        if times >= Self::ALLOWED {
+            return false;
+        }
+        self.seen.push_back((key.to_string(), now));
+        true
+    }
 }
 
 pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sender<AgentCmd> {
@@ -128,6 +157,8 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 replaying: false,
                 replied: false,
                 hangup: false,
+                browser: None,
+                repeats: Repeats::default(),
             };
             agent.main_loop();
         })
@@ -1008,6 +1039,19 @@ impl Agent {
             },
         }
 
+        if matches!(planned.action, Action::OpenApp { .. } | Action::OpenUrl { .. } | Action::QuitApp { .. })
+            && !self.repeats.allow(&desc, Instant::now())
+        {
+            log::info!("skipped a repeated action: {desc}");
+            return (
+                format!(
+                    "skipped: \"{desc}\" already ran twice just now and it worked. Don't repeat it. Look at the \
+                     newest screen; if it still isn't right, tell the user what you see and ask."
+                ),
+                After::Continue,
+            );
+        }
+
         if planned.action.is_input() {
             self.shared.set_status(Status::Acting(desc.clone()));
             self.shared.push_feed(FeedKind::Action, desc.clone());
@@ -1074,8 +1118,15 @@ impl Agent {
                 ok("ok")
             }
             Action::Key { combo } => {
+                // cmd+q quits whatever is in front: say which, so the model
+                // knows (it often means another app).
+                let quits = guard::normalise_combo(combo) == guard::normalise_combo("cmd+q");
+                let front = if quits { crate::apps::front() } else { None };
                 self.ctl_mut()?.key_combo(combo)?;
-                ok("ok")
+                match front {
+                    Some(app) => ok(&format!("ok; that quit {app}, the app in front. To quit a named app use quit_app.")),
+                    None => ok("ok"),
+                }
             }
             Action::Wait { seconds } => {
                 self.shared.set_status(Status::Acting(format!("Waiting {seconds:.1}s")));
@@ -1091,12 +1142,37 @@ impl Agent {
             }
             Action::OpenApp { name } => {
                 open_app(name)?;
-                ok("ok")
+                if crate::apps::is_browser(name) {
+                    self.browser = Some(name.clone());
+                }
+                ok(&match crate::apps::wait_front(name, Duration::from_millis(1500)) {
+                    Some(f) if crate::apps::same_app(&f, name) => format!("ok; {f} is in front"),
+                    Some(f) => format!("ok; {name} is starting ({f} is still in front). Don't open it again; wait for it."),
+                    None => "ok".to_string(),
+                })
             }
-            Action::OpenUrl { url } => {
+            Action::OpenUrl { url, app } => {
                 let url = if url.contains("://") { url.clone() } else { format!("https://{url}") };
-                open_target(&url)?;
-                ok("ok")
+                let front = crate::apps::front().filter(|f| crate::apps::is_browser(f));
+                let browser = app.clone().or(front).or_else(|| self.browser.clone());
+                match &browser {
+                    Some(b) => {
+                        open_url_in(&url, b)?;
+                        self.browser = Some(b.clone());
+                        ok(&format!("ok; opened in {b}"))
+                    }
+                    None => {
+                        open_target(&url)?;
+                        ok("ok; opened in the default browser")
+                    }
+                }
+            }
+            Action::QuitApp { name } => {
+                let said = crate::apps::quit(name);
+                if self.browser.as_deref().is_some_and(|b| crate::apps::same_app(b, name)) {
+                    self.browser = None;
+                }
+                ok(&said)
             }
             Action::Annotate { kind, points, radius, label, seconds } => {
                 self.annotate(kind, points, *radius, label.clone(), *seconds);
@@ -1443,6 +1519,23 @@ fn open_app(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Open a web page in a named browser.
+fn open_url_in(url: &str, browser: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let st = std::process::Command::new("open").args(["-a", browser, url]).status()?;
+        if !st.success() {
+            anyhow::bail!("no browser named {browser:?}");
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = browser;
+        open_target(url)
+    }
+}
+
 fn open_target(target: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     let st = std::process::Command::new("open").arg(target).status()?;
@@ -1607,6 +1700,25 @@ fn extensions_prompt(active_skills: &[skills::Skill], chat: bool) -> String {
 /// thing over it, and the microphone isn't muted for that voice.
 fn speaks_aloud(speak_replies: bool, live: bool) -> bool {
     speak_replies && !live
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::Repeats;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_third_identical_open_is_refused() {
+        let mut r = Repeats::default();
+        let t = Instant::now();
+        assert!(r.allow("Opening Brave Browser", t));
+        assert!(r.allow("Opening Brave Browser", t + Duration::from_secs(2)));
+        assert!(!r.allow("Opening Brave Browser", t + Duration::from_secs(4)));
+        // Something else is fine.
+        assert!(r.allow("Quitting Safari", t + Duration::from_secs(5)));
+        // Once the window has passed, it may run again.
+        assert!(r.allow("Opening Brave Browser", t + Duration::from_secs(40)));
+    }
 }
 
 #[cfg(test)]

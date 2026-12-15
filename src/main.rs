@@ -6,6 +6,7 @@
 //! any model you like (local or hosted).
 
 mod agent;
+mod apps;
 mod bench;
 mod capture;
 mod config;

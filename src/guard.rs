@@ -64,7 +64,7 @@ fn contains_bounded(hay: &str, pat: &str) -> bool {
     })
 }
 
-fn normalise_combo(c: &str) -> String {
+pub(crate) fn normalise_combo(c: &str) -> String {
     let mut parts: Vec<String> = c
         .to_lowercase()
         .split('+')
@@ -104,7 +104,7 @@ pub fn check(p: &Planned) -> Verdict {
                 }
             }
         }
-        Action::OpenUrl { url } => {
+        Action::OpenUrl { url, .. } => {
             let l = url.trim().to_lowercase();
             if l.starts_with("file:") || l.starts_with("javascript:") {
                 return Verdict::Block("Blocked: only web URLs can be opened.".into());
