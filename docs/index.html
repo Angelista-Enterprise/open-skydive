@@ -103,7 +103,7 @@
         </p>
         <div class="links">
           <a class="button" href="#quick-start">Get started free <span>→</span></a>
-          <a href="https://github.com/Rikinshah787/open-skydive">★ Star on GitHub</a>
+          <a href="#demo">Watch the demo · 33s ↓</a>
         </div>
         <p class="platforms">macOS 12.3+ &nbsp;·&nbsp; No account &nbsp;·&nbsp; MIT or Apache-2.0</p>
         <div class="bar" aria-hidden="true">
@@ -130,20 +130,27 @@
     </div>
 
     <main>
-      <section id="demo">
-        <p class="eyebrow">Demo · 11 seconds</p>
-        <h2>It shows you, then does it</h2>
-        <p>
-          Asked where to add a layer mask, Open Skydive circles the button and labels it. Then it
-          clicks Export, types into a team chat and pauses before sending, so you can cancel.
-        </p>
-        <video controls muted loop playsinline autoplay preload="metadata" poster="demo-poster.jpg">
-          <source src="demo.mp4" type="video/mp4" />
+      <section id="demo" class="demo">
+        <div>
+          <p class="eyebrow">Demo · 33 seconds · sound on</p>
+          <h2>Nobody is touching this mouse</h2>
+          <p>
+            “Send the beach photo to the design team.” Open Skydive drags the photo into the chat,
+            types the message and stops to ask before it hits send.
+          </p>
+          <ul>
+            <li><b>Lost in an app?</b> It circles the button and shows you instead of clicking.</li>
+            <li><b>Grab the mouse</b> and it pauses until you choose Resume.</li>
+            <li><b>Reflex mode</b> clicks 1,442 targets a minute, 42 ms each, with no AI model in the loop.</li>
+          </ul>
+          <p class="note">
+            Animated demo on a mock desktop. Voices are AI-generated. To try the interface
+            yourself with no model or API key, run <code>cargo run --release -- --demo</code>.
+          </p>
+        </div>
+        <video class="phone" controls muted loop playsinline autoplay preload="metadata" poster="reel-poster.jpg">
+          <source src="reel.mp4" type="video/mp4" />
         </video>
-        <p class="note">
-          The real interface from <code>--demo</code>, over a mock desktop. You can run the same
-          demo without a model or an API key.
-        </p>
       </section>
 
       <section id="how-it-works">
