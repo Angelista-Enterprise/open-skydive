@@ -154,6 +154,11 @@ impl LiveFeed {
     }
 
     /// Wait for a frame captured after `after`.
+    /// The newest frame, if any.
+    pub fn latest(&self) -> Option<Frame> {
+        self.buffers.lock().recent.back().cloned()
+    }
+
     pub fn wait_newer_than(&self, after: Instant, timeout: Duration) -> Option<Frame> {
         let deadline = Instant::now() + timeout;
         let mut b = self.buffers.lock();
