@@ -154,6 +154,36 @@ impl LiveFeed {
     }
 
     /// Wait for a frame captured after `after`.
+    /// After an action: wait up to `timeout` for the screen to differ from
+    /// `before` by at least `min_diff`, then for it to settle (up to
+    /// `settle`). Returns the frame and whether the screen changed. Slow
+    /// reactions (a page load, a network round trip) still count, unlike a
+    /// plain settle wait, which returns on a still screen at once.
+    pub fn wait_reaction(
+        &self,
+        before: &Frame,
+        after: Instant,
+        min_diff: f32,
+        timeout: Duration,
+        settle: Duration,
+    ) -> (Option<Frame>, bool) {
+        let deadline = Instant::now() + timeout;
+        let mut b = self.buffers.lock();
+        loop {
+            if let Some(f) = b.recent.back()
+                && f.at > after
+                && f.difference(before) >= min_diff
+            {
+                let at = f.at;
+                drop(b);
+                return (self.wait_settled(at, settle), true);
+            }
+            if self.new_frame.wait_until(&mut b, deadline).timed_out() {
+                return (b.recent.back().cloned(), false);
+            }
+        }
+    }
+
     /// The newest frame, if any.
     pub fn latest(&self) -> Option<Frame> {
         self.buffers.lock().recent.back().cloned()
@@ -619,6 +649,67 @@ mod tests {
 
     fn solid(w: u32, h: u32, v: u8) -> RgbaImage {
         RgbaImage::from_pixel(w, h, image::Rgba([v, v, v, 255]))
+    }
+
+    fn idle_feed() -> Arc<LiveFeed> {
+        Arc::new(LiveFeed {
+            shared: crate::shared::Shared::new(crate::config::Config::default()),
+            active: AtomicBool::new(false),
+            warm_until: Mutex::new(None),
+            buffers: Mutex::new(Buffers::default()),
+            new_frame: Condvar::new(),
+            wake: Condvar::new(),
+            wake_lock: Mutex::new(()),
+        })
+    }
+
+    /// Feed `img` like a static screen: re-stamped every 50 ms for `for_ms`.
+    fn show(feed: &LiveFeed, frame: &Frame, for_ms: u64) {
+        let until = Instant::now() + Duration::from_millis(for_ms);
+        while Instant::now() < until {
+            let mut f = frame.clone();
+            f.at = Instant::now();
+            feed.buffers.lock().recent.push_back(f);
+            feed.new_frame.notify_all();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn a_slow_reaction_still_counts_as_a_change() {
+        // The bug: a click on a page that reacts after a second was called
+        // a miss, because the unchanged screen "settled" at once.
+        let feed = idle_feed();
+        let before = encode_frame(&solid(96, 60, 10), 96, 70);
+        let after_img = encode_frame(&solid(96, 60, 200), 96, 70);
+        feed.buffers.lock().recent.push_back(before.clone());
+        let acted = Instant::now();
+        let f2 = feed.clone();
+        let (b2, a2) = (before.clone(), after_img.clone());
+        let t = std::thread::spawn(move || {
+            show(&f2, &b2, 1000);
+            show(&f2, &a2, 1500);
+        });
+        let (frame, changed) =
+            feed.wait_reaction(&before, acted, 0.3, Duration::from_millis(2500), Duration::from_millis(600));
+        t.join().unwrap();
+        assert!(changed, "the page reacted after a second");
+        assert!(frame.expect("a frame").difference(&before) > 100.0);
+    }
+
+    #[test]
+    fn a_still_screen_is_no_change() {
+        let feed = idle_feed();
+        let before = encode_frame(&solid(96, 60, 10), 96, 70);
+        feed.buffers.lock().recent.push_back(before.clone());
+        let acted = Instant::now();
+        let f2 = feed.clone();
+        let b2 = before.clone();
+        let t = std::thread::spawn(move || show(&f2, &b2, 700));
+        let (_, changed) =
+            feed.wait_reaction(&before, acted, 0.3, Duration::from_millis(500), Duration::from_millis(200));
+        t.join().unwrap();
+        assert!(!changed);
     }
 
     #[test]

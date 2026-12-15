@@ -902,6 +902,25 @@ impl Agent {
     // Actions
     // ------------------------------------------------------------------
 
+    /// Our chat window is left out of the model's screen capture, so the
+    /// model can aim at what's behind it: move it out of the way first, or
+    /// the click lands on our own window.
+    fn clear_way(&self, x: i32, y: i32) {
+        let covers = self.shared.ui.lock().chat_rect.is_some_and(|r| r.contains(egui::pos2(x as f32, y as f32)));
+        if !covers {
+            return;
+        }
+        log::info!("moving the chat window behind: the click at ({x}, {y}) is under it");
+        self.shared.ui.lock().lower_chat = true;
+        self.shared.repaint();
+        let until = Instant::now() + Duration::from_millis(400);
+        while self.shared.ui.lock().lower_chat && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The window server applies the reorder on the next frame.
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
     fn to_screen(&self, x: f64, y: f64) -> (i32, i32) {
         let (sw, sh) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
         let (fx, fy) = match self.coord_space {
@@ -1092,6 +1111,7 @@ impl Agent {
         match action {
             Action::Click { x, y, button, clicks } => {
                 let (sx, sy) = self.to_screen(*x, *y);
+                self.clear_way(sx, sy);
                 self.ripple(sx, sy);
                 self.ctl_mut()?.click(sx, sy, button_from(button), *clicks)?;
                 ok("ok")
@@ -1104,11 +1124,13 @@ impl Agent {
             Action::Drag { x1, y1, x2, y2 } => {
                 let a = self.to_screen(*x1, *y1);
                 let b = self.to_screen(*x2, *y2);
+                self.clear_way(a.0, a.1);
                 self.ctl_mut()?.drag(a, b)?;
                 ok("ok")
             }
             Action::Scroll { x, y, dx, dy } => {
                 let (sx, sy) = self.to_screen(*x, *y);
+                self.clear_way(sx, sy);
                 // Model: dy > 0 = up. enigo: positive = down.
                 self.ctl_mut()?.scroll(sx, sy, *dx, -*dy)?;
                 ok("ok")
