@@ -566,7 +566,8 @@ impl Agent {
                 // A plain reply with no action: show it and wait for the
                 // user, unless they already said more while it was replying.
                 if !narration.is_empty() {
-                    self.reply(&narration);
+                    // Already written to the transcript with the turn above.
+                    self.show_reply(&narration, false);
                 }
                 if !more_from_user {
                     return Ok(());
@@ -1166,7 +1167,9 @@ impl Agent {
                 ok(&summary)
             }
             Action::Done { summary } => {
-                if !summary.trim().is_empty() && !self.replied {
+                // In a live call the model says its own summary out loud.
+                let live = self.shared.live.load(Ordering::SeqCst);
+                if !summary.trim().is_empty() && !self.replied && !live {
                     self.reply(summary);
                 }
                 self.log("done", summary);
@@ -1245,13 +1248,20 @@ impl Agent {
 
     /// Show a reply on screen (caption + feed) and optionally speak it.
     fn reply(&mut self, text: &str) {
+        self.show_reply(text, true);
+    }
+
+    /// `reply`, but `log` false when the line is already in the transcript.
+    fn show_reply(&mut self, text: &str, log: bool) {
         let text = text.trim();
         if text.is_empty() {
             return;
         }
         self.replied = true;
         self.shared.push_feed(FeedKind::Assistant, text);
-        self.log("assistant", text);
+        if log {
+            self.log("assistant", text);
+        }
         let secs = (3.0 + text.chars().count() as f32 / 14.0).min(20.0);
         self.shared.ui.lock().captions.push(Caption {
             text: text.to_string(),
@@ -1262,7 +1272,7 @@ impl Agent {
             let c = self.shared.config.read();
             (c.voice.speak_replies, crate::speech::Settings::from(&c.voice))
         };
-        if speak {
+        if speaks_aloud(speak, self.shared.live.load(Ordering::SeqCst)) {
             crate::speech::speak(text, &voice);
         }
         self.shared.repaint();
@@ -1590,6 +1600,25 @@ fn extensions_prompt(active_skills: &[skills::Skill], chat: bool) -> String {
         });
     }
     s
+}
+
+/// Whether a reply is read out with the Mac's voice. Never during a live
+/// call: the model is already speaking, a second voice would say the same
+/// thing over it, and the microphone isn't muted for that voice.
+fn speaks_aloud(speak_replies: bool, live: bool) -> bool {
+    speak_replies && !live
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::speaks_aloud;
+
+    #[test]
+    fn live_calls_have_one_voice() {
+        assert!(speaks_aloud(true, false));
+        assert!(!speaks_aloud(true, true));
+        assert!(!speaks_aloud(false, false));
+    }
 }
 
 #[cfg(test)]

@@ -8,6 +8,10 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Output latency above this is treated as a bad reading.
+const MAX_LATENCY: Duration = Duration::from_secs(1);
 
 struct Queue {
     /// Mono samples at the device rate.
@@ -15,6 +19,9 @@ struct Queue {
     resampler: Option<Resampler>,
     /// Bumped by `flush`, so audio resampled across a flush is dropped.
     generation: u64,
+    /// When the last sample handed to the device comes out of the speaker.
+    /// The device (Bluetooth most of all) plays on after the queue empties.
+    audible_until: Option<Instant>,
 }
 
 struct Shared {
@@ -88,11 +95,14 @@ impl Player {
         q.samples.clear();
         q.resampler = None;
         q.generation += 1;
+        q.audible_until = None;
     }
 
-    /// Whether audio is still queued for the speaker.
+    /// Whether the speaker is still playing: audio is queued, or the
+    /// device hasn't finished what it was given.
     pub fn is_playing(&self) -> bool {
-        !self.shared.queue.lock().samples.is_empty()
+        let q = self.shared.queue.lock();
+        !q.samples.is_empty() || q.audible_until.is_some_and(|t| Instant::now() < t)
     }
 }
 
@@ -104,7 +114,7 @@ fn build_stream() -> Result<(cpal::Stream, Arc<Shared>)> {
     let supported = device.default_output_config()?;
     let channels = supported.channels().max(1) as usize;
     let shared = Arc::new(Shared {
-        queue: Mutex::new(Queue { samples: VecDeque::new(), resampler: None, generation: 0 }),
+        queue: Mutex::new(Queue { samples: VecDeque::new(), resampler: None, generation: 0, audible_until: None }),
         device_rate: supported.sample_rate(),
     });
     let config = supported.config();
@@ -112,13 +122,22 @@ fn build_stream() -> Result<(cpal::Stream, Arc<Shared>)> {
     let stream = match supported.sample_format() {
         cpal::SampleFormat::F32 => {
             let s = shared.clone();
-            device.build_output_stream(config, move |data: &mut [f32], _| fill(&s, data, channels, |x| x), err, None)?
+            device.build_output_stream(
+                config,
+                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    fill(&s, data, channels, latency(info), |x| x)
+                },
+                err,
+                None,
+            )?
         }
         cpal::SampleFormat::I16 => {
             let s = shared.clone();
             device.build_output_stream(
                 config,
-                move |data: &mut [i16], _| fill(&s, data, channels, super::f32_to_i16),
+                move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
+                    fill(&s, data, channels, latency(info), super::f32_to_i16)
+                },
                 err,
                 None,
             )?
@@ -127,8 +146,8 @@ fn build_stream() -> Result<(cpal::Stream, Arc<Shared>)> {
             let s = shared.clone();
             device.build_output_stream(
                 config,
-                move |data: &mut [u16], _| {
-                    fill(&s, data, channels, |x| ((x.clamp(-1.0, 1.0) * 32767.0) + 32768.0) as u16)
+                move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
+                    fill(&s, data, channels, latency(info), |x| ((x.clamp(-1.0, 1.0) * 32767.0) + 32768.0) as u16)
                 },
                 err,
                 None,
@@ -140,13 +159,31 @@ fn build_stream() -> Result<(cpal::Stream, Arc<Shared>)> {
     Ok((stream, shared))
 }
 
+/// How long until what this callback writes is heard: the device's buffer,
+/// its reported latency and safety offset.
+fn latency(info: &cpal::OutputCallbackInfo) -> Duration {
+    let t = info.timestamp();
+    t.playback.duration_since(t.callback).min(MAX_LATENCY)
+}
+
 /// Audio callback: pop queued samples into the interleaved buffer, silence
 /// when the queue runs dry. Holds the lock only for the copy.
-fn fill<T: Copy>(shared: &Shared, data: &mut [T], channels: usize, conv: impl Fn(f32) -> T) {
+fn fill<T: Copy>(shared: &Shared, data: &mut [T], channels: usize, latency: Duration, conv: impl Fn(f32) -> T) {
     let mut q = shared.queue.lock();
+    let mut played = 0usize;
     for frame in data.chunks_mut(channels) {
-        let v = conv(q.samples.pop_front().unwrap_or(0.0));
-        frame.fill(v);
+        let v = match q.samples.pop_front() {
+            Some(x) => {
+                played += 1;
+                x
+            }
+            None => 0.0,
+        };
+        frame.fill(conv(v));
+    }
+    if played > 0 {
+        let rate = f64::from(shared.device_rate.max(1));
+        q.audible_until = Some(Instant::now() + latency + Duration::from_secs_f64(played as f64 / rate));
     }
 }
 
@@ -156,7 +193,7 @@ mod tests {
 
     fn shared(rate: u32) -> Shared {
         Shared {
-            queue: Mutex::new(Queue { samples: VecDeque::new(), resampler: None, generation: 0 }),
+            queue: Mutex::new(Queue { samples: VecDeque::new(), resampler: None, generation: 0, audible_until: None }),
             device_rate: rate,
         }
     }
@@ -166,9 +203,33 @@ mod tests {
         let s = shared(48_000);
         s.queue.lock().samples.extend([0.5, -0.5]);
         let mut out = [9.0f32; 6];
-        fill(&s, &mut out, 2, |x| x);
+        fill(&s, &mut out, 2, Duration::ZERO, |x| x);
         assert_eq!(out, [0.5, 0.5, -0.5, -0.5, 0.0, 0.0]);
         assert!(s.queue.lock().samples.is_empty());
+    }
+
+    #[test]
+    fn still_playing_until_the_speaker_catches_up() {
+        // The queue is empty once the device has the samples, but the
+        // speaker plays them a little later: the microphone must stay muted.
+        let p = Player {
+            shared: Arc::new(shared(1_000)),
+            _stop: crossbeam_channel::bounded(0).0,
+        };
+        p.shared.queue.lock().samples.extend([0.1; 10]);
+        let mut out = [0.0f32; 10];
+        fill(&p.shared, &mut out, 1, Duration::from_millis(200), |x| x);
+        assert!(p.shared.queue.lock().samples.is_empty());
+        assert!(p.is_playing(), "the device is still playing what it was given");
+        let until = p.shared.queue.lock().audible_until.expect("set");
+        let ahead = until.saturating_duration_since(Instant::now());
+        assert!(ahead > Duration::from_millis(150) && ahead <= Duration::from_millis(210), "{ahead:?}");
+        // Silence afterwards doesn't push the end out.
+        fill(&p.shared, &mut out, 1, Duration::from_millis(200), |x| x);
+        assert_eq!(p.shared.queue.lock().audible_until, Some(until));
+        // Cutting the model off unmutes at once.
+        p.flush();
+        assert!(!p.is_playing());
     }
 
     #[test]
