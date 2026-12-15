@@ -208,7 +208,7 @@ impl Protocol for OpenAi {
                 self.want_response = true;
                 self.maybe_create(&mut out);
             }
-            Input::ToolResult { call_id, output, .. } => {
+            Input::ToolResult { call_id, name, output } => {
                 out.push(
                     json!({ "type": "conversation.item.create", "item": {
                         "type": "function_call_output",
@@ -218,7 +218,9 @@ impl Protocol for OpenAi {
                     .to_string(),
                 );
                 self.pending_calls.remove(&call_id);
-                self.want_response = true;
+                if !super::SILENT_TOOLS.contains(&name.as_str()) {
+                    self.want_response = true;
+                }
                 self.maybe_create(&mut out);
             }
             Input::Audio(..) | Input::Close => {}
@@ -488,6 +490,19 @@ mod tests {
         // A failed create does not leave the session stuck.
         o.decode(r#"{"type":"error","error":{"type":"invalid_request_error","code":"x","message":"bad"}}"#);
         assert!(!o.response_active);
+    }
+
+    #[test]
+    fn finishing_asks_for_no_further_reply() {
+        let mut o = openai(&[]);
+        o.decode(r#"{"type":"response.created","response":{}}"#);
+        o.decode(r#"{"type":"response.function_call_arguments.done","call_id":"d","name":"done","arguments":"{}"}"#);
+        o.encode(Input::ToolResult { call_id: "d".into(), name: "done".into(), output: "ok".into() });
+        let ev = o.decode(r#"{"type":"response.done","response":{"status":"completed"}}"#);
+        assert_eq!(replies(&ev), Vec::<Value>::new(), "the model was asked to talk again after it finished");
+        // The next thing the user says still gets an answer.
+        let m = parse(&o.encode(Input::Text("now open mail".into())));
+        assert_eq!(m[1], json!({"type": "response.create"}));
     }
 
     #[test]

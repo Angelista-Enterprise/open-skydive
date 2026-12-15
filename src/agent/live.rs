@@ -21,7 +21,6 @@ enum CallEnd {
     /// It could not start, or it dropped: the reason, for the user.
     Failed(String),
 }
-
 impl Agent {
     pub(super) fn live(&mut self) {
         self.hangup = false;
@@ -222,6 +221,7 @@ impl Agent {
                             // A new request: whatever Stop cut off is over.
                             halted = false;
                             wrapup.user();
+                            self.repeats.user_asked();
                             doubt.user();
                             let t = std::mem::take(&mut user_text);
                             desk.user(&t);
@@ -371,6 +371,7 @@ impl Agent {
                         // is the user's new direction.
                         for t in std::mem::take(&mut self.pending) {
                             wrapup.user();
+                            self.repeats.user_asked();
                             doubt.user();
                             desk.user(&t);
                             self.shared.push_feed(FeedKind::User, t.clone());
@@ -393,9 +394,10 @@ impl Agent {
                             // within a few seconds (pages can be slow); other
                             // input (typing, tab) barely changes the screen,
                             // so it only waits for it to settle.
-                            let seen = match (&before, click_at) {
+                            let feed = &self.feed;
+                            let seen = while_listening(|| match (&before, click_at) {
                                 (Some(b), None) if opens => {
-                                    let (f, changed) = self.feed.wait_reaction(
+                                    let (f, changed) = feed.wait_reaction(
                                         b,
                                         acted_at,
                                         CHANGE_MIN,
@@ -405,7 +407,7 @@ impl Agent {
                                     f.map(|f| (f, changed))
                                 }
                                 (Some(b), Some(_)) => {
-                                    let (f, changed) = self.feed.wait_reaction(
+                                    let (f, changed) = feed.wait_reaction(
                                         b,
                                         acted_at,
                                         CHANGE_MIN,
@@ -414,11 +416,11 @@ impl Agent {
                                     );
                                     f.map(|f| (f, changed))
                                 }
-                                _ => self.feed.wait_settled(acted_at, Duration::from_millis(1500)).map(|f| {
+                                _ => feed.wait_settled(acted_at, Duration::from_millis(1500)).map(|f| {
                                     let changed = before.as_ref().is_none_or(|b| f.difference(b) >= CHANGE_MIN);
                                     (f, changed)
                                 }),
-                            };
+                            }, &mic_rx, &tx);
                             if let Some((f, changed)) = seen {
                                 if before.as_ref().is_some_and(|b| f.difference(b) >= BIG_CHANGE) {
                                     batch_jumped = true;
@@ -514,6 +516,7 @@ impl Agent {
                     Ok(super::AgentCmd::Message(t)) | Ok(super::AgentCmd::Chat(t)) => {
                         halted = false;
                         wrapup.user();
+                        self.repeats.user_asked();
                         doubt.user();
                         desk.user(&t);
                         self.shared.push_feed(FeedKind::User, t.clone());
@@ -743,6 +746,33 @@ impl Doubt {
     }
 }
 
+/// Run `job` (a wait for the screen to react) while the microphone keeps
+/// going to the model. Without this the user's voice sat in a queue for
+/// the whole wait (up to 4 s after opening a page), so "stop" or "no, the
+/// other one" reached the model only after the step was over.
+fn while_listening<T: Send>(
+    job: impl FnOnce() -> T + Send,
+    mic: &crossbeam_channel::Receiver<(Vec<f32>, u32)>,
+    tx: &crossbeam_channel::Sender<Input>,
+) -> T {
+    std::thread::scope(|s| {
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<T>(1);
+        s.spawn(move || {
+            let _ = done_tx.send(job());
+        });
+        loop {
+            crossbeam_channel::select! {
+                recv(done_rx) -> out => return out.expect("the wait ran to the end"),
+                recv(mic) -> m => match m {
+                    Ok((samples, rate)) => { let _ = tx.send(Input::Audio(samples, rate)); }
+                    // No microphone any more: just wait for the job.
+                    Err(_) => return done_rx.recv().expect("the wait ran to the end"),
+                },
+            }
+        }
+    })
+}
+
 /// What a live call starts with: the instructions and the tools.
 fn setup(
     cfg: &crate::config::Config,
@@ -858,6 +888,24 @@ mod tests {
     }
 
     #[test]
+    fn live_prompt_gives_each_rule_once() {
+        use crate::config::{Config, CoordinateSpace};
+        let cfg = Config::default();
+        let (live, _) = super::setup(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Normalized1000);
+        let chat = crate::agent::instructions(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Image, false, false);
+        // The call says how to finish (one line of at most five words, out
+        // loud); the chat rules about a summary and answering with say
+        // contradicted it, and checking each step was said twice.
+        assert!(live.contains("one line of at most five words"));
+        assert!(!live.contains("one-sentence summary"), "two rules for what to say when done");
+        assert!(!live.contains("answer with say"), "in a call answers are spoken");
+        assert!(!live.contains("Verify results in the next frames"), "said again in LIVE SESSION");
+        for rule in ["one-sentence summary", "answer with say", "Verify results in the next frames"] {
+            assert!(chat.contains(rule), "chat keeps: {rule}");
+        }
+    }
+
+    #[test]
     fn live_prompt_does_not_ask_to_narrate() {
         use crate::config::{Config, CoordinateSpace};
         let cfg = Config::default();
@@ -902,6 +950,24 @@ mod tests {
         // about that, not the old click.
         d.user();
         assert!(d.hold_done().is_none());
+    }
+
+    #[test]
+    fn the_microphone_keeps_flowing_during_a_wait() {
+        use std::time::{Duration, Instant};
+        let (mic_tx, mic_rx) = crossbeam_channel::unbounded::<(Vec<f32>, u32)>();
+        let (tx, rx) = crossbeam_channel::unbounded::<crate::realtime::Input>();
+        let t0 = Instant::now();
+        // The user speaks 50 ms into a 400 ms wait.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = mic_tx.send((vec![0.1; 800], 16_000));
+        });
+        let got = std::thread::spawn(move || rx.recv_timeout(Duration::from_secs(2)).ok().map(|_| t0.elapsed()));
+        let out = super::while_listening(|| { std::thread::sleep(Duration::from_millis(400)); 7 }, &mic_rx, &tx);
+        assert_eq!(out, 7);
+        let at = got.join().unwrap().expect("the audio reached the model");
+        assert!(at < Duration::from_millis(250), "the voice waited for the step: arrived at {at:?}");
     }
 
     #[test]

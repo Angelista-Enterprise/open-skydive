@@ -116,6 +116,8 @@ pub struct Agent {
 #[derive(Default)]
 struct Repeats {
     seen: std::collections::VecDeque<(String, Instant)>,
+    /// What each open/compose was for and when, for the quick check.
+    intents: Vec<(String, Instant)>,
 }
 
 impl Repeats {
@@ -132,6 +134,51 @@ impl Repeats {
         }
         self.seen.push_back((key.to_string(), now));
         true
+    }
+
+    /// The same thing opened again this soon is a duplicate, however the
+    /// model worded it: calls queued while the first was still running,
+    /// or a draft rewritten for the same person.
+    const QUICK: Duration = Duration::from_secs(12);
+
+    /// What an action opens, for the quick check (None: not an opener).
+    fn intent(action: &Action) -> Option<String> {
+        let norm = |s: &str| s.trim().to_lowercase();
+        Some(match action {
+            Action::ComposeEmail { to, .. } => format!("compose {}", norm(to).replace(' ', "")),
+            Action::OpenUrl { url, .. } => {
+                let u = norm(url);
+                let u = u.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
+                format!("url {}", u.trim_end_matches('/'))
+            }
+            Action::OpenApp { name } => format!("app {}", norm(name)),
+            Action::QuitApp { name } => format!("quit {}", norm(name)),
+            _ => return None,
+        })
+    }
+
+    /// Record `action` at `now`; false if the same thing was opened within
+    /// the last few seconds and the user hasn't asked since.
+    fn quick(&mut self, action: &Action, now: Instant) -> bool {
+        let Some(key) = Self::intent(action) else { return true };
+        self.intents.retain(|(_, t)| now.duration_since(*t) < Self::QUICK);
+        if self.intents.iter().any(|(k, _)| *k == key) {
+            return false;
+        }
+        self.intents.push((key, now));
+        true
+    }
+
+    /// The user spoke: asking for the same thing again is theirs to do.
+    fn user_asked(&mut self) {
+        self.intents.clear();
+    }
+
+    /// It failed: the quick check shouldn't block a retry.
+    fn forget_intent(&mut self, action: &Action) {
+        if let Some(key) = Self::intent(action) {
+            self.intents.retain(|(k, _)| *k != key);
+        }
     }
 
     /// It failed: an attempt that didn't run doesn't count as a repeat.
@@ -206,6 +253,7 @@ impl Agent {
         while let Ok(cmd) = self.rx.recv() {
             match cmd {
                 AgentCmd::Message(t) => {
+                    self.repeats.user_asked();
                     self.pending.push(t);
                     // Let quick follow-up phrases arrive in the same turn.
                     while let Ok(AgentCmd::Message(more)) = self.rx.try_recv() {
@@ -892,7 +940,21 @@ fn instructions(
             "- Begin each turn with one short sentence (under 15 words) saying what you see or \
                are doing; it is shown live to the user. Then call tools.\n\
              - Keep spoken replies short and natural, one or two sentences, like a person on \
-               a call.\n"
+               a call.\n\
+             - Verify results in the next frames before building on them. If something didn't \
+               work, try another way.\n"
+        };
+        // A call says how to finish in its own section (LIVE SESSION): one
+        // short spoken line at most. The chat rules would contradict it.
+        let finish = if live {
+            "- Answer questions out loud; use say only for text the user should read (a link, \
+               a number). Use ask_user only if you truly cannot continue without an answer.\n\
+             - Call done when the task is complete.\n"
+        } else {
+            "- Use say for answers and things the user should read; keep it short. Use \
+               ask_user only if you truly cannot continue without an answer.\n\
+             - Call done with a one-sentence summary when the task is complete. If the request \
+               was a question, answer with say and then call done.\n"
         };
         format!(
             "You are Open Skydive, an assistant that operates this computer for the user in real \
@@ -903,9 +965,7 @@ fn instructions(
              - Be fast. When confident, do several actions in one turn (e.g. click a field, \
                type, press enter) instead of one per turn. Prefer keyboard shortcuts, open_app \
                and open_url over hunting with the mouse.\n\
-             {narrate}- Verify results in the next frames before building on them. If something didn't \
-               work, try another way.\n\
-             - When you click, put the element's label as it appears on screen in target \
+             {narrate}- When you click, put the element's label as it appears on screen in target \
                (\"Polish\", \"Compose\"). The result says what was really clicked: believe it \
                over what you expected, and never say something worked that the result or the \
                screen doesn't show.\n\
@@ -919,11 +979,7 @@ fn instructions(
              - Before anything that sends a message/email/post, submits a form or payment, \
                makes a purchase, shares, or permanently deletes, set \"sensitive\": true and a \
                short \"reason\"; the user gets a few seconds to review.\n\
-             - Use say for answers and things the user should read; keep it short. Use \
-               ask_user only if you truly cannot continue without an answer.\n\
-             - Call done with a one-sentence summary when the task is complete. If the request \
-               was a question, answer with say and then call done.\n\
-             - Open Skydive's own control bar and overlay are not visible in the frames.\n\
+             {finish}- Open Skydive's own control bar and overlay are not visible in the frames.\n\
              - Overlay colours can be changed with set_overlay_style when the user asks.\n\
              - For fast, repetitive visual reactions (games, \"click X whenever it appears\", \
                waiting for a button to appear and then clicking it) use reflex: it watches the \
@@ -988,24 +1044,34 @@ impl Agent {
         let near = if on_it || ax::target_words(target).is_empty() {
             Vec::new()
         } else {
-            ax::labelled_near(pf, ax::SNAP, target)
+            let mut near = ax::labelled_near(pf, ax::SNAP, target);
+            near.retain(|e| ax::on_display(e, self.display()));
+            near
         };
         let check = ax::decide(pf, target, under, &near);
         log::info!("click check at {p:?} for {target:?} in {:?}: {check:?}", t.elapsed());
         check
     }
 
-    /// The element named `target` in the front window, for a click by name.
-    fn find_named(&self, target: &str) -> Option<ax::Element> {
-        if !ax::trusted() || ax::target_words(target).is_empty() {
-            return None;
-        }
+    /// The main display's size in points: all the model sees and acts on.
+    fn display(&self) -> (f64, f64) {
         let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
-        let middle = (w as f64 / 2.0, h as f64 / 2.0);
-        let found = ax::labelled_near(middle, 0.0, target);
-        match ax::decide(middle, target, None, &found) {
-            ax::Check::Moved { to, .. } => Some(to),
-            _ => None,
+        (w as f64, h as f64)
+    }
+
+    /// The element named `target` in the front window, for a click by name.
+    /// `Err(true)` when the only match is on another display.
+    fn find_named(&self, target: &str) -> Result<ax::Element, bool> {
+        if !ax::trusted() || ax::target_words(target).is_empty() {
+            return Err(false);
+        }
+        let (w, h) = self.display();
+        let middle = (w / 2.0, h / 2.0);
+        let (here, away): (Vec<_>, Vec<_>) =
+            ax::labelled_near(middle, 0.0, target).into_iter().partition(|e| ax::on_display(e, (w, h)));
+        match ax::decide(middle, target, None, &here) {
+            ax::Check::Moved { to, .. } => Ok(to),
+            _ => Err(matches!(ax::decide(middle, target, None, &away), ax::Check::Moved { .. })),
         }
     }
 
@@ -1163,6 +1229,16 @@ impl Agent {
             Action::OpenApp { .. } | Action::OpenUrl { .. } | Action::QuitApp { .. } | Action::ComposeEmail { .. }
         )
         .then(|| format!("{:?}", planned.action));
+        if !self.repeats.quick(&planned.action, Instant::now()) {
+            log::info!("skipped a duplicate action: {desc}");
+            return (
+                format!(
+                    "skipped: \"{desc}\" was just done a moment ago (it's the same thing, even if worded \
+                     differently). Don't do it again; look at the newest screen."
+                ),
+                After::Continue,
+            );
+        }
         if let Some(key) = &repeat_key
             && !self.repeats.allow(key, Instant::now())
         {
@@ -1183,10 +1259,11 @@ impl Agent {
         }
 
         let result = self.perform(&planned.action);
-        if result.is_err()
-            && let Some(key) = &repeat_key
-        {
-            self.repeats.forget(key);
+        if result.is_err() {
+            self.repeats.forget_intent(&planned.action);
+            if let Some(key) = &repeat_key {
+                self.repeats.forget(key);
+            }
         }
         if planned.action.is_input() {
             self.last_input_at = Some(Instant::now());
@@ -1228,11 +1305,17 @@ impl Agent {
                     None => {
                         let name = target.as_deref().unwrap_or("");
                         match self.find_named(name) {
-                            Some(e) => {
+                            Ok(e) => {
                                 let (cx, cy) = e.center();
                                 (cx.round() as i32, cy.round() as i32, ax::Check::Hit(e))
                             }
-                            None => {
+                            Err(true) => {
+                                return ok(&format!(
+                                    "not clicked: \u{201c}{name}\u{201d} is in a window on another display, which \
+                                     you can't see or reach. Ask the user to move that window to the main display."
+                                ));
+                            }
+                            Err(false) => {
                                 return ok(&format!(
                                     "not clicked: nothing named \u{201c}{name}\u{201d} was found in the front window. \
                                      Look at the newest frame and give x and y."
@@ -1284,10 +1367,41 @@ impl Agent {
                 self.ctl_mut()?.click(sx, sy, button_from(button), *clicks)?;
                 ok(&said)
             }
-            Action::Move { x, y } => {
-                let (sx, sy) = self.to_screen(*x, *y);
+            Action::Move { at, target } => {
+                let name = target.as_deref().unwrap_or("");
+                let (mut sx, mut sy, check) = match at {
+                    Some((x, y)) => {
+                        let (sx, sy) = self.to_screen(*x, *y);
+                        let check = if target.is_some() { self.check_click((sx, sy), target.as_deref()) } else { ax::Check::Unknown };
+                        (sx, sy, check)
+                    }
+                    None => match self.find_named(name) {
+                        Some(e) => {
+                            let (cx, cy) = e.center();
+                            (cx.round() as i32, cy.round() as i32, ax::Check::Hit(e))
+                        }
+                        None => {
+                            return ok(&format!(
+                                "not moved: nothing named \u{201c}{name}\u{201d} was found in the front window. \
+                                 Look at the newest frame and give x and y."
+                            ));
+                        }
+                    },
+                };
+                let said = match &check {
+                    ax::Check::Hit(e) => format!("ok; over {}", e.describe()),
+                    ax::Check::Moved { to, .. } => {
+                        let (cx, cy) = to.center();
+                        (sx, sy) = (cx.round() as i32, cy.round() as i32);
+                        let (mx, my) = self.screen_to_model(sx, sy);
+                        format!("ok; your point was off, so moved onto {} at ({mx:.0}, {my:.0})", to.describe())
+                    }
+                    // Hovering is harmless: go where asked, but say what is there.
+                    ax::Check::Wrong { under } => format!("ok; but the pointer is over {}, not \u{201c}{name}\u{201d}", under.describe()),
+                    ax::Check::Unknown => "ok".into(),
+                };
                 self.ctl_mut()?.move_to(sx, sy)?;
-                ok("ok")
+                ok(&said)
             }
             Action::Drag { x1, y1, x2, y2 } => {
                 let a = self.to_screen(*x1, *y1);
@@ -1988,6 +2102,41 @@ mod mail_tests {
 mod repeat_tests {
     use super::Repeats;
     use std::time::{Duration, Instant};
+
+    /// From the user's log (06:21:40): the same compose_email ran twice
+    /// within a second and opened two drafts; then a reworded one to the
+    /// same person would open a third.
+    #[test]
+    fn a_second_open_of_the_same_thing_right_away_is_refused() {
+        use crate::tools::Action;
+        let compose = |to: &str, body: &str| Action::ComposeEmail {
+            to: to.into(),
+            subject: "Hello".into(),
+            body: body.into(),
+            client: Some("gmail".into()),
+        };
+        let mut r = Repeats::default();
+        let t = Instant::now();
+        let a = compose("rikin@example.com", "Just sending a quick note");
+        assert!(r.quick(&a, t));
+        assert!(!r.quick(&a, t + Duration::from_millis(500)), "the same draft again");
+        let b = compose("Rikin@Example.com ", "Hi Rikin, a quick note to say hello");
+        assert!(!r.quick(&b, t + Duration::from_secs(3)), "reworded, same person");
+        // A corrected address is a new draft.
+        assert!(r.quick(&compose("riken@example.com", "x"), t + Duration::from_secs(4)));
+        // After a while, or once the user asks again, it may run.
+        assert!(r.quick(&a, t + Duration::from_secs(20)));
+        r.user_asked();
+        assert!(r.quick(&a, t + Duration::from_secs(21)));
+        // Pages: the same address (scheme, www, trailing slash aside).
+        let url = |u: &str| Action::OpenUrl { url: u.into(), app: None };
+        assert!(r.quick(&url("https://www.youtube.com/"), t));
+        assert!(!r.quick(&url("youtube.com"), t + Duration::from_secs(1)));
+        assert!(r.quick(&url("https://mail.google.com"), t + Duration::from_secs(1)));
+        // Typing and clicking are never "the same thing again".
+        assert!(r.quick(&Action::Type { text: "a".into() }, t));
+        assert!(r.quick(&Action::Type { text: "a".into() }, t));
+    }
 
     #[test]
     fn a_third_identical_open_is_refused() {
