@@ -139,6 +139,17 @@ fn main() -> anyhow::Result<()> {
                 control::fast::click(&mut e, at.0.round() as i32, at.1.round() as i32, enigo::Button::Left, 1)?;
                 let _ = e.move_mouse(back.0, back.1, enigo::Coordinate::Abs);
                 println!("clicked at ({:.0}, {:.0})", at.0, at.1);
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                let clicked = match &check {
+                    ax::Check::Hit(e) => Some(e.clone()),
+                    ax::Check::Moved { to, .. } => Some(to.clone()),
+                    _ => None,
+                };
+                let focused = ax::focused().map(|(e, _, _)| e);
+                println!(
+                    "focused={focused:?} reacted_without_pixels={}",
+                    ax::click_reacted(false, clicked.as_ref(), focused.as_ref())
+                );
                 return Ok(());
             }
             "--screenshot" => {

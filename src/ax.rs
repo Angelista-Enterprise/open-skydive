@@ -203,7 +203,7 @@ pub enum Typed {
 }
 
 /// Roles that take typed text.
-fn takes_text(role: &str) -> bool {
+pub fn takes_text(role: &str) -> bool {
     matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
 }
 
@@ -233,6 +233,23 @@ pub fn typed(focused: Option<(Element, Option<String>, bool)>, text: &str) -> Ty
     } else {
         Typed::Missing(e)
     }
+}
+
+/// Whether a click got a reaction. Clicking into a text box barely
+/// changes the screen (a caret appears), but the box takes the keyboard
+/// focus: that counts.
+pub fn click_reacted(screen_changed: bool, clicked: Option<&Element>, focused: Option<&Element>) -> bool {
+    if screen_changed {
+        return true;
+    }
+    let (Some(c), Some(f)) = (clicked, focused) else { return false };
+    if !takes_text(&c.role) || !takes_text(&f.role) {
+        return false;
+    }
+    // The same box: its centre is inside the focused one's frame.
+    let (cx, cy) = c.center();
+    let (x, y, w, h) = f.frame;
+    cx >= x && cx <= x + w && cy >= y && cy <= y + h
 }
 
 #[cfg(target_os = "macos")]
@@ -641,6 +658,25 @@ mod tests {
         // Passwords can't be read back.
         assert_eq!(typed(Some((field.clone(), Some("••••".into()), true)), "secret"), Typed::Unknown);
         assert_eq!(typed(None, "hello"), Typed::Unknown);
+    }
+
+    /// From the user's log: "Click describe changes box" at (330, 885)
+    /// was reported as "changed nothing", though it put the caret there.
+    #[test]
+    fn focusing_a_text_box_is_a_reaction() {
+        let field = el("AXTextField", "Describe your changes", 40.0, 478.0, 268.0, 32.0);
+        let button = el("AXButton", "Polish", 314.0, 479.0, 53.0, 30.0);
+        assert!(click_reacted(false, Some(&field), Some(&field)));
+        // Same box, reported with a slightly different frame.
+        let moved = el("AXTextField", "Describe your changes", 41.0, 478.0, 266.0, 32.0);
+        assert!(click_reacted(false, Some(&field), Some(&moved)));
+        // A button keeps the screen-change rule.
+        assert!(!click_reacted(false, Some(&button), Some(&field)));
+        // Another box has focus: the click didn't land in this one.
+        let other = el("AXTextField", "Search mail", 300.0, 60.0, 500.0, 40.0);
+        assert!(!click_reacted(false, Some(&field), Some(&other)));
+        assert!(!click_reacted(false, None, None));
+        assert!(click_reacted(true, None, None));
     }
 
     #[test]

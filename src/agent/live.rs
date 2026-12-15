@@ -375,14 +375,29 @@ impl Agent {
                                     f.map(|f| (f, changed))
                                 }
                                 (Some(b), Some(_)) => {
-                                    let (f, changed) = self.feed.wait_reaction(
-                                        b,
-                                        acted_at,
-                                        CHANGE_MIN,
-                                        Duration::from_millis(2500),
-                                        Duration::from_millis(1200),
-                                    );
-                                    f.map(|f| (f, changed))
+                                    // Into a text box: the reaction is the
+                                    // focus moving there, not the pixels.
+                                    let clicked = self.last_clicked.take();
+                                    let text_box = clicked.as_ref().is_some_and(|c| crate::ax::takes_text(&c.role));
+                                    let (f, changed) = if text_box {
+                                        let f = self.feed.wait_settled(acted_at, Duration::from_millis(600));
+                                        let changed = f.as_ref().is_some_and(|f| f.difference(b) >= CHANGE_MIN);
+                                        (f, changed)
+                                    } else {
+                                        self.feed.wait_reaction(
+                                            b,
+                                            acted_at,
+                                            CHANGE_MIN,
+                                            Duration::from_millis(2500),
+                                            Duration::from_millis(1200),
+                                        )
+                                    };
+                                    let focused = text_box.then(crate::ax::focused).flatten().map(|(e, _, _)| e);
+                                    let reacted = crate::ax::click_reacted(changed, clicked.as_ref(), focused.as_ref());
+                                    if reacted && !changed {
+                                        log::info!("live: click went into {}", focused.as_ref().map(|e| e.describe()).unwrap_or_default());
+                                    }
+                                    f.map(|f| (f, reacted))
                                 }
                                 _ => self.feed.wait_settled(acted_at, Duration::from_millis(1500)).map(|f| {
                                     let changed = before.as_ref().is_none_or(|b| f.difference(b) >= CHANGE_MIN);
