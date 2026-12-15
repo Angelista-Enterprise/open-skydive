@@ -143,6 +143,13 @@ pub struct UiState {
     /// The agent is about to click where the chat window is: the UI sends
     /// the window behind the others and clears this.
     pub lower_chat: bool,
+    /// Where the floating bar/orb window is on screen (points). It is also
+    /// hidden from the model's capture.
+    pub bar_rect: Option<egui::Rect>,
+    /// Until then the bar lets clicks through to the app below it.
+    pub bar_click_through_until: Option<std::time::Instant>,
+    /// The bar currently lets clicks through (set by the UI once applied).
+    pub bar_click_through: bool,
 }
 
 pub struct Shared {

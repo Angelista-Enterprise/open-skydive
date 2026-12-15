@@ -342,8 +342,9 @@ impl Agent {
                                     if !changed {
                                         log::info!("live: click at ({:.0}, {:.0}) changed nothing", p.0, p.1);
                                         output.push_str(
-                                            "; but nothing on screen changed for 2.5 seconds, so the click \
-                                             probably missed. Check the newest frame before trying again.",
+                                            "; but nothing visibly changed for 2.5 seconds. Fine if you clicked \
+                                             into a text box (type next); otherwise the click probably missed, \
+                                             so check the newest frame before trying again.",
                                         );
                                     }
                                 } else if changed {

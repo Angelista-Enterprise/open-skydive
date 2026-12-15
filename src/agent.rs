@@ -906,7 +906,20 @@ impl Agent {
     /// model can aim at what's behind it: move it out of the way first, or
     /// the click lands on our own window.
     fn clear_way(&self, x: i32, y: i32) {
-        let covers = self.shared.ui.lock().chat_rect.is_some_and(|r| r.contains(egui::pos2(x as f32, y as f32)));
+        let p = egui::pos2(x as f32, y as f32);
+        // The floating bar/orb: let this click pass through it.
+        if self.shared.ui.lock().bar_rect.is_some_and(|r| r.expand(4.0).contains(p)) {
+            log::info!("letting the click at ({x}, {y}) through the bar");
+            self.shared.ui.lock().bar_click_through_until = Some(Instant::now() + Duration::from_millis(1500));
+            self.shared.repaint();
+            let until = Instant::now() + Duration::from_millis(500);
+            while !self.shared.ui.lock().bar_click_through && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // The window server applies the change after the frame.
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let covers = self.shared.ui.lock().chat_rect.is_some_and(|r| r.contains(p));
         if !covers {
             return;
         }
