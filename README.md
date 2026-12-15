@@ -282,6 +282,21 @@ Supported: **Gemini Live** (`BidiGenerateContent`, default model `gemini-4-live`
 </details>
 
 <details>
+<summary><b>Checked clicks</b></summary>
+
+Vision models name things well but point at them badly: in our probes Gemini Live named the right button every time and aimed 240–440 pt away from it. So the model gives each click a `target` (the label it means, such as “Polish” or “Send”), and macOS Accessibility checks the point before the mouse moves:
+
+- **On target:** the element under the point carries that label, so the click goes ahead.
+- **A little off:** the best-named element within 160 pt gets the click at its centre. If there is none nearby, the best match anywhere in the front window gets it. The model is told where the click really went.
+- **On something else:** the click is refused once and the model is told what is really there. Clicking the same spot again goes ahead.
+- **By name alone:** with just `target` and no point, the element is found in the front window.
+- **Unknown:** no Accessibility permission, or an unlabelled icon. The click goes where it was aimed and the result says it couldn't be confirmed.
+
+After a click the live call waits up to 2.5 s for the screen to react. A text box taking focus counts as a reaction. If nothing changed, the model is told so, and its next `done` is held until it has looked again. `type_text` reads the focused field afterwards and reports whether the text landed, went missing, or had no field to go to.
+
+</details>
+
+<details>
 <summary><b>Reflexes</b></summary>
 
 A model round trip takes a second or more, which is too slow for anything that needs a reaction. With the `reflex` tool the model hands a perception → action loop to a local engine: a raw capture stream at the display's refresh rate (up to 120 fps, no scaling or JPEG), colour-blob detection (about 1.4 ms for a full frame in a release build), tracking, and a direct click. When the loop ends, the model gets a summary with measured per-stage timings.
@@ -343,6 +358,34 @@ cargo clippy --all-targets
 RUST_LOG=open_skydive=debug cargo run   # verbose logs
 scripts/render-hero.sh                  # re-render docs/hero.png from docs/src/hero.html (needs Chrome)
 ```
+
+<details>
+<summary><b>Test aids and model probes</b></summary>
+
+Screen Recording and Accessibility are granted to the app bundle, not to your terminal. So run these through the built app with `open`, which hands the output back:
+
+```sh
+APP="target/Open Skydive.app"; OUT=/tmp/aid.out
+open -n -g -W -a "$APP" --stdout $OUT --stderr $OUT --args --ax-at 700 500 "Polish"   # what's at a point, and where a click for "Polish" would go (no click)
+open -n -g -W -a "$APP" --stdout $OUT --stderr $OUT --args --ax-click - - "Polish"    # click by name, then put the pointer back (clicks for real)
+open -n -g -W -a "$APP" --stdout $OUT --stderr $OUT --args --ax-type "hello"          # type into the focused field and report where it went
+open -n -g -W -a "$APP" --stdout $OUT --stderr $OUT --args --screenshot shot.jpg      # the main display, scaled like a live frame
+cat $OUT
+```
+
+The app writes logs only to stderr, so a launch from Finder keeps none. To keep a log of a live call, start it the same way with `--stderr ~/Library/Logs/OpenSkydive/open-skydive.log --args --listen`.
+
+Two ignored tests talk to the real Gemini Live model (they need the realtime key). Run one at a time, because the key's quota refuses parallel sessions:
+
+```sh
+PROBE_ROUNDS=5 cargo test --release live_probe -- --ignored --nocapture   # does it act without narrating, and say one line at the end?
+PROBE_FRAME=shot.jpg PROBE_ASK="Click the Polish button." \
+  cargo test --release click_probe -- --ignored --nocapture               # what it clicks on a given screenshot
+```
+
+Set `PROBE_TRACE=1` to print every round of `live_probe`, not just the failures.
+
+</details>
 
 ## License
 
