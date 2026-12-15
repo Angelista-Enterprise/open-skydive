@@ -63,6 +63,14 @@ pub enum Output {
     Closed,
 }
 
+/// The model a provider uses when none is configured.
+pub fn default_model(provider: RealtimeProvider) -> &'static str {
+    match provider {
+        RealtimeProvider::Gemini => gemini::DEFAULT_MODEL,
+        RealtimeProvider::OpenAi => openai::DEFAULT_MODEL,
+    }
+}
+
 /// Open a live session. Blocks until the provider has accepted the session
 /// setup, then streams on a background thread. Send [`Input::Close`] (or
 /// drop the sender) to end it; [`Output::Closed`] is the last output.
@@ -489,12 +497,20 @@ pub(crate) struct Resampler {
     pos: f64,
     last: Option<f32>,
     lowpass: Option<Biquad>,
+    /// Upsampling: two low-pass stages at the output rate smooth away the
+    /// images linear interpolation leaves above the source's band (a faint
+    /// metallic hiss on speech).
+    smooth: Option<[Biquad; 2]>,
 }
 
 impl Resampler {
     pub fn new(from: u32, to: u32) -> Self {
         let lowpass = (to < from && from > 0).then(|| Biquad::lowpass(from as f32, to as f32 * 0.45));
-        Self { from, to, pos: 0.0, last: None, lowpass }
+        let smooth = (to > from && from > 0).then(|| {
+            let f = Biquad::lowpass(to as f32, from as f32 * 0.45);
+            [f.clone(), f]
+        });
+        Self { from, to, pos: 0.0, last: None, lowpass, smooth }
     }
 
     pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
@@ -523,6 +539,11 @@ impl Resampler {
         }
         self.pos -= (buf.len() - 1) as f64;
         self.last = buf.last().copied();
+        if let Some([a, b]) = &mut self.smooth {
+            for x in &mut out {
+                *x = b.run(a.run(*x));
+            }
+        }
         out
     }
 }
@@ -718,5 +739,151 @@ mod tests {
         assert_eq!(base64_to_pcm16(&pcm16_to_base64(&pcm)).unwrap(), pcm);
         assert_eq!(f32_to_i16(2.0), i16::MAX);
         assert_eq!(f32_to_i16(-2.0), -i16::MAX);
+    }
+
+    /// Talks to the real Gemini Live API with the key in
+    /// `~/.config/open-skydive/gemini.key` and the app's full tool list.
+    /// Run with `cargo test --release live_gemini -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_gemini_round_trip() {
+        let cfg = RealtimeConfig {
+            enabled: true,
+            provider: RealtimeProvider::Gemini,
+            api_key_file: Some("~/.config/open-skydive/gemini.key".into()),
+            ..Default::default()
+        };
+        let cfg = RealtimeConfig { language: Some("en-US".into()), ..cfg };
+        let started = Instant::now();
+        let (tx, rx) = connect(&cfg, "You are a terse test assistant.", &crate::tools::specs())
+            .expect("connect");
+        println!("session accepted in {} ms", started.elapsed().as_millis());
+        let asked = Instant::now();
+        tx.send(Input::Text("Reply with exactly: live link ok".into())).unwrap();
+        let (mut first_audio, mut samples, mut text) = (None, 0usize, String::new());
+        loop {
+            match rx.recv_timeout(Duration::from_secs(30)).expect("no reply within 30 s") {
+                Output::Audio(pcm, rate) => {
+                    first_audio.get_or_insert_with(|| asked.elapsed());
+                    samples += pcm.len();
+                    assert!(rate > 0);
+                }
+                Output::ModelTranscript { text: t, done } => {
+                    if done { text = t } else { text.push_str(&t) }
+                }
+                Output::TurnComplete => break,
+                Output::Error(e) => panic!("provider error: {e}"),
+                Output::Closed => panic!("closed early"),
+                _ => {}
+            }
+        }
+        let _ = tx.send(Input::Close);
+        let first = first_audio.expect("no audio came back");
+        println!("first audio after {} ms, {samples} samples, transcript: {text:?}", first.as_millis());
+        assert!(samples > 0);
+    }
+
+    /// Echo check: the model's voice plays through the speakers while the
+    /// microphone streams to the model, as in a real live call. Reports
+    /// whether the model cut itself off. Makes sound.
+    /// `cargo test --release live_gemini_echo -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_gemini_echo() {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        let cfg = RealtimeConfig {
+            enabled: true,
+            provider: RealtimeProvider::Gemini,
+            api_key_file: Some("~/.config/open-skydive/gemini.key".into()),
+            ..Default::default()
+        };
+        let (tx, rx) = connect(&cfg, "You are a test assistant.", &[]).expect("connect");
+        let player = player::Player::new().expect("speaker");
+        let dev = cpal::default_host().default_input_device().expect("mic");
+        let conf = dev.default_input_config().expect("mic config");
+        let (rate, ch) = (conf.sample_rate(), conf.channels() as usize);
+        let mic_tx = tx.clone();
+        let stream = dev
+            .build_input_stream(
+                conf.into(),
+                move |d: &[f32], _: &cpal::InputCallbackInfo| {
+                    let mono: Vec<f32> = d.chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32).collect();
+                    let _ = mic_tx.send(Input::Audio(mono, rate));
+                },
+                |e| eprintln!("mic: {e}"),
+                None,
+            )
+            .expect("mic stream");
+        stream.play().unwrap();
+        // The "user" speaks out loud, so the microphone hears a real voice.
+        std::thread::sleep(Duration::from_millis(800));
+        let said = std::process::Command::new("say")
+            .arg("Please count slowly from one to twenty, one number per sentence.")
+            .status();
+        assert!(said.is_ok_and(|s| s.success()), "say failed");
+        let started = Instant::now();
+        let (mut secs, mut interrupted, mut text) = (0f32, 0, String::new());
+        while started.elapsed() < Duration::from_secs(40) {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Output::Audio(pcm, r)) => {
+                    secs += pcm.len() as f32 / r as f32;
+                    player.play(&pcm, r);
+                }
+                Ok(Output::Interrupted) => {
+                    interrupted += 1;
+                    println!("INTERRUPTED after {secs:.1} s of model audio");
+                    player.flush();
+                }
+                Ok(Output::ModelTranscript { text: t, done }) => if done { text = t } else { text.push_str(&t) },
+                Ok(Output::UserTranscript { text: t, done: true }) => println!("model heard as user: {t:?}"),
+                Ok(Output::TurnComplete) => {
+                    while player.is_playing() { std::thread::sleep(Duration::from_millis(50)); }
+                    break;
+                }
+                Ok(Output::Error(e)) => panic!("{e}"),
+                Ok(Output::Closed) | Err(_) => break,
+                _ => {}
+            }
+        }
+        drop(stream);
+        let _ = tx.send(Input::Close);
+        println!("model audio {secs:.1} s, interruptions {interrupted}, said: {text:?}");
+    }
+
+    /// Does the live model call tools for a spoken-style task? Runs nothing:
+    /// each call gets a fake success.
+    /// `cargo test --release live_gemini_tools -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_gemini_tools() {
+        let cfg = RealtimeConfig {
+            enabled: true,
+            provider: RealtimeProvider::Gemini,
+            api_key_file: Some("~/.config/open-skydive/gemini.key".into()),
+            ..Default::default()
+        };
+        let (tx, rx) = connect(&cfg, "You control the user's Mac with the tools.", &crate::tools::specs()).expect("connect");
+        tx.send(Input::Text("open chrome and go to my linkedin messages".into())).unwrap();
+        let started = Instant::now();
+        let mut calls = Vec::new();
+        while started.elapsed() < Duration::from_secs(40) {
+            match rx.recv_timeout(Duration::from_secs(15)) {
+                Ok(Output::ToolCall(c)) => {
+                    println!("{:>5} ms  call {} {}", started.elapsed().as_millis(), c.name, c.args);
+                    calls.push(c.name.clone());
+                    let _ = tx.send(Input::ToolResult { call_id: c.id, name: c.name, output: "ok".into() });
+                }
+                Ok(Output::ModelTranscript { text, done: true }) => println!("said: {text:?}"),
+                Ok(Output::TurnComplete) => {
+                    println!("{:>5} ms  turn complete", started.elapsed().as_millis());
+                    if !calls.is_empty() { break; }
+                }
+                Ok(Output::Error(e)) => panic!("{e}"),
+                Ok(Output::Closed) | Err(_) => break,
+                _ => {}
+            }
+        }
+        let _ = tx.send(Input::Close);
+        assert!(!calls.is_empty(), "the model called no tools");
     }
 }

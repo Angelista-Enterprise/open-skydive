@@ -418,6 +418,11 @@ pub struct RealtimeConfig {
     /// Voice name (Gemini e.g. "Kore", OpenAI e.g. "marin").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
+    /// Language the model hears and speaks, as a BCP-47 code ("en-US").
+    /// Unset: the voice language, else English. Without one the model
+    /// guesses from each phrase, and an accent can make it switch language.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     /// Screen frames per second sent to the model (providers cap this).
     pub frames_per_second: f32,
 }
@@ -431,6 +436,7 @@ impl Default for RealtimeConfig {
             api_key_env: None,
             api_key_file: None,
             voice: None,
+            language: None,
             frames_per_second: 1.0,
         }
     }

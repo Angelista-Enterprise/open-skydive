@@ -17,7 +17,10 @@ use std::time::{Duration, Instant};
 impl Agent {
     pub(super) fn live(&mut self) {
         let cfg = self.cfg();
-        let rt = cfg.realtime.clone();
+        let mut rt = cfg.realtime.clone();
+        if rt.language.as_deref().is_none_or(|l| l.trim().is_empty()) {
+            rt.language = Some(cfg.voice.language.clone().filter(|l| !l.trim().is_empty()).unwrap_or_else(|| "en-US".into()));
+        }
         if !crate::capture::LiveFeed::screen_access(true) {
             self.shared.push_feed(
                 FeedKind::Error,
@@ -62,6 +65,7 @@ impl Agent {
         let (tx, rx) = match realtime::connect(&rt, &system, &specs) {
             Ok(c) => c,
             Err(e) => {
+                log::warn!("live: could not connect: {e:#}");
                 self.shared.push_feed(FeedKind::Error, format!("Live session: {e:#}"));
                 self.feed.set_active(false);
                 self.shared.set_status(Status::Idle);
@@ -82,6 +86,7 @@ impl Agent {
         self.shared.agent_acted.store(false, Ordering::SeqCst);
         self.shared.stop.store(false, Ordering::SeqCst);
         self.usage.begin();
+        log::info!("live: session started ({:?}, {})", rt.provider, rt.model.as_deref().unwrap_or(realtime::default_model(rt.provider)));
         self.shared.push_feed(FeedKind::System, "Live: I can see your screen and hear you.");
         self.shared.set_status(Status::Listening);
 
@@ -92,6 +97,12 @@ impl Agent {
         let mut user_text = String::new();
         let mut model_text = String::new();
         let ticker = tick(Duration::from_millis(50));
+        // The model is in the middle of a turn (speaking or acting).
+        let mut turn_open = false;
+        // The user cut the model off: drop the rest of that turn's audio
+        // until the server confirms (interrupted / turn complete).
+        let mut muted_since: Option<Instant> = None;
+        let _ = crate::speech::take_live_barge();
 
         'session: loop {
             select! {
@@ -103,11 +114,20 @@ impl Agent {
                 recv(rx) -> out => match out {
                     Ok(Output::Ready) => {}
                     Ok(Output::Audio(pcm, rate)) => {
+                        turn_open = true;
+                        if muted_since.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
+                            continue 'session;
+                        }
+                        muted_since = None;
                         if let Some(p) = &player {
                             p.play(&pcm, rate);
+                            crate::speech::set_live_playing(true);
                         }
                     }
                     Ok(Output::Interrupted) => {
+                        log::info!("live: model interrupted");
+                        turn_open = false;
+                        muted_since = None;
                         if let Some(p) = &player {
                             p.flush();
                         }
@@ -129,6 +149,10 @@ impl Agent {
                         self.shared.repaint();
                     }
                     Ok(Output::ModelTranscript { text, done }) => {
+                        if !done {
+                            turn_open = true;
+                            crate::speech::note_live_said(&text);
+                        }
                         if done {
                             model_text = text;
                         } else {
@@ -149,8 +173,11 @@ impl Agent {
                         }
                     }
                     Ok(Output::ToolCall(call)) => {
+                        turn_open = true;
+                        log::info!("live: tool call {} {}", call.name, call.args);
                         self.shared.stop.store(false, Ordering::SeqCst);
                         let (result, after) = self.execute(&call);
+                        log::info!("live: {} -> {}", call.name, clip(&result, 200));
                         let output = match after {
                             After::Finish => format!("{result} (task complete; keep listening)"),
                             _ => result,
@@ -163,11 +190,15 @@ impl Agent {
                         }
                     }
                     Ok(Output::TurnComplete) => {
+                        log::info!("live: turn complete");
+                        turn_open = false;
+                        muted_since = None;
                         if !matches!(self.shared.status(), Status::Review(_) | Status::Paused) {
                             self.shared.set_status(Status::Listening);
                         }
                     }
                     Ok(Output::Error(e)) => {
+                        log::warn!("live: error {e}");
                         self.shared.push_feed(FeedKind::Error, format!("Live session: {e}"));
                     }
                     Ok(Output::Closed) | Err(_) => break 'session,
@@ -192,6 +223,17 @@ impl Agent {
                     Ok(_) => {}
                 },
                 recv(ticker) -> _ => {
+                    // The user talked over the model (heard on this Mac).
+                    if crate::speech::take_live_barge() {
+                        log::info!("live: user barged in, cutting the model's voice");
+                        if let Some(p) = &player {
+                            p.flush();
+                        }
+                        if turn_open {
+                            muted_since = Some(Instant::now());
+                        }
+                        self.shared.set_status(Status::Listening);
+                    }
                     crate::speech::set_live_playing(player.as_ref().is_some_and(|p| p.is_playing()));
                     // Live video: the newest frame, at the session's rate,
                     // only when the screen changed.
@@ -228,8 +270,16 @@ impl Agent {
         self.feed.set_active(false);
         self.usage.end();
         self.shared.ui.lock().usage_hours_this_week = self.usage.hours_this_week();
+        log::info!("live: session ended");
         self.shared.push_feed(FeedKind::System, "Live session ended.");
         self.shared.set_status(Status::Idle);
+    }
+}
+
+fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
     }
 }
 
@@ -237,4 +287,5 @@ const LIVE_PROMPT: &str = "\n\nLIVE SESSION: You are in a live voice call. You s
 video of the screen (the newest frame is the current state) and hear the user directly. Talk \
 like a person on a call: short, natural sentences. Act with the tools while you talk; you don't \
 need to wait for permission for ordinary steps. If the user interrupts, stop and listen. After a \
-task, say briefly what you did and keep listening; the call stays open.";
+task, say briefly what you did and keep listening; the call stays open. Speak English unless \
+the user clearly speaks to you in another language.";

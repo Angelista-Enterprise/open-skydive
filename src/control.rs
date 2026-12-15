@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 pub struct Controller {
     enigo: Enigo,
     shared: Arc<Shared>,
+    /// Screen size and when it was read: asked for on every action, so
+    /// cached (displays rarely change mid-task).
+    screen: std::cell::Cell<Option<((i32, i32), Instant)>>,
 }
 
 /// Raised when the user stops or takes over mid-action.
@@ -33,14 +36,14 @@ impl<'a> BusyGuard<'a> {
     fn new(s: &'a Shared) -> Self {
         s.agent_busy.store(true, Ordering::SeqCst);
         s.agent_acted.store(true, Ordering::SeqCst);
+        s.agent_input_seq.fetch_add(1, Ordering::SeqCst);
         Self(s)
     }
 }
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
-        // Leave a short grace period so the watcher does not mistake the
-        // tail of our own motion for the user's.
-        std::thread::sleep(Duration::from_millis(15));
+        // The watcher allows a settling window after this (see watch.rs),
+        // so the tail of our own motion isn't mistaken for the user's.
         self.0.agent_busy.store(false, Ordering::SeqCst);
     }
 }
@@ -53,12 +56,19 @@ impl Controller {
             ..Settings::default()
         };
         let enigo = Enigo::new(&settings).map_err(|e| anyhow!("input control unavailable: {e}"))?;
-        Ok(Self { enigo, shared })
+        Ok(Self { enigo, shared, screen: std::cell::Cell::new(None) })
     }
 
     /// Main display size in points (the coordinate space of all actions).
     pub fn screen_size(&self) -> (i32, i32) {
-        self.enigo.main_display().unwrap_or((1440, 900))
+        if let Some((size, at)) = self.screen.get()
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            return size;
+        }
+        let size = self.enigo.main_display().unwrap_or((1440, 900));
+        self.screen.set(Some((size, Instant::now())));
+        size
     }
 
     pub fn cursor(&self) -> (i32, i32) {

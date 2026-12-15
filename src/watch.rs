@@ -16,6 +16,8 @@ const DOUBLE_ESC: Duration = Duration::from_millis(600);
 /// Movement beyond this many points from where the agent left the cursor
 /// counts as the user taking over.
 const TAKEOVER_DISTANCE: i32 = 8;
+/// After our own input, how long the pointer may still be moving because of it.
+const SETTLE: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hotkey {
@@ -114,6 +116,8 @@ fn run(shared: Arc<Shared>) {
     let mut last_mouse = dev.get_mouse().coords;
     let mut hotkey_down = false;
 
+    let mut last_busy: Option<Instant> = None;
+    let mut last_seq = shared.agent_input_seq.load(Ordering::SeqCst);
     loop {
         std::thread::sleep(POLL);
         let hotkey = Hotkey::parse(&shared.config.read().behavior.hotkey);
@@ -159,12 +163,21 @@ fn run(shared: Arc<Shared>) {
             shared.agent_acted.store(false, Ordering::SeqCst);
         }
         let acted = running && shared.agent_acted.load(Ordering::SeqCst);
+        // Our own input lands a little after it is posted (a fast click is
+        // posted at once and the cursor arrives a few ms later): until it
+        // has settled, wherever the pointer goes is ours.
+        let seq = shared.agent_input_seq.load(Ordering::SeqCst);
+        if busy || seq != last_seq {
+            last_busy = Some(Instant::now());
+            last_seq = seq;
+        }
+        let settling = last_busy.is_some_and(|t| t.elapsed() < SETTLE);
         // Until the agent has used the mouse/keyboard in this task, the
         // pointer is the user's (they just clicked Send): not a takeover.
         if running && !acted {
             shared.set_agent_pos(mouse.coords.0, mouse.coords.1);
         }
-        if running && acted && !busy && !demo && !shared.takeover.load(Ordering::SeqCst) {
+        if running && acted && !busy && !settling && !demo && !shared.takeover.load(Ordering::SeqCst) {
             let status = shared.status();
             let yielding = matches!(status, Status::Paused | Status::Review(_));
             let (ax, ay) = shared.agent_pos();
@@ -176,7 +189,7 @@ fn run(shared: Arc<Shared>) {
                 shared.set_status(Status::Paused);
             }
         }
-        if busy {
+        if settling {
             // Our own motion: keep the reference point in sync.
             shared.set_agent_pos(mouse.coords.0, mouse.coords.1);
         }

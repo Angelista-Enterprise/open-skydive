@@ -104,11 +104,7 @@ pub fn queue(text: &str, settings: &Settings) {
         None => Item::Text(text.to_string(), settings.voice.clone().or_else(best_voice)),
     };
     let mut st = STATE.lock();
-    if st.recent.len() > 4000 {
-        st.recent.clear();
-    }
-    st.recent.push(' ');
-    st.recent.push_str(text);
+    remember(&mut st.recent, text);
     st.queue.push_back(item);
     st.last_active = Some(Instant::now());
     if !st.worker {
@@ -132,11 +128,57 @@ pub fn stop() {
     }
 }
 
+fn remember(recent: &mut String, text: &str) {
+    if recent.len() > 4000 {
+        recent.clear();
+    }
+    recent.push(' ');
+    recent.push_str(text);
+}
+
 static LIVE_PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When the live model's voice was last heard playing.
+static LIVE_HEARD: Mutex<Option<Instant>> = Mutex::new(None);
+/// The user talked over the live model: the session should cut its voice.
+static LIVE_BARGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long the room may still echo the model's voice after playback ends.
+const LIVE_ECHO_TAIL: Duration = Duration::from_millis(350);
 
 /// A live session's model voice is playing (it has its own player).
 pub fn set_live_playing(on: bool) {
     LIVE_PLAYING.store(on, std::sync::atomic::Ordering::SeqCst);
+    if on {
+        *LIVE_HEARD.lock() = Some(Instant::now());
+    }
+}
+
+/// The live model's voice is playing, or stopped so recently that the
+/// microphone may still pick it up. Not after the user cut it off.
+pub fn live_audible() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    if LIVE_BARGE.load(SeqCst) {
+        return false;
+    }
+    LIVE_PLAYING.load(SeqCst) || LIVE_HEARD.lock().is_some_and(|t| t.elapsed() < LIVE_ECHO_TAIL)
+}
+
+/// The user talked over the live model: silence it now.
+pub fn request_live_barge() {
+    use std::sync::atomic::Ordering::SeqCst;
+    LIVE_BARGE.store(true, SeqCst);
+    LIVE_PLAYING.store(false, SeqCst);
+    *LIVE_HEARD.lock() = None;
+    note_barge_in();
+}
+
+/// Taken by the live session, which flushes the model's voice.
+pub fn take_live_barge() -> bool {
+    LIVE_BARGE.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Words the live model is saying, so its echo is not mistaken for the user.
+pub fn note_live_said(text: &str) {
+    remember(&mut STATE.lock().recent, text);
 }
 
 /// True while something is playing or queued.
@@ -349,10 +391,16 @@ const BARGE_WORDS: &[&str] = &[
 /// The user talked over the agent: the words that are theirs (not the
 /// agent's own voice coming back through the microphone), if any.
 pub fn interruption(heard: &str) -> Option<String> {
+    interruption_with(heard, 2)
+}
+
+/// Like [`interruption`], needing `min_novel` new words unless one of them
+/// is a stop word.
+pub fn interruption_with(heard: &str, min_novel: usize) -> Option<String> {
     let said: HashSet<String> = words(&STATE.lock().recent).into_iter().collect();
     let novel: Vec<String> = words(heard).into_iter().filter(|w| !said.contains(w)).collect();
     let command = novel.iter().any(|w| BARGE_WORDS.contains(&w.as_str()));
-    (command || novel.len() >= 2).then(|| novel.join(" "))
+    (command || novel.len() >= min_novel.max(1)).then(|| novel.join(" "))
 }
 
 /// Remember that the user just cut the agent off.

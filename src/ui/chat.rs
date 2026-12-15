@@ -508,6 +508,14 @@ impl ChatWindow {
     }
 
     fn model_picker(&mut self, ui: &mut Ui, pal: &Palette) {
+        // In a live call the realtime model is the one listening and acting.
+        if self.shared.live.load(Ordering::SeqCst) {
+            let rt = self.shared.config.read().realtime.clone();
+            let name = rt.model.clone().unwrap_or_else(|| crate::realtime::default_model(rt.provider).to_string());
+            ui.label(RichText::new(format!("{} · live", short_model(&name))).size(15.0).color(pal.text))
+                .on_hover_text("Live call: voice and screen stream to this model");
+            return;
+        }
         let current = self.shared.config.read().active_model().name.clone();
         let mut chosen: Option<String> = None;
         egui::ComboBox::from_id_salt("osk-model")

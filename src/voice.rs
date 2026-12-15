@@ -27,6 +27,14 @@ const QUICK_PAUSE_SECS: f32 = 0.4;
 /// While the agent speaks its voice keeps the microphone busy; the phrase
 /// being collected keeps only this much (older audio is its own voice).
 const SPEAKING_KEEP_SECS: f32 = 3.0;
+/// In a live call, how long one recognition runs while the model talks.
+const LIVE_STREAM_KEEP_SECS: f32 = 15.0;
+
+/// The last `n` words of a growing transcript (where an interruption is).
+fn recent_words(text: &str, n: usize) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words[words.len().saturating_sub(n)..].join(" ")
+}
 
 struct Buf {
     samples: Mutex<Vec<f32>>,
@@ -142,6 +150,7 @@ impl Voice {
         // With a realtime model set up, the microphone opens a live call:
         // audio and screen video stream straight to the model.
         let rt = self.shared.config.read().realtime.clone();
+        log::info!("microphone on (live call: {})", rt.enabled && rt.api_key().is_some());
         if rt.enabled && rt.api_key().is_some() {
             let _ = self.agent.send(AgentCmd::Live(true));
         }
@@ -150,6 +159,7 @@ impl Voice {
     }
 
     pub fn stop(&mut self) {
+        log::info!("microphone off");
         if self.shared.live.load(Ordering::SeqCst) {
             let _ = self.agent.send(AgentCmd::Live(false));
         }
@@ -242,6 +252,10 @@ fn segmenter(
     let mut scanned = 0usize;
     let mut first_voice: Option<usize> = None;
     let mut last_voice: Option<usize> = None;
+    // Live call: microphone audio held back while the model's voice plays
+    // (it would hear itself through the speakers and cut itself off).
+    let mut held: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
+    let hold_max = rate * 3;
 
     let send = |p: Phrase| {
         shared.phrases_in_flight.fetch_add(1, Ordering::SeqCst);
@@ -267,11 +281,23 @@ fn segmenter(
             audio.append(&mut s);
         }
         let len = audio.len();
-        // A realtime model session takes the audio as it is recorded.
-        if len > before
-            && let Some(tap) = shared.mic_tap.lock().as_ref()
-        {
-            let _ = tap.try_send((audio[before..len].to_vec(), rate as u32));
+        // A realtime model session takes the audio as it is recorded, except
+        // while the model is talking: then it waits here, and goes out only
+        // if the user talks over the model (see the barge-in below).
+        let tap = shared.mic_tap.lock().clone();
+        match &tap {
+            Some(tap) if len > before => {
+                if crate::speech::live_audible() {
+                    held.extend(&audio[before..len]);
+                    let extra = held.len().saturating_sub(hold_max);
+                    held.drain(..extra);
+                } else {
+                    held.clear();
+                    let _ = tap.try_send((audio[before..len].to_vec(), rate as u32));
+                }
+            }
+            Some(_) => {}
+            None => held.clear(),
         }
 
         // Level meter for the waveform in the bar.
@@ -302,8 +328,11 @@ fn segmenter(
         // A live stream is restarted on fresh audio for the same reason.
         if recording && speaking && len - seg_start > speaking_keep {
             seg_start = len - speaking_keep / 2;
+            // In a live call a restart would lose the user's first words
+            // ("stop") while the recogniser warms up again: keep it longer.
+            let keep = if shared.live.load(Ordering::SeqCst) { LIVE_STREAM_KEEP_SECS } else { SPEAKING_KEEP_SECS };
             if let Some((_, _, started)) = &stream
-                && started.elapsed().as_secs_f32() > SPEAKING_KEEP_SECS
+                && started.elapsed().as_secs_f32() > keep
             {
                 stream = None; // dropped: cancelled, it was only echo
                 last_partial.clear();
@@ -334,8 +363,26 @@ fn segmenter(
                     last_partial = partial.clone();
                     set_partial(&partial);
                     // Talking over the agent cuts it off at once.
-                    if crate::speech::is_speaking()
-                        && !shared.live.load(Ordering::SeqCst)
+                    if shared.live.load(Ordering::SeqCst) {
+                        if crate::speech::live_audible()
+                            && let Some(mine) = crate::speech::interruption_with(&recent_words(&partial, 8), 3)
+                            && let Some(tap) = &tap
+                        {
+                            log::info!("live barge-in: {mine:?}");
+                            crate::speech::request_live_barge();
+                            // The model gets what the user said since they
+                            // started (and a little echo with it).
+                            // The interruption is in the last moment; older held
+                            // audio is mostly the model's own echo.
+                            let since = stream.as_ref().map_or(0, |(_, _, t)| {
+                                (t.elapsed().as_secs_f32() * rate as f32) as usize + preroll
+                            });
+                            let n = since.min(held.len()).min(rate * 3 / 2);
+                            let words: Vec<f32> = held.iter().skip(held.len() - n).copied().collect();
+                            held.clear();
+                            let _ = tap.try_send((words, rate as u32));
+                        }
+                    } else if crate::speech::is_speaking()
                         && let Some(mine) = crate::speech::interruption(&partial)
                     {
                         barge_in(&shared, &agent, &mine);
@@ -423,7 +470,8 @@ fn segmenter(
         }
         if seg_start > rate * 4 {
             audio.drain(..seg_start);
-            scanned -= seg_start;
+            // `seg_start` can be past `scanned` (a cut jumps it to `len`).
+            scanned = scanned.saturating_sub(seg_start);
             if let Some((_, fed, _)) = stream.as_mut() {
                 *fed = fed.saturating_sub(seg_start);
             }
@@ -939,6 +987,13 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recent_words_keeps_the_tail() {
+        assert_eq!(super::recent_words("a b c d e", 2), "d e");
+        assert_eq!(super::recent_words("a b", 8), "a b");
+        assert_eq!(super::recent_words("", 3), "");
+    }
+
     use super::*;
 
     #[test]

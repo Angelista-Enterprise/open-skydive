@@ -25,6 +25,7 @@ pub struct Gemini {
     key: String,
     model: String,
     voice: Option<String>,
+    language: Option<String>,
     system: String,
     tools: Vec<Value>,
     /// Latest session resumption handle.
@@ -40,6 +41,7 @@ impl Gemini {
             key,
             model: cfg.model.clone().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| DEFAULT_MODEL.into()),
             voice: cfg.voice.clone().filter(|v| !v.trim().is_empty()),
+            language: cfg.language.clone().filter(|l| !l.trim().is_empty()),
             system: system.to_string(),
             tools: tools.iter().map(function_declaration).collect(),
             handle: None,
@@ -60,11 +62,22 @@ impl Gemini {
             generation["speechConfig"] =
                 json!({ "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": v } } });
         }
+        if let Some(l) = &self.language {
+            generation["speechConfig"]["languageCode"] = json!(l);
+        }
         let mut setup = json!({
             "model": model,
             "generationConfig": generation,
             "inputAudioTranscription": {},
             "outputAudioTranscription": {},
+            // Room noise (a fan, typing) must not count as the user talking:
+            // it would cancel the model's reply and its actions. Speech has
+            // to be clear and last a moment before it interrupts.
+            "realtimeInputConfig": { "automaticActivityDetection": {
+                "startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
+                "prefixPaddingMs": 200,
+                "silenceDurationMs": 600,
+            } },
             // Audio+video sessions are cut after ~2 minutes without this.
             "contextWindowCompression": { "slidingWindow": {} },
             "sessionResumption": match &self.handle {
@@ -153,7 +166,10 @@ impl Protocol for Gemini {
     }
 
     fn request(&self) -> Result<Request> {
-        Ok(format!("{URL}?key={}", self.key).into_client_request()?)
+        // The key goes in a header, never in the URL (URLs end up in errors).
+        let mut req = URL.into_client_request()?;
+        req.headers_mut().insert("x-goog-api-key", self.key.parse()?);
+        Ok(req)
     }
 
     fn setup(&mut self) -> Vec<String> {
@@ -541,10 +557,11 @@ mod tests {
     }
 
     #[test]
-    fn request_carries_key_in_query() {
+    fn request_carries_key_in_header_not_url() {
         let g = gemini(&[]);
         let r = g.request().unwrap();
         assert_eq!(r.uri().host(), Some("generativelanguage.googleapis.com"));
-        assert!(r.uri().query().unwrap().starts_with("key="));
+        assert!(r.uri().query().is_none(), "the key must not be in the URL");
+        assert!(r.headers().contains_key("x-goog-api-key"));
     }
 }

@@ -7,6 +7,8 @@
 An open-source, real-time computer-use agent for macOS, written in Rust.<br>
 Talk or type: it sees your screen, moves the mouse, clicks, types, talks back, and shows you what it is doing.
 
+**Talks back in ~0.7 s** over a live voice + video call · **Reacts in 42 ms** with on-device reflexes · **Works with any model**
+
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](#requirements)
@@ -30,6 +32,36 @@ Talk or type: it sees your screen, moves the mouse, clicks, types, talks back, a
 <img src="docs/overlay.png" alt="On-screen overlay: a caption, a highlighted panel, an arrow and a circled button" width="720">
 <br><sub>The overlay guiding a user to “Add layer mask”.</sub>
 </div>
+
+## Benchmarks
+
+Measured on an Apple M5 MacBook (macOS 27), release build. Reproduce them with the commands below.
+
+**Reflex engine** on the built-in reaction test (a 16×16 grid, one square lights up at a time; 30 s run, counted by the test window itself):
+
+| | Clicks / min | Avg reaction |
+|---|---:|---:|
+| Screenshot → model → click loop (published figure) | 12.1 | 4,507 ms |
+| Skydive (published figure) | 213 | 271 ms |
+| Skydive, fast (published figure) | 322 | 178 ms |
+| **Open Skydive reflex** | **1,442** | **42 ms** (median 37, p90 51) |
+
+721 hits, 0 misses. Capture at 60 fps, 0.22 ms detection per frame, 0.07 ms per input.
+
+> **Not apples to apples.** The reflex engine runs entirely on your Mac with **no model in the loop**: the model hands it a goal and it perceives and clicks locally. The other rows are the published figures for model-driven agents. The point is the architecture: anything that needs a reaction should not wait for a model round trip.
+
+**Live mode** against the Gemini Live API (`gemini-4-live`), with all agent tools loaded:
+
+| | |
+|---|---:|
+| Session accepted | 270–430 ms |
+| First spoken audio after a request | 600–700 ms |
+| Tool call for *“open chrome and go to my linkedin messages”* | ~500 ms |
+
+```sh
+cargo run --release -- --bench-reflex --seconds 30                    # reflex engine (needs Screen Recording + Accessibility)
+cargo test --release live_gemini -- --ignored --nocapture             # live mode (needs ~/.config/open-skydive/gemini.key)
+```
 
 ## Requirements
 
@@ -113,9 +145,14 @@ Tools: `click`, `move_mouse`, `drag`, `scroll`, `type_text`, `key`, `open_app`, 
 
 ### Live mode *(experimental)*
 
-A full-duplex session with a speech-to-speech model over a WebSocket. Microphone audio streams straight into the model as audio, and screen frames stream alongside it (1 fps by default). The model answers with spoken audio and calls tools while it talks, through the **same executor and safety checks** as the agent loop. Voice activity detection runs on the server, so you can interrupt it mid-sentence; playback is flushed instantly.
+A full-duplex session with a speech-to-speech model over a WebSocket, like a video call with your computer. Microphone audio streams straight into the model as audio, and screen frames stream alongside it (1 fps by default). The model answers with spoken audio and calls tools while it talks, through the **same executor and safety checks** as the agent loop.
 
-Supported: **Gemini Live** (`BidiGenerateContent`, default model `gemini-4-live`) and **OpenAI Realtime** (default model `gpt-realtime`).
+- **Talk over it.** While the model speaks, its own voice comes back through the speakers. Open Skydive holds the microphone back during playback (so the model never interrupts itself) and listens on the device for *your* words. Say “stop”, “wait” or anything new and its voice is cut and your words go through.
+- **Noise-tolerant.** Voice detection is tuned so a fan or typing doesn't cancel what it is doing.
+- **Your language.** Set `[realtime] language` (defaults to your voice language, else English) so an accent doesn't make it switch languages.
+- **Nothing stored.** Audio and frames pass through memory on their way to the socket.
+
+Supported: **Gemini Live** (`BidiGenerateContent`, default model `gemini-4-live`; tested against the live service) and **OpenAI Realtime** (default model `gpt-realtime`). Start it by turning on the microphone, or launch straight into a call with `--listen`.
 
 ### Reflexes
 
@@ -165,7 +202,8 @@ Live mode:
 enabled = true
 provider = "gemini"         # gemini | openai
 # model = "gemini-4-live"   # defaults per provider
-# api_key_env = "GEMINI_API_KEY"
+# api_key_env = "GEMINI_API_KEY"   # or api_key_file = "~/.config/open-skydive/gemini.key"
+# language = "en-US"
 frames_per_second = 1.0
 ```
 
@@ -242,10 +280,16 @@ RUST_LOG=open_skydive=debug cargo run   # verbose logs
 ## Limitations
 
 - Built and tested on macOS only; Linux and Windows are untested.
-- Live mode is experimental and needs a realtime API key. The Gemini Live and OpenAI Realtime clients are tested against the documented message formats and a local WebSocket server, not yet against the live services.
-- Reflexes detect coloured targets; they are not general vision. End-to-end reaction numbers (clicks per minute, reaction time) have not been published yet; run `--bench-reflex` to measure on your own Mac.
+- Live mode is experimental and needs a realtime API key. Gemini Live is tested against the live service; OpenAI Realtime only against its documented message format. There is no acoustic echo cancellation yet, so on laptop speakers interrupting can take a moment; headphones make it instant.
+- Reflexes detect coloured targets; they are not general vision.
 - Results depend heavily on the model: small local models handle simple tasks, while larger models are far more reliable.
 - Safety checks are a safety net, not a guarantee. Watch what it does, especially at first.
+
+## Contributing
+
+Issues and pull requests are welcome, especially Linux and Windows support, acoustic echo cancellation for live mode, new skills, and benchmark results from other machines. Run `cargo test` and `cargo clippy --all-targets` before sending a change.
+
+If Open Skydive is useful to you, a ⭐ helps other people find it.
 
 ## License
 

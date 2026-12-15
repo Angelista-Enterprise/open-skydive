@@ -158,6 +158,9 @@ pub struct Shared {
     /// The agent has used the mouse/keyboard in this task (reset by the
     /// watcher when the task ends).
     pub agent_acted: AtomicBool,
+    /// Counts the agent's inputs, so a watcher polling slower than a fast
+    /// click still notices that one happened.
+    pub agent_input_seq: std::sync::atomic::AtomicU64,
     /// The microphone hears the user mid-phrase right now.
     pub user_speaking: AtomicBool,
     /// Phrases cut from the microphone and not yet transcribed and sent.
@@ -196,6 +199,7 @@ impl Shared {
             voice_paused: AtomicBool::new(false),
             agent_busy: AtomicBool::new(false),
             agent_acted: AtomicBool::new(false),
+            agent_input_seq: std::sync::atomic::AtomicU64::new(0),
             user_speaking: AtomicBool::new(false),
             phrases_in_flight: std::sync::atomic::AtomicU32::new(0),
             last_task_end: Mutex::new(None),

@@ -121,9 +121,43 @@ pub fn install_fonts(ctx: &egui::Context) {
                 }],
             ));
             log::info!("using UI font {path}");
-            return;
+            break;
         }
     }
+    install_fallback_fonts(ctx);
+}
+
+/// Fonts for scripts the UI font lacks (Devanagari, Bengali, Tamil, Arabic,
+/// Hebrew, Thai, Chinese, Japanese, Korean…), so a transcript in another
+/// language shows as text instead of boxes. Loaded in the background (they
+/// are large) and used only for characters the UI font has no glyph for.
+fn install_fallback_fonts(ctx: &egui::Context) {
+    let ctx = ctx.clone();
+    let _ = std::thread::Builder::new().name("fonts".into()).spawn(move || {
+        let candidates: &[&str] = &[
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/Library/Fonts/Arial Unicode.ttf",
+            "C:\\Windows\\Fonts\\Nirmala.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        ];
+        for path in candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                    ctx.add_font(egui::epaint::text::FontInsert::new(
+                        &format!("fallback-{family:?}"),
+                        egui::FontData::from_owned(bytes.clone()),
+                        vec![egui::epaint::text::InsertFontFamily {
+                            family,
+                            priority: egui::epaint::text::FontPriority::Lowest,
+                        }],
+                    ));
+                }
+                log::info!("fallback font {path}");
+                ctx.request_repaint();
+                return;
+            }
+        }
+    });
 }
 
 pub fn apply_visuals(ctx: &egui::Context) {

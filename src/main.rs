@@ -39,6 +39,7 @@ OPTIONS:
     --task <TEXT>     Start working on TEXT right away
     --demo            Show the interface with a scripted session (no model needed)
     --chat, --no-chat Open the chat window at launch, or don't (default: [behavior] open_chat_on_launch)
+    --listen          Start listening at launch (a live call when [realtime] is on)
     --config-path     Print the config file location and exit
     --print-config    Print the effective config and exit
     --export-icon <PNG>  Write the 1024px app icon (used by the bundle script)
@@ -70,6 +71,7 @@ fn main() -> anyhow::Result<()> {
     let mut task: Option<String> = None;
     let mut demo = false;
     let mut chat_flag: Option<bool> = None;
+    let mut listen = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "-h" | "--help" => {
@@ -93,6 +95,7 @@ fn main() -> anyhow::Result<()> {
             "--demo" => demo = true,
             "--chat" => chat_flag = Some(true),
             "--no-chat" => chat_flag = Some(false),
+            "--listen" => listen = true,
             "--export-icon" => {
                 let path = args.next().unwrap_or_else(|| "icon.png".into());
                 let icon = ui::icons::app_icon(1024);
@@ -131,6 +134,10 @@ fn main() -> anyhow::Result<()> {
     let agent = agent::spawn(shared.clone(), feed.clone(), usage.clone());
     if let Some(t) = task {
         let _ = agent.send(agent::AgentCmd::Message(t));
+    }
+    if listen {
+        // Start listening (a live call, if set up) as soon as the bar opens.
+        shared.ui.lock().mic_toggle = true;
     }
     if demo {
         let s = ui::primary_screen_size();
