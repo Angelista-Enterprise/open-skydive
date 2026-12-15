@@ -26,7 +26,9 @@ pub enum Action {
     Key { combo: String },
     Wait { seconds: f64 },
     OpenApp { name: String },
-    OpenUrl { url: String },
+    /// `app`: the browser to open it in; None picks one (see the agent).
+    OpenUrl { url: String, app: Option<String> },
+    QuitApp { name: String },
     Annotate {
         kind: AnnotateKind,
         /// Model-space coordinates: x,y (,x2,y2) or a point list for Draw.
@@ -69,7 +71,8 @@ impl Action {
             Action::Key { combo } => format!("Pressing {combo}"),
             Action::Wait { seconds } => format!("Waiting {seconds:.1}s"),
             Action::OpenApp { name } => format!("Opening {name}"),
-            Action::OpenUrl { url } => format!("Opening {}", ellipsize(url, 48)),
+            Action::OpenUrl { url, .. } => format!("Opening {}", ellipsize(url, 48)),
+            Action::QuitApp { name } => format!("Quitting {name}"),
             Action::Annotate { kind, .. } => match kind {
                 AnnotateKind::Circle => "Circling".into(),
                 AnnotateKind::Box => "Highlighting".into(),
@@ -100,6 +103,7 @@ impl Action {
                 | Action::Key { .. }
                 | Action::OpenApp { .. }
                 | Action::OpenUrl { .. }
+                | Action::QuitApp { .. }
         ) || matches!(self, Action::Reflex(s) if s.action != ReflexAction::Move)
     }
 }
@@ -176,13 +180,21 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "open_app",
-            description: "Open or focus an application by name (fastest way to switch apps).",
+            description: "Open or bring to the front an application by name, e.g. \"Brave Browser\" (fastest way to switch apps). The result says which app is in front; don't call it again for the same app.",
             parameters: json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
         },
         ToolSpec {
             name: "open_url",
-            description: "Open a URL in the default browser.",
-            parameters: json!({"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}),
+            description: "Open a web page. It opens in the browser named in app; if app is left out, in the browser in front, else the browser you last opened, else the default browser.",
+            parameters: json!({"type": "object", "properties": {
+                "url": {"type": "string"},
+                "app": {"type": "string", "description": "Browser to use, e.g. \"Brave Browser\""}
+            }, "required": ["url"]}),
+        },
+        ToolSpec {
+            name: "quit_app",
+            description: "Quit an application by name, e.g. \"Safari\". Use this to close an app, not cmd+q: cmd+q quits whichever app is in front.",
+            parameters: json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
         },
         ToolSpec {
             name: "annotate",
@@ -371,7 +383,13 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
         "open_app" | "launch" | "open_application" => Action::OpenApp {
             name: string(&a, "name").or_else(|| string(&a, "app")).ok_or_else(|| anyhow!("missing 'name'"))?,
         },
-        "open_url" | "navigate" | "open" => Action::OpenUrl { url: req_str(&a, "url")? },
+        "open_url" | "navigate" | "open" => Action::OpenUrl {
+            url: req_str(&a, "url")?,
+            app: string(&a, "app").or_else(|| string(&a, "browser")).filter(|s| !s.trim().is_empty()),
+        },
+        "quit_app" | "close_app" | "quit" => Action::QuitApp {
+            name: string(&a, "name").or_else(|| string(&a, "app")).ok_or_else(|| anyhow!("missing 'name'"))?,
+        },
         "annotate" | "draw" => {
             let kind = match string(&a, "kind").unwrap_or_else(|| "circle".into()).as_str() {
                 "box" | "rect" | "rectangle" | "highlight" => AnnotateKind::Box,
@@ -441,6 +459,17 @@ mod tests {
         assert!(p.sensitive);
         let p = parse(&call("double_click", json!({"coordinate": [5, 6]}))).unwrap();
         assert_eq!(p.action, Action::Click { x: 5.0, y: 6.0, button: "left".into(), clicks: 2 });
+    }
+
+    #[test]
+    fn parses_browser_and_quit() {
+        let p = parse(&call("open_url", json!({"url": "x.com", "app": "Brave Browser"}))).unwrap();
+        assert_eq!(p.action, Action::OpenUrl { url: "x.com".into(), app: Some("Brave Browser".into()) });
+        let p = parse(&call("open_url", json!({"url": "x.com", "app": " "}))).unwrap();
+        assert_eq!(p.action, Action::OpenUrl { url: "x.com".into(), app: None });
+        let p = parse(&call("quit_app", json!({"name": "Safari"}))).unwrap();
+        assert_eq!(p.action, Action::QuitApp { name: "Safari".into() });
+        assert!(specs().iter().any(|s| s.name == "quit_app"));
     }
 
     #[test]
