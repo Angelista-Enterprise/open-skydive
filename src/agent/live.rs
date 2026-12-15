@@ -824,6 +824,24 @@ mod tests {
     }
 
     #[test]
+    fn live_prompt_gives_each_rule_once() {
+        use crate::config::{Config, CoordinateSpace};
+        let cfg = Config::default();
+        let (live, _) = super::setup(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Normalized1000);
+        let chat = crate::agent::instructions(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Image, false, false);
+        // The call says how to finish (one line of at most five words, out
+        // loud); the chat rules about a summary and answering with say
+        // contradicted it, and checking each step was said twice.
+        assert!(live.contains("one line of at most five words"));
+        assert!(!live.contains("one-sentence summary"), "two rules for what to say when done");
+        assert!(!live.contains("answer with say"), "in a call answers are spoken");
+        assert!(!live.contains("Verify results in the next frames"), "said again in LIVE SESSION");
+        for rule in ["one-sentence summary", "answer with say", "Verify results in the next frames"] {
+            assert!(chat.contains(rule), "chat keeps: {rule}");
+        }
+    }
+
+    #[test]
     fn live_prompt_does_not_ask_to_narrate() {
         use crate::config::{Config, CoordinateSpace};
         let cfg = Config::default();
@@ -1128,3 +1146,4 @@ mod live_probe {
         assert_eq!(red, 0, "{red} runs talked before acting, repeated an action, or never acted");
     }
 }
+
