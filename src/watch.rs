@@ -177,7 +177,11 @@ fn run(shared: Arc<Shared>) {
         if running && !acted {
             shared.set_agent_pos(mouse.coords.0, mouse.coords.1);
         }
-        if running && acted && !busy && !settling && !demo && !shared.takeover.load(Ordering::SeqCst) {
+        // In a live call the user is at the computer and talking to the
+        // model: their mouse is theirs to use between its actions (they say
+        // "stop" to stop it), so moving it is not a takeover.
+        let live = shared.live.load(Ordering::SeqCst);
+        if running && acted && !busy && !settling && !demo && !live && !shared.takeover.load(Ordering::SeqCst) {
             let status = shared.status();
             let yielding = matches!(status, Status::Paused | Status::Review(_));
             let (ax, ay) = shared.agent_pos();

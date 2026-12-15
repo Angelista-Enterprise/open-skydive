@@ -102,6 +102,9 @@ impl Agent {
         // The user cut the model off: drop the rest of that turn's audio
         // until the server confirms (interrupted / turn complete).
         let mut muted_since: Option<Instant> = None;
+        // The agent's on-screen cursor shows while it uses the mouse, then
+        // fades so it doesn't sit over the user's own pointer.
+        let mut cursor_used_at: Option<Instant> = None;
         let _ = crate::speech::take_live_barge();
 
         'session: loop {
@@ -176,6 +179,23 @@ impl Agent {
                         turn_open = true;
                         log::info!("live: tool call {} {}", call.name, call.args);
                         self.shared.stop.store(false, Ordering::SeqCst);
+                        // Each action is a fresh request from the call; the
+                        // user using their own mouse earlier doesn't block it.
+                        self.shared.takeover.store(false, Ordering::SeqCst);
+                        if self.shared.status() == Status::Paused {
+                            self.shared.set_status(Status::Listening);
+                        }
+                        if matches!(call.name.as_str(), "click" | "move_mouse" | "drag" | "scroll") {
+                            if cursor_used_at.is_none()
+                                && let Some(c) = &self.ctl
+                            {
+                                // Glide from where the user's pointer is.
+                                let (x, y) = c.cursor();
+                                self.shared.set_agent_pos(x, y);
+                            }
+                            self.shared.agent_cursor_visible.store(true, Ordering::SeqCst);
+                            cursor_used_at = Some(Instant::now());
+                        }
                         let (result, after) = self.execute(&call);
                         log::info!("live: {} -> {}", call.name, clip(&result, 200));
                         let output = match after {
@@ -235,6 +255,11 @@ impl Agent {
                         self.shared.set_status(Status::Listening);
                     }
                     crate::speech::set_live_playing(player.as_ref().is_some_and(|p| p.is_playing()));
+                    if cursor_used_at.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) {
+                        cursor_used_at = None;
+                        self.shared.agent_cursor_visible.store(false, Ordering::SeqCst);
+                        self.shared.repaint();
+                    }
                     // Live video: the newest frame, at the session's rate,
                     // only when the screen changed.
                     if last_frame_sent.elapsed() >= frame_every
