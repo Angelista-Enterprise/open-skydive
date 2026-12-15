@@ -217,6 +217,7 @@ impl Agent {
                             // A new request: whatever Stop cut off is over.
                             halted = false;
                             wrapup.user();
+                            self.repeats.user_asked();
                             doubt.user();
                             let t = std::mem::take(&mut user_text);
                             self.shared.ui.lock().live_partial.clear();
@@ -344,6 +345,7 @@ impl Agent {
                         // is the user's new direction.
                         for t in std::mem::take(&mut self.pending) {
                             wrapup.user();
+                            self.repeats.user_asked();
                             doubt.user();
                             self.shared.push_feed(FeedKind::User, t.clone());
                             self.log("user", &t);
@@ -479,6 +481,7 @@ impl Agent {
                     Ok(super::AgentCmd::Message(t)) | Ok(super::AgentCmd::Chat(t)) => {
                         halted = false;
                         wrapup.user();
+                        self.repeats.user_asked();
                         doubt.user();
                         self.shared.push_feed(FeedKind::User, t.clone());
                         self.log("user", &t);

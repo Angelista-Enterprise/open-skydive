@@ -116,6 +116,8 @@ pub struct Agent {
 #[derive(Default)]
 struct Repeats {
     seen: std::collections::VecDeque<(String, Instant)>,
+    /// What each open/compose was for and when, for the quick check.
+    intents: Vec<(String, Instant)>,
 }
 
 impl Repeats {
@@ -132,6 +134,51 @@ impl Repeats {
         }
         self.seen.push_back((key.to_string(), now));
         true
+    }
+
+    /// The same thing opened again this soon is a duplicate, however the
+    /// model worded it: calls queued while the first was still running,
+    /// or a draft rewritten for the same person.
+    const QUICK: Duration = Duration::from_secs(12);
+
+    /// What an action opens, for the quick check (None: not an opener).
+    fn intent(action: &Action) -> Option<String> {
+        let norm = |s: &str| s.trim().to_lowercase();
+        Some(match action {
+            Action::ComposeEmail { to, .. } => format!("compose {}", norm(to).replace(' ', "")),
+            Action::OpenUrl { url, .. } => {
+                let u = norm(url);
+                let u = u.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
+                format!("url {}", u.trim_end_matches('/'))
+            }
+            Action::OpenApp { name } => format!("app {}", norm(name)),
+            Action::QuitApp { name } => format!("quit {}", norm(name)),
+            _ => return None,
+        })
+    }
+
+    /// Record `action` at `now`; false if the same thing was opened within
+    /// the last few seconds and the user hasn't asked since.
+    fn quick(&mut self, action: &Action, now: Instant) -> bool {
+        let Some(key) = Self::intent(action) else { return true };
+        self.intents.retain(|(_, t)| now.duration_since(*t) < Self::QUICK);
+        if self.intents.iter().any(|(k, _)| *k == key) {
+            return false;
+        }
+        self.intents.push((key, now));
+        true
+    }
+
+    /// The user spoke: asking for the same thing again is theirs to do.
+    fn user_asked(&mut self) {
+        self.intents.clear();
+    }
+
+    /// It failed: the quick check shouldn't block a retry.
+    fn forget_intent(&mut self, action: &Action) {
+        if let Some(key) = Self::intent(action) {
+            self.intents.retain(|(k, _)| *k != key);
+        }
     }
 
     /// It failed: an attempt that didn't run doesn't count as a repeat.
@@ -206,6 +253,7 @@ impl Agent {
         while let Ok(cmd) = self.rx.recv() {
             match cmd {
                 AgentCmd::Message(t) => {
+                    self.repeats.user_asked();
                     self.pending.push(t);
                     // Let quick follow-up phrases arrive in the same turn.
                     while let Ok(AgentCmd::Message(more)) = self.rx.try_recv() {
@@ -1163,6 +1211,16 @@ impl Agent {
             Action::OpenApp { .. } | Action::OpenUrl { .. } | Action::QuitApp { .. } | Action::ComposeEmail { .. }
         )
         .then(|| format!("{:?}", planned.action));
+        if !self.repeats.quick(&planned.action, Instant::now()) {
+            log::info!("skipped a duplicate action: {desc}");
+            return (
+                format!(
+                    "skipped: \"{desc}\" was just done a moment ago (it's the same thing, even if worded \
+                     differently). Don't do it again; look at the newest screen."
+                ),
+                After::Continue,
+            );
+        }
         if let Some(key) = &repeat_key
             && !self.repeats.allow(key, Instant::now())
         {
@@ -1183,10 +1241,11 @@ impl Agent {
         }
 
         let result = self.perform(&planned.action);
-        if result.is_err()
-            && let Some(key) = &repeat_key
-        {
-            self.repeats.forget(key);
+        if result.is_err() {
+            self.repeats.forget_intent(&planned.action);
+            if let Some(key) = &repeat_key {
+                self.repeats.forget(key);
+            }
         }
         if planned.action.is_input() {
             self.last_input_at = Some(Instant::now());
@@ -1988,6 +2047,41 @@ mod mail_tests {
 mod repeat_tests {
     use super::Repeats;
     use std::time::{Duration, Instant};
+
+    /// From the user's log (06:21:40): the same compose_email ran twice
+    /// within a second and opened two drafts; then a reworded one to the
+    /// same person would open a third.
+    #[test]
+    fn a_second_open_of_the_same_thing_right_away_is_refused() {
+        use crate::tools::Action;
+        let compose = |to: &str, body: &str| Action::ComposeEmail {
+            to: to.into(),
+            subject: "Hello".into(),
+            body: body.into(),
+            client: Some("gmail".into()),
+        };
+        let mut r = Repeats::default();
+        let t = Instant::now();
+        let a = compose("rikin@example.com", "Just sending a quick note");
+        assert!(r.quick(&a, t));
+        assert!(!r.quick(&a, t + Duration::from_millis(500)), "the same draft again");
+        let b = compose("Rikin@Example.com ", "Hi Rikin, a quick note to say hello");
+        assert!(!r.quick(&b, t + Duration::from_secs(3)), "reworded, same person");
+        // A corrected address is a new draft.
+        assert!(r.quick(&compose("riken@example.com", "x"), t + Duration::from_secs(4)));
+        // After a while, or once the user asks again, it may run.
+        assert!(r.quick(&a, t + Duration::from_secs(20)));
+        r.user_asked();
+        assert!(r.quick(&a, t + Duration::from_secs(21)));
+        // Pages: the same address (scheme, www, trailing slash aside).
+        let url = |u: &str| Action::OpenUrl { url: u.into(), app: None };
+        assert!(r.quick(&url("https://www.youtube.com/"), t));
+        assert!(!r.quick(&url("youtube.com"), t + Duration::from_secs(1)));
+        assert!(r.quick(&url("https://mail.google.com"), t + Duration::from_secs(1)));
+        // Typing and clicking are never "the same thing again".
+        assert!(r.quick(&Action::Type { text: "a".into() }, t));
+        assert!(r.quick(&Action::Type { text: "a".into() }, t));
+    }
 
     #[test]
     fn a_third_identical_open_is_refused() {
