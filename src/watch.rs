@@ -174,7 +174,8 @@ fn run(shared: Arc<Shared>) {
         let settling = last_busy.is_some_and(|t| t.elapsed() < SETTLE);
         // Until the agent has used the mouse/keyboard in this task, the
         // pointer is the user's (they just clicked Send): not a takeover.
-        if running && !acted {
+        // (The demo moves its own cursor: leave it alone.)
+        if running && !acted && !demo {
             shared.set_agent_pos(mouse.coords.0, mouse.coords.1);
         }
         // In a live call the user is at the computer and talking to the

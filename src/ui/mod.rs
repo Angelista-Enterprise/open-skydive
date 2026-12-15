@@ -424,6 +424,30 @@ impl eframe::App for App {
                 };
                 let path = dir.join(name);
                 ctx.request_screenshot(move |img| save_png(&img, &path));
+                // A frame sequence (for an animation) also takes the overlay
+                // each time, and records where every window sits on screen so
+                // the frames can be composited.
+                if self.snapshot_frames.is_some() {
+                    let path = dir.join(format!("overlay-{}.png", self.frames));
+                    ctx.send_viewport_cmd_to(
+                        ViewportId::from_hash_of("open-skydive-overlay"),
+                        ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                            save_png(&img, &path)
+                        })),
+                    );
+                    let rect = |r: Option<egui::Rect>| r.map(|r| [r.min.x, r.min.y, r.width(), r.height()]);
+                    let line = serde_json::json!({
+                        "frame": self.frames,
+                        "t": self.started.elapsed().as_secs_f32(),
+                        "pixels_per_point": ctx.pixels_per_point(),
+                        "bar": rect(ctx.input(|i| i.viewport().inner_rect)),
+                        "overlay": rect(ctx.input_for(ViewportId::from_hash_of("open-skydive-overlay"), |i| i.viewport().inner_rect)),
+                    });
+                    let log = dir.join("frames.jsonl");
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+                        let _ = std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes());
+                    }
+                }
             }
             if shots.first() == Some(&self.frames) {
                 let path = dir.join("overlay.png");
