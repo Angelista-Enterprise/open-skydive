@@ -267,6 +267,10 @@ impl Protocol for Gemini {
     fn can_resume(&self) -> bool {
         self.handle.is_some()
     }
+
+    fn forget_resumption(&mut self) {
+        self.handle = None;
+    }
 }
 
 /// `audio/pcm;rate=24000` → 24000.
