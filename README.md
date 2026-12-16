@@ -4,7 +4,7 @@
 
 <br>
 
-**An open-source, real-time computer-use agent for macOS, written in Rust better than anyother version of skydive or freefall.**<br>
+**An open-source, real-time computer-use agent for macOS, written in Rust better than another version of skydive or freefall.**<br>
 Talk or type. It sees your screen, moves the mouse, clicks, types, talks back, and shows you what it is doing.
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
