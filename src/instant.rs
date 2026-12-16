@@ -117,6 +117,11 @@ fn browser_key(t: &str, front: Option<&str>) -> Option<&'static str> {
             os("cmd+r", "ctrl+r")
         }
         "new tab" | "open a new tab" | "open new tab" => os("cmd+t", "ctrl+t"),
+        "close tab" | "close this tab" | "close the tab" => os("cmd+w", "ctrl+w"),
+        "reopen tab" | "reopen closed tab" | "reopen the closed tab" | "reopen the last tab" | "bring back the tab" => {
+            os("cmd+shift+t", "ctrl+shift+t")
+        }
+        "address bar" | "go to the address bar" | "focus the address bar" | "select the address bar" => os("cmd+l", "ctrl+l"),
         "find" | "find on page" | "find on this page" | "open find" | "search this page" | "search the page" => {
             os("cmd+f", "ctrl+f")
         }
@@ -311,7 +316,8 @@ mod tests {
     fn every_key_can_be_pressed() {
         let all = [
             "next tab", "previous tab", "zoom in", "zoom out", "reset zoom", "undo", "go back", "go forward",
-            "reload", "new tab", "find", "scroll to the top", "scroll to the bottom",
+            "reload", "new tab", "find", "scroll to the top", "scroll to the bottom", "close tab", "reopen closed tab",
+            "go to the address bar",
         ];
         for s in all {
             let Some(Cmd::Key(k)) = p(s) else { panic!("{s}") };
@@ -323,6 +329,8 @@ mod tests {
     fn page_keys_only_in_a_browser() {
         assert_eq!(parse("go back", Some("Finder"), None), None);
         assert_eq!(parse("reload", Some("Xcode"), None), None);
+        assert_eq!(parse("close tab", Some("Finder"), None), None);
+        assert_eq!(p("close this tab"), Some(Cmd::Key(os("cmd+w", "ctrl+w"))));
         assert_eq!(parse("find", None, None), None);
         // Global ones work anywhere.
         assert_eq!(parse("undo", Some("Notes"), None), Some(Cmd::Key(os("cmd+z", "ctrl+z"))));
