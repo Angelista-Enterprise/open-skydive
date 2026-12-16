@@ -1236,6 +1236,13 @@ impl Agent {
         let middle = (w / 2.0, h / 2.0);
         let (here, away): (Vec<_>, Vec<_>) =
             ax::labelled_near(middle, 0.0, target).into_iter().partition(|e| ax::on_display(e, (w, h)));
+        // Same-named controls: the screen's middle says nothing about which
+        // one is meant, so don't pick one here.
+        let (_, named) = ax::best_named(target, &here);
+        if named.len() > 1 {
+            log::info!("find: {} controls named {target:?}; not picking one by name alone", named.len());
+            return Err(false);
+        }
         match ax::decide(middle, target, None, &here) {
             ax::Check::Moved { to, .. } => Ok(to),
             _ => Err(matches!(ax::decide(middle, target, None, &away), ax::Check::Moved { .. })),
@@ -1509,7 +1516,7 @@ impl Agent {
                             }
                             Err(false) => {
                                 return ok(&format!(
-                                    "not clicked: nothing named \u{201c}{name}\u{201d} was found in the front window. \
+                                    "not clicked: no single control named \u{201c}{name}\u{201d} was found in the front window (none, or several with that label). \
                                      Look at the newest frame and give x and y."
                                 ));
                             }
@@ -1634,7 +1641,7 @@ impl Agent {
                         }
                         Err(false) => {
                             return ok(&format!(
-                                "not moved: nothing named \u{201c}{name}\u{201d} was found in the front window. \
+                                "not moved: no single control named \u{201c}{name}\u{201d} was found in the front window (none, or several with that label). \
                                  Look at the newest frame and give x and y."
                             ));
                         }
