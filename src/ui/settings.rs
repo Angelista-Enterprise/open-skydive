@@ -47,6 +47,17 @@ pub struct SettingsPage {
     mcp_form: McpForm,
     /// "Paste a new key" for the realtime provider.
     rt_key: String,
+    /// Lid-closed mode: whether system sleep is off (read from pmset), and
+    /// the result of the last switch (runs off the UI thread: macOS asks
+    /// for a password).
+    lid: Arc<parking_lot::Mutex<LidState>>,
+}
+
+#[derive(Default)]
+struct LidState {
+    on: Option<bool>,
+    busy: bool,
+    error: Option<String>,
 }
 
 #[derive(Default)]
@@ -96,6 +107,7 @@ impl SettingsPage {
             confirm_delete: None,
             mcp_form: McpForm::default(),
             rt_key: String::new(),
+            lid: Arc::new(parking_lot::Mutex::new(LidState { on: Some(crate::awake::lid_mode()), ..Default::default() })),
         }
     }
 
@@ -489,6 +501,47 @@ impl SettingsPage {
             });
             row(ui, pal, "", |ui| {
                 ui.checkbox(&mut b.compact, "Show as a small orb (click it to type)");
+            });
+            row(ui, pal, "", |ui| {
+                ui.checkbox(&mut b.stay_awake, "Keep the Mac awake while it works")
+                    .on_hover_text("Holds off sleep during a task or live call, and for a minute after.");
+            });
+            let lid = self.lid.clone();
+            let mut st = lid.lock();
+            row(ui, pal, "Lid closed", |ui| {
+                let mut on = st.on.unwrap_or(false);
+                let resp = ui.add_enabled(!st.busy, egui::Checkbox::new(&mut on, "Keep working with the lid closed"));
+                if resp.changed() {
+                    st.busy = true;
+                    st.error = None;
+                    let lid = lid.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let res = crate::awake::set_lid_mode(on);
+                        let mut st = lid.lock();
+                        st.busy = false;
+                        st.on = Some(crate::awake::lid_mode());
+                        st.error = res.err().map(|e| format!("{e:#}"));
+                        ctx.request_repaint();
+                    });
+                }
+            });
+            row(ui, pal, "", |ui| {
+                let note = if st.busy {
+                    "Waiting for your password in the macOS dialog…".to_string()
+                } else if let Some(e) = &st.error {
+                    format!("Not changed: {e}")
+                } else if st.on == Some(true) {
+                    "On: the Mac won't sleep at all, even closed in a bag, until you turn this off. \
+                     Keep it on power. If your Mac locks when the display turns off, the agent can't \
+                     get past the lock screen."
+                        .to_string()
+                } else {
+                    "Off: closing the lid puts the Mac to sleep. Turning it on asks for your admin password \
+                     (it runs pmset -a disablesleep 1)."
+                        .to_string()
+                };
+                ui.label(RichText::new(note).size(12.0).color(pal.faint));
             });
         });
     }

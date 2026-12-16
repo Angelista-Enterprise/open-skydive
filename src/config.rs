@@ -347,6 +347,8 @@ pub struct BehaviorConfig {
     /// Show a small floating orb with a status pill instead of the full bar;
     /// clicking the orb (or the hotkey) opens the bar for typing.
     pub compact: bool,
+    /// Keep the Mac from sleeping while a task or live call runs.
+    pub stay_awake: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -359,6 +361,7 @@ impl Default for BehaviorConfig {
             hotkey: "cmd+shift+space".into(),
             open_chat_on_launch: true,
             compact: true,
+            stay_awake: true,
         }
     }
 }
