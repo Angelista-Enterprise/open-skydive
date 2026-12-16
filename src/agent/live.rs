@@ -234,6 +234,7 @@ impl Agent {
                             aim.cancel();
                             let t = std::mem::take(&mut user_text);
                             desk.user(&t);
+                            *self.shared.request.lock() = desk.request().to_string();
                             self.shared.ui.lock().live_partial.clear();
                             self.shared.push_feed(FeedKind::User, t.trim().to_string());
                             self.log("user", t.trim());
@@ -470,6 +471,7 @@ impl Agent {
                             reclick = Reclick::default();
                             aim.cancel();
                             desk.user(&t);
+                            *self.shared.request.lock() = desk.request().to_string();
                             self.shared.push_feed(FeedKind::User, t.clone());
                             self.log("user", &t);
                             let _ = tx.send(Input::Text(t));
@@ -623,6 +625,7 @@ impl Agent {
                         reclick = Reclick::default();
                         aim.cancel();
                         desk.user(&t);
+                        *self.shared.request.lock() = desk.request().to_string();
                         self.shared.push_feed(FeedKind::User, t.clone());
                         self.log("user", &t);
                         let _ = tx.send(Input::Text(t));

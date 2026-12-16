@@ -103,6 +103,29 @@ click, the call waits up to 2.5 s for the screen to react. A text box taking
 focus counts as a reaction. If nothing changed, the model is told so, and its
 next `done` is held until it has looked again.
 
+## Optional: a decision model for unsure clicks (Jev)
+
+When the name rules above can't tell where a click goes, the app can ask TypeSafe's [Jev](https://docs.typesafe.ai/introduction) to decide. Jev is a decision model that answers a typed question with probabilities in about a tenth of a second. Those unsure clicks are:
+
+- the point is off its target;
+- the thing under the point has another name;
+- nothing there can be read.
+
+The question lists the named controls near the point, nearest first, plus "none of these: click where it aimed". It also includes your request and the name the model gave. Jev's pick is used only at a confidence of 0.7 or more. Otherwise, or after 1.5 s without an answer, the name rules decide as before. Clicks that already land on their target never ask.
+
+It is off unless a key is set:
+
+```toml
+[decider]
+api_key_file = "~/.config/open-skydive/typesafe.key"   # or api_key_env = "TYPESAFE_API_KEY"
+# Through OpenRouter instead:
+# base_url = "https://openrouter.ai/api"
+# model = "~typesafe/jev-latest"
+# api_key_env = "OPENROUTER_API_KEY"
+```
+
+Check it against the clicks that went wrong in real calls: `TYPESAFE_API_KEY=… cargo test --release jev_probe -- --ignored --nocapture`. Each decision is logged as `decider: "Close" -> … (confidence 0.92) in 104ms`.
+
 ## The aim check
 
 On a screen with no Accessibility names, nothing can correct a click, so

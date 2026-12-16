@@ -262,6 +262,7 @@ impl Agent {
                     while let Ok(AgentCmd::Message(more)) = self.rx.try_recv() {
                         self.pending.push(more);
                     }
+                    *self.shared.request.lock() = self.pending.join(" ");
                     self.run();
                 }
                 AgentCmd::Chat(t) => self.chat(t),
@@ -1070,9 +1071,30 @@ impl Agent {
             near.retain(|e| ax::on_display(e, self.display()));
             near
         };
-        let check = ax::decide(pf, target, under, &near);
+        let check = ax::decide(pf, target, under.clone(), &near);
         log::info!("click check at {p:?} for {target:?} in {:?}: {check:?}", t.elapsed());
-        check
+        self.settle(pf, target, under, near, check)
+    }
+
+    /// When the name rules are unsure where a click goes, ask the decider
+    /// model (`[decider]`, TypeSafe's Jev) which element is meant. Keeps
+    /// the rules' answer when there's no decider or it isn't sure.
+    fn settle(&self, pf: (f64, f64), target: &str, under: Option<ax::Element>, near: Vec<ax::Element>, check: ax::Check) -> ax::Check {
+        let Some(cfg) = self.shared.config.read().decider.clone() else { return check };
+        if ax::target_words(target).is_empty() || !crate::decider::unsure(&check, pf) {
+            return check;
+        }
+        let mut all = ax::controls_near(pf, 120.0);
+        all.extend(near);
+        let options = crate::decider::options(all, pf, target, self.display());
+        if options.is_empty() {
+            return check;
+        }
+        let request = self.shared.request.lock().clone();
+        match crate::decider::choose(&cfg, &request, target, pf, under.as_ref(), &options) {
+            Some(pick) => crate::decider::as_check(&pick, &options, pf, under),
+            None => check,
+        }
     }
 
     /// Where the chess square `target` names is, from the board's file and

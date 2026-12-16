@@ -118,6 +118,49 @@ impl ModelConfig {
     }
 }
 
+/// A System One decision API (TypeSafe's Jev): typed answers with
+/// probabilities, about a tenth of a second each. Works with TypeSafe's own
+/// API or a gateway that speaks it (OpenRouter: `base_url =
+/// "https://openrouter.ai/api"`, `model = "~typesafe/jev-latest"`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeciderConfig {
+    pub base_url: String,
+    /// Path of the decision endpoint under `base_url`.
+    pub path: String,
+    pub model: String,
+    pub api_key_env: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_file: Option<String>,
+    /// Below this confidence the answer is ignored and the name rules stand.
+    pub min_confidence: f64,
+    /// Give up after this long and click by the name rules.
+    pub timeout_ms: u64,
+}
+
+impl Default for DeciderConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.typesafe.ai".into(),
+            path: "/v1/systemone".into(),
+            model: "jev-latest".into(),
+            api_key_env: "TYPESAFE_API_KEY".into(),
+            api_key: None,
+            api_key_file: None,
+            min_confidence: 0.7,
+            timeout_ms: 1500,
+        }
+    }
+}
+
+impl DeciderConfig {
+    pub fn api_key(&self) -> Option<String> {
+        key_from(&self.api_key, &self.api_key_env, &self.api_key_file)
+    }
+}
+
 /// Who turns speech into text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -382,6 +425,10 @@ pub struct Config {
     /// unset, the main `model` is used if it can see.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub advisor: Option<ModelConfig>,
+    /// Optional fast decision model (TypeSafe's Jev) that settles which
+    /// element a click means when the aim and the name disagree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decider: Option<DeciderConfig>,
     pub voice: VoiceConfig,
     pub capture: CaptureConfig,
     pub behavior: BehaviorConfig,
