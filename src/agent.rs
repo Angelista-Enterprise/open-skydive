@@ -1249,9 +1249,44 @@ impl Agent {
 
     /// The element named `target` in the front window, for a click by name.
     /// `Err(true)` when the only match is on another display.
+    /// "second View job", "last Reply": the control at that position among
+    /// those with the label, in reading order, with its index and how many
+    /// there are; `Err(n)` when there are only n. None when the target names
+    /// no position, or a control is labelled with the whole phrase ("First
+    /// name").
+    pub(crate) fn nth_named_element(&self, target: &str) -> Option<Result<(ax::Element, usize, usize), usize>> {
+        let (n, label) = ax::ordinal(target)?;
+        if !ax::trusted() {
+            return None;
+        }
+        let display = self.display();
+        let middle = (display.0 / 2.0, display.1 / 2.0);
+        let on_screen = |t: &str| -> Vec<ax::Element> {
+            ax::labelled_near(middle, 0.0, t).into_iter().filter(|e| ax::on_display(e, display)).collect()
+        };
+        if matches!(ax::best_named(target, &on_screen(target)), (true, ref v) if !v.is_empty()) {
+            return None;
+        }
+        let (_, named) = ax::best_named(&label, &on_screen(&label));
+        if named.is_empty() {
+            return None;
+        }
+        let i = if n < 0 { named.len() - 1 } else { (n - 1) as usize };
+        let count = named.len();
+        Some(named.into_iter().nth(i).map(|e| (e, i, count)).ok_or(count))
+    }
+
     fn find_named(&self, target: &str) -> Result<ax::Element, bool> {
         if !ax::trusted() || ax::target_words(target).is_empty() {
             return Err(false);
+        }
+        match self.nth_named_element(target) {
+            Some(Ok((e, i, n))) => {
+                log::info!("find: {target:?} is number {} of {n} in reading order", i + 1);
+                return Ok(e);
+            }
+            Some(Err(_)) => return Err(false),
+            None => {}
         }
         let (w, h) = self.display();
         let middle = (w / 2.0, h / 2.0);

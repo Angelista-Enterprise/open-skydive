@@ -1143,30 +1143,11 @@ impl super::Agent {
     /// "second View job", "last Reply": counted in reading order among the
     /// controls with that label.
     fn nth_named(&self, target: &str, say: &dyn Fn(&crate::ax::Element, &str) -> String) -> Option<(String, bool)> {
-        let (n, label) = crate::ax::ordinal(target)?;
-        if !crate::ax::trusted() {
-            return None;
-        }
-        let display = self.display();
-        let middle = (display.0 / 2.0, display.1 / 2.0);
-        // A label that says it ("First name", "Last seen") is not an ordinal.
-        let whole: Vec<_> = crate::ax::labelled_near(middle, 0.0, target).into_iter().filter(|e| crate::ax::on_display(e, display)).collect();
-        if matches!(crate::ax::best_named(target, &whole), (true, ref v) if !v.is_empty()) {
-            return None;
-        }
-        let here: Vec<_> = crate::ax::labelled_near(middle, 0.0, &label)
-            .into_iter()
-            .filter(|e| crate::ax::on_display(e, display))
-            .collect();
-        let (_, named) = crate::ax::best_named(&label, &here);
-        if named.is_empty() {
-            return None;
-        }
-        let i = if n < 0 { named.len() - 1 } else { (n - 1) as usize };
-        Some(match named.get(i) {
-            Some(e) => (say(e, &format!("number {} of {} labelled \u{201c}{label}\u{201d}, top to bottom", i + 1, named.len())), true),
-            None => (
-                format!("only {} controls are labelled \u{201c}{label}\u{201d} on screen; scroll to see more, or pick one of those.", named.len()),
+        let (_, label) = crate::ax::ordinal(target)?;
+        Some(match self.nth_named_element(target)? {
+            Ok((e, i, n)) => (say(&e, &format!("number {} of {n} labelled \u{201c}{label}\u{201d}, top to bottom", i + 1)), true),
+            Err(n) => (
+                format!("only {n} controls are labelled \u{201c}{label}\u{201d} on screen; scroll to see more, or pick one of those."),
                 false,
             ),
         })
