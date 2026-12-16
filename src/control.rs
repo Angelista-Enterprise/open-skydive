@@ -395,6 +395,7 @@ fn layout_free(keys: Vec<Key>) -> Vec<Key> {
 }
 
 /// US ANSI virtual key code for a character, and whether it needs Shift.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn ansi_keycode(c: char) -> Option<(u16, bool)> {
     const PLAIN: &[(char, u16)] = &[
         ('a', 0x00), ('s', 0x01), ('d', 0x02), ('f', 0x03), ('h', 0x04), ('g', 0x05),

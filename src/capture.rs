@@ -383,6 +383,7 @@ impl LiveFeed {
 
     /// When the screen is static no new frames arrive; re-stamp the latest
     /// frame so "frame newer than X" waits still return promptly.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn refresh_latest_timestamp(&self) {
         let mut b = self.buffers.lock();
         if let Some(last) = b.recent.back().cloned() {
