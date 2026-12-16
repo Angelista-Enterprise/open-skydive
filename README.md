@@ -166,6 +166,7 @@ What a call does on each step:
 - **Aim check:** on a screen with no names to check against (such as a chess board), the model's aim is checked once first.
 - **Advisor:** a stronger model is asked when the call is stuck.
 - **Decision model (optional):** with a [TypeSafe Jev](https://docs.typesafe.ai/introduction) key, unsure clicks are settled in about 0.1 s. Jev picks the element meant, or finds the target on the screenshot when nothing there can be read. It also checks the screen before an unconfirmed `done`.
+- **Keeps your mouse:** a button or link that the click check confirms is pressed through Accessibility, so the pointer doesn't move (about 2 ms). Anything else, such as a text field, a canvas, a double or right click, or a second click on the same element, uses the pointer. Turn it off in Settings › Behavior.
 - **Stays awake:** the Mac doesn't sleep while it works. An opt-in switch keeps it working with the lid closed.
 - **Instant commands:** short phrases run at once, with no model call: "scroll down" (or "a little", "a page", "3 times"), "page up", "next tab", "previous tab", "zoom in", "undo", and in a browser "go back", "reload", "new tab", "find" and "scroll to the top". After one, "again", "more" and "a little more" repeat it for 15 s. Anything longer, such as "scroll down to the comments", goes to the model. They don't run during a live call, where the model is already acting.
 - **Lessons:** past mistakes go into the next call's prompt.

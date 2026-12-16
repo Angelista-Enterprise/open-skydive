@@ -81,6 +81,10 @@ pub struct Agent {
     rx: Receiver<AgentCmd>,
     history: Vec<Message>,
     pending: Vec<String>,
+    /// The element last pressed through Accessibility, and when: a second
+    /// click on it soon after means the press didn't take, so it gets a
+    /// real pointer click.
+    last_press: Option<(ax::Element, Instant)>,
     /// The last instant command and when it ran (for "again").
     last_instant: Option<(Instant, crate::instant::Cmd)>,
     transcript: Transcript,
@@ -207,6 +211,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 rx,
                 history: Vec::new(),
                 pending: Vec::new(),
+                last_press: None,
                 last_instant: None,
                 transcript: Transcript::new(save),
                 ctl: None,
@@ -1496,6 +1501,40 @@ impl Agent {
                     },
                 };
                 self.refused_click = None;
+                if board.is_none() && *clicks == 1 && button_from(button) == enigo::Button::Left {
+                    let known = match &check {
+                        ax::Check::Hit(e) | ax::Check::Moved { to: e, .. } => Some(e),
+                        _ => None,
+                    };
+                    let again = known.is_some_and(|e| {
+                        self.last_press.as_ref().is_some_and(|(p, at)| {
+                            at.elapsed() < Duration::from_secs(20) && ax::same_frame(p.frame, e.frame)
+                        })
+                    });
+                    if again {
+                        log::info!("click: {} was pressed a moment ago; using the pointer this time", known.map(|e| e.describe()).unwrap_or_default());
+                        self.last_press = None;
+                    }
+                    if let Some(e) = known.filter(|_| !again)
+                        && self.shared.config.read().behavior.background_clicks
+                    {
+                        let t = Instant::now();
+                        match ax::press(e) {
+                            Ok(()) => {
+                                log::info!(
+                                    "click: pressed {} through Accessibility in {} ms, pointer not moved",
+                                    e.describe(),
+                                    t.elapsed().as_millis()
+                                );
+                                self.ripple(sx, sy);
+                                self.shared.agent_acted.store(true, Ordering::SeqCst);
+                                self.last_press = Some((e.clone(), Instant::now()));
+                                return ok(&format!("{said} (pressed without moving the pointer)"));
+                            }
+                            Err(why) => log::info!("click: background press of {} skipped ({why}); using the pointer", e.describe()),
+                        }
+                    }
+                }
                 self.clear_way(sx, sy);
                 self.ripple(sx, sy);
                 self.ctl_mut()?.click(sx, sy, button_from(button), *clicks)?;

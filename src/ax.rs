@@ -67,6 +67,23 @@ pub fn actionable(role: &str) -> bool {
     ACTIONABLE.contains(&role)
 }
 
+/// Roles whose click is a plain press, safe to do through AXPress. Not
+/// fields (they need the caret where the click is), cells, rows, sliders
+/// or combo boxes (where the click lands matters).
+const PRESSABLE: &[&str] = &[
+    "AXButton", "AXLink", "AXMenuItem", "AXMenuBarItem", "AXMenuButton", "AXCheckBox", "AXRadioButton",
+    "AXPopUpButton", "AXTab", "AXDisclosureTriangle", "AXSwitch", "AXToggle",
+];
+
+pub fn pressable(role: &str) -> bool {
+    PRESSABLE.contains(&role)
+}
+
+/// Whether two frames are the same element's (a point or two apart).
+pub fn same_frame(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+    (a.0 - b.0).abs() <= 2.0 && (a.1 - b.1).abs() <= 2.0 && (a.2 - b.2).abs() <= 2.0 && (a.3 - b.3).abs() <= 2.0
+}
+
 /// Something a click can be meant for: a control, or a small piece of text
 /// or image (a label, an icon). Not a page, window or section, whose name
 /// (a page title) says nothing about where the click went.
@@ -310,7 +327,7 @@ pub fn typed(focused: Option<(Element, Option<String>, bool)>, text: &str) -> Ty
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{board_labels, controls_near, element_at, focused, labelled_near, named_on_screen, screen_key, trusted};
+pub use mac::{board_labels, controls_near, element_at, focused, labelled_near, named_on_screen, press, screen_key, trusted};
 
 /// Two named things on screen to check the model's aim against: short,
 /// unique labels, on the display, not the target itself; the nearest to
@@ -424,6 +441,13 @@ pub fn trusted() -> bool {
     false
 }
 #[cfg(not(target_os = "macos"))]
+pub fn press(e: &Element) -> Result<(), &'static str> {
+    if !pressable(&e.role) {
+        return Err("not a button or link");
+    }
+    Err("not supported on this platform")
+}
+#[cfg(not(target_os = "macos"))]
 pub fn named_on_screen() -> Vec<Element> {
     Vec::new()
 }
@@ -471,6 +495,8 @@ mod mac {
         fn AXUIElementSetAttributeValue(e: CFTypeRef, attr: CFTypeRef, v: CFTypeRef) -> i32;
         fn AXUIElementGetPid(e: CFTypeRef, pid: *mut i32) -> i32;
         fn AXUIElementSetMessagingTimeout(e: CFTypeRef, secs: f32) -> i32;
+        fn AXUIElementPerformAction(e: CFTypeRef, action: CFTypeRef) -> i32;
+        fn AXUIElementCopyActionNames(e: CFTypeRef, out: *mut CFTypeRef) -> i32;
         fn AXValueGetValue(v: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
     }
 
@@ -651,6 +677,52 @@ mod mac {
         Some(h)
     }
 
+    fn actions(e: CFTypeRef) -> Vec<String> {
+        let mut out: CFTypeRef = std::ptr::null();
+        if unsafe { AXUIElementCopyActionNames(e, &mut out) } != 0 || out.is_null() {
+            return Vec::new();
+        }
+        let list = Owned(out);
+        if unsafe { CFGetTypeID(list.0) != CFArrayGetTypeID() } {
+            return Vec::new();
+        }
+        let n = unsafe { CFArrayGetCount(list.0) }.min(32);
+        (0..n).filter_map(|i| string_of(unsafe { CFArrayGetValueAtIndex(list.0, i) })).collect()
+    }
+
+    /// Press `target` (an element a click check confirmed) through
+    /// Accessibility, without moving the pointer. Looks it up again at its
+    /// centre and presses only the element with the same role and frame.
+    pub fn press(target: &Element) -> Result<(), &'static str> {
+        if !super::pressable(&target.role) {
+            return Err("not a button or link");
+        }
+        let (cx, cy) = target.center();
+        let h = hit(cx, cy).ok_or("nothing there")?;
+        let mut cur = retained(h.0);
+        for _ in 0..5 {
+            let role = attr_string(cur.0, "AXRole").unwrap_or_default();
+            if role == target.role {
+                if !frame(cur.0).is_some_and(|f| super::same_frame(f, target.frame)) {
+                    return Err("a different element is there now");
+                }
+                if !actions(cur.0).iter().any(|a| a == "AXPress") {
+                    return Err("it has no press action");
+                }
+                let name = cfstr("AXPress");
+                return match unsafe { AXUIElementPerformAction(cur.0, name.0) } {
+                    0 => Ok(()),
+                    _ => Err("the press was refused"),
+                };
+            }
+            match attr(cur.0, "AXParent") {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        Err("the element wasn't found again")
+    }
+
     /// The clickable thing at (x, y) in screen points: the button, link or
     /// field containing the deepest element there, or that element.
     pub fn element_at(x: f64, y: f64) -> Option<Element> {
@@ -802,6 +874,20 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn only_plain_presses_go_through_accessibility() {
+        for r in ["AXButton", "AXLink", "AXCheckBox", "AXTab", "AXMenuItem"] {
+            assert!(pressable(r), "{r}");
+        }
+        // Where the click lands matters for these: keep the pointer.
+        for r in ["AXTextField", "AXTextArea", "AXSearchField", "AXCell", "AXRow", "AXSlider", "AXComboBox", "AXFound", ""] {
+            assert!(!pressable(r), "{r}");
+        }
+        assert!(same_frame((10.0, 10.0, 80.0, 24.0), (11.0, 9.0, 80.0, 25.0)));
+        assert!(!same_frame((10.0, 10.0, 80.0, 24.0), (10.0, 40.0, 80.0, 24.0)));
+    }
 
     fn el(role: &str, label: &str, x: f64, y: f64, w: f64, h: f64) -> Element {
         Element { role: role.into(), label: label.into(), frame: (x, y, w, h) }

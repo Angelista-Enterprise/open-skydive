@@ -589,6 +589,12 @@ impl SettingsPage {
                 ui.checkbox(&mut b.stay_awake, "Keep the Mac awake while it works")
                     .on_hover_text("Holds off sleep during a task or live call, and for a minute after.");
             });
+            row(ui, pal, "", |ui| {
+                ui.checkbox(&mut b.background_clicks, "Click without moving the mouse").on_hover_text(
+                    "Presses a confirmed button or link through Accessibility, so your pointer stays put. \
+                     Anything else is still clicked with the pointer.",
+                );
+            });
             let lid = self.lid.clone();
             let mut st = lid.lock();
             row(ui, pal, "Lid closed", |ui| {

@@ -349,6 +349,10 @@ pub struct BehaviorConfig {
     pub compact: bool,
     /// Keep the Mac from sleeping while a task or live call runs.
     pub stay_awake: bool,
+    /// Press a confirmed button or link through Accessibility instead of
+    /// moving the pointer, so the user keeps the mouse. Falls back to a
+    /// pointer click when the element can't be pressed.
+    pub background_clicks: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -362,6 +366,7 @@ impl Default for BehaviorConfig {
             open_chat_on_launch: true,
             compact: true,
             stay_awake: true,
+            background_clicks: true,
         }
     }
 }
