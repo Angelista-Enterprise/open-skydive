@@ -382,8 +382,8 @@ pub fn settle(
         log::info!("decider: not moving {target:?} that far: keeping the rules' answer");
         return check;
     }
-    if overrides_refusal(&check, &decided) {
-        log::info!("decider: \"where it aimed\" can't undo a refusal: keeping it");
+    if aim_overrides(&check, &decided) {
+        log::info!("decider: \"where it aimed\" is on another named control: keeping the rules' answer {check:?}");
         return check;
     }
     decided
@@ -394,8 +394,23 @@ pub fn settle(
 /// point was on Gmail's "More labels", the rules refused, Jev said "click
 /// where it aimed", and "More labels" was clicked. A decider may move a
 /// refused click onto the right element, never let it through as aimed.
-pub fn overrides_refusal(rules: &Check, decided: &Check) -> bool {
-    matches!(rules, Check::Wrong { .. }) && matches!(decided, Check::Unknown)
+///
+/// The same holds when the rules moved the click onto the element named
+/// like the target and the aim was on another named control. From a live
+/// call: "View job" aimed on LinkedIn's top bar ("Messaging"), the rules
+/// moved it onto the "View job" text 140 pt lower, Jev said "where it
+/// aimed" (0.87), and the click hit the top bar. As in freefall, a raw
+/// point only wins near nothing that is known; an unnamed spot (an icon
+/// with no label) can still be clicked as aimed.
+pub fn aim_overrides(rules: &Check, decided: &Check) -> bool {
+    if !matches!(decided, Check::Unknown) {
+        return false;
+    }
+    match rules {
+        Check::Wrong { .. } => true,
+        Check::Moved { from: Some(f), .. } => crate::ax::actionable(&f.role) && !f.label.trim().is_empty(),
+        _ => false,
+    }
 }
 
 /// Side of the zoomed-in look at a found box (pixels of the screenshot;
@@ -713,11 +728,28 @@ mod tests {
         let labels = el("AXButton", "More labels", 100.0, 390.0, 60.0, 24.0);
         let heart = el("AXFound", "Like", 60.0, 370.0, 30.0, 30.0);
         let wrong = Check::Wrong { under: labels };
-        assert!(overrides_refusal(&wrong, &Check::Unknown));
+        assert!(aim_overrides(&wrong, &Check::Unknown));
         // Moving it onto the right thing is fine.
-        assert!(!overrides_refusal(&wrong, &Check::Moved { to: heart, from: None }));
+        assert!(!aim_overrides(&wrong, &Check::Moved { to: heart, from: None }));
         // An unknown spot clicked as aimed is fine too.
-        assert!(!overrides_refusal(&Check::Unknown, &Check::Unknown));
+        assert!(!aim_overrides(&Check::Unknown, &Check::Unknown));
+    }
+
+    #[test]
+    fn where_it_aimed_never_beats_the_named_target_when_the_aim_is_on_another_control() {
+        // The live call: aimed on "Messaging", "View job" found 140 pt lower.
+        let messaging = el("AXButton", "Messaging, 0 new notifications", 880.0, 120.0, 60.0, 40.0);
+        let view_job = el("AXStaticText", "View job", 860.0, 274.0, 58.0, 17.0);
+        let moved = Check::Moved { to: view_job.clone(), from: Some(messaging) };
+        assert!(aim_overrides(&moved, &Check::Unknown));
+        // Jev picking an element is still allowed.
+        assert!(!aim_overrides(&moved, &Check::Hit(view_job.clone())));
+        // Aimed at an unnamed icon, with a same-named text elsewhere: Jev may keep the aim.
+        let icon = el("AXImage", "", 60.0, 370.0, 30.0, 30.0);
+        let unnamed = Check::Moved { to: view_job.clone(), from: Some(icon) };
+        assert!(!aim_overrides(&unnamed, &Check::Unknown));
+        let nothing = Check::Moved { to: view_job, from: None };
+        assert!(!aim_overrides(&nothing, &Check::Unknown));
     }
 
     #[test]
