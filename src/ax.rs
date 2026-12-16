@@ -270,7 +270,35 @@ pub fn typed(focused: Option<(Element, Option<String>, bool)>, text: &str) -> Ty
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{element_at, focused, labelled_near, trusted};
+pub use mac::{element_at, focused, labelled_near, named_on_screen, screen_key, trusted};
+
+/// Two named things on screen to check the model's aim against: short,
+/// unique labels, on the display, not the target itself; the nearest to
+/// the aim first, the second at least 150 pt from the first so they pin
+/// both axes.
+pub fn pick_landmarks(found: &[Element], aim: (f64, f64), target: &str, display: (f64, f64)) -> Vec<Element> {
+    let tw = target_words(target);
+    let ok = |e: &&Element| {
+        let words = words(&e.label);
+        !words.is_empty()
+            && words.len() <= 4
+            && e.label.chars().count() <= 32
+            && e.frame.2 >= 8.0
+            && e.frame.3 >= 8.0
+            && on_display(e, display)
+            && (tw.is_empty() || score(&e.label, &tw) == 0)
+            && found.iter().filter(|o| o.label.eq_ignore_ascii_case(&e.label)).count() == 1
+    };
+    let mut c: Vec<&Element> = found.iter().filter(ok).collect();
+    let d = |e: &Element, p: (f64, f64)| {
+        let m = e.center();
+        (m.0 - p.0).hypot(m.1 - p.1)
+    };
+    c.sort_by(|a, b| d(a, aim).total_cmp(&d(b, aim)));
+    let Some(first) = c.first().copied() else { return Vec::new() };
+    let second = c.iter().skip(1).find(|e| d(e, first.center()) >= 150.0).copied();
+    std::iter::once(first).chain(second).cloned().collect()
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn element_at(_: f64, _: f64) -> Option<Element> {
@@ -287,6 +315,14 @@ pub fn focused() -> Option<(Element, Option<String>, bool)> {
 #[cfg(not(target_os = "macos"))]
 pub fn trusted() -> bool {
     false
+}
+#[cfg(not(target_os = "macos"))]
+pub fn named_on_screen() -> Vec<Element> {
+    Vec::new()
+}
+#[cfg(not(target_os = "macos"))]
+pub fn screen_key() -> Option<String> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -543,6 +579,43 @@ mod mac {
         out
     }
 
+    /// Labelled texts and controls in the front window (for aim checks).
+    pub fn named_on_screen() -> Vec<Element> {
+        let Some(win) = front_window() else { return Vec::new() };
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let mut out = Vec::new();
+        let mut stack = vec![retained(win.0)];
+        let mut seen = 0;
+        while let Some(e) = stack.pop() {
+            seen += 1;
+            if seen > 6000 || Instant::now() > deadline || out.len() > 300 {
+                break;
+            }
+            let role = attr_string(e.0, "AXRole").unwrap_or_default();
+            if (actionable(&role) || role == "AXStaticText")
+                && let Some(frame) = frame(e.0)
+            {
+                let l = label(e.0, &role);
+                if !l.trim().is_empty() {
+                    out.push(Element { role, label: l.trim().to_string(), frame });
+                }
+            }
+            stack.extend(children(e.0));
+        }
+        out
+    }
+
+    /// Which screen this is: the front app and its window's title. The
+    /// model's aim, once checked, holds until this changes.
+    pub fn screen_key() -> Option<String> {
+        let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
+        let app = attr(sys.0, "AXFocusedApplication")?;
+        let name = attr_string(app.0, "AXTitle").unwrap_or_default();
+        let win = attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"));
+        let title = win.and_then(|w| attr_string(w.0, "AXTitle")).unwrap_or_default();
+        Some(format!("{name} | {title}"))
+    }
+
     fn front_window() -> Option<Owned> {
         let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
         let app = attr(sys.0, "AXFocusedApplication")?;
@@ -698,6 +771,29 @@ mod tests {
         // Plain text with a long sentence still isn't a control.
         let para = el("AXStaticText", "see more, of the best rapid games played this week on the site", 0.0, 0.0, 400.0, 20.0);
         assert_eq!(label_score(&para.role, &para.label, &target_words("more")), 0);
+    }
+
+    #[test]
+    fn landmarks_are_short_unique_and_spread() {
+        let display = (1470.0, 956.0);
+        let found = vec![
+            el("AXStaticText", "Chess benchmark", 40.0, 18.0, 230.0, 32.0),
+            el("AXStaticText", "Moves", 660.0, 170.0, 60.0, 20.0),
+            el("AXStaticText", "Your move (white)", 660.0, 80.0, 190.0, 26.0),
+            el("AXStaticText", "clicks: 0  moves: 0  wasted clicks: 0 and a lot more words here", 660.0, 120.0, 400.0, 16.0),
+            el("AXButton", "Play", 300.0, 20.0, 50.0, 20.0),
+            el("AXButton", "Play", 300.0, 700.0, 50.0, 20.0),
+            el("AXButton", "e4", 328.0, 296.0, 72.0, 72.0),
+            el("AXStaticText", "Far away", 3000.0, 20.0, 50.0, 20.0),
+        ];
+        let l = pick_landmarks(&found, (680.0, 100.0), "e4", display);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0].label, "Your move (white)", "nearest first");
+        assert!(l[1].label == "Chess benchmark", "far enough from the first to pin both axes: {:?}", l[1]);
+        // Not the target, not duplicated names, not long text, not off screen.
+        let l = pick_landmarks(&found, (330.0, 300.0), "e4", display);
+        assert!(l.iter().all(|e| e.label != "e4" && e.label != "Play" && !e.label.starts_with("clicks") && e.label != "Far away"));
+        assert!(pick_landmarks(&[], (0.0, 0.0), "x", display).is_empty());
     }
 
     #[test]
