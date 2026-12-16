@@ -1,30 +1,64 @@
-//! An optional fast decision model (TypeSafe's Jev) for the one choice a
-//! click can't make by name alone: when the model's point and the name it
-//! gives disagree, which element on screen did it mean, or none of them?
+//! An optional fast decision model (TypeSafe's Jev) for the choices the
+//! name rules can't make:
 //!
-//! Jev answers a typed question with calibrated probabilities in about a
-//! tenth of a second, so it can sit in the click path. Its answer is used
-//! only when it is sure; otherwise the name rules in `ax::decide` stand.
-//! Off unless `[decider]` is in the config with a key.
+//! - which element a click means when the model's point and the name it
+//!   gives disagree (or none of them: click where it aimed);
+//! - where the target is on the screenshot, when nothing there can be read
+//!   (icons, canvases, unnamed buttons);
+//! - whether the screen shows the task done, before an unconfirmed `done`.
+//!
+//! Jev answers typed questions with calibrated probabilities in about a
+//! tenth of a second. Its answers are used only when it is sure; otherwise
+//! the rules stand. Off unless `[decider]` is in the config with a key.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use serde_json::{Value, json};
 
-use crate::ax::Element;
+use crate::ax::{Check, Element};
 use crate::config::DeciderConfig;
 
 /// The most elements offered in one question.
 pub const MAX_OPTIONS: usize = 12;
+/// How sure Jev must be that the target is on the screenshot to use its box.
+pub const SEEN: f64 = 0.7;
+/// How sure it must be of the box itself.
+pub const BOX_SURE: f64 = 0.5;
+/// A box this big (fraction of the screenshot, either way) is not a control.
+pub const BOX_MAX: f64 = 0.4;
+/// A `done` passes at this probability that the screen shows it done...
+pub const DONE_YES: f64 = 0.8;
+/// ...and is held back at this or below.
+pub const DONE_NO: f64 = 0.3;
 
-/// What the decider picked.
+/// What the decider picked among the offered elements.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pick {
     /// Click where the model aimed: none of the elements is the target.
     Aim,
     /// This one of the offered elements.
     Element(usize),
+}
+
+/// What to do with the click.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Decision {
+    Pick(Pick),
+    /// Found on the screenshot: (left, top, right, bottom) as fractions of
+    /// its width and height.
+    Found((f64, f64, f64, f64)),
+}
+
+/// Everything one response said.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Answer {
+    pub pick: Option<(Pick, f64)>,
+    /// Probability the target is on the screenshot.
+    pub visible: Option<f64>,
+    /// Its box and how sure.
+    pub found: Option<((f64, f64, f64, f64), f64)>,
 }
 
 /// The elements to offer: named controls near the aim and the ones named
@@ -48,8 +82,7 @@ pub fn options(all: Vec<Element>, aim: (f64, f64), target: &str, display: (f64, 
 /// Whether a check is one the decider should settle: the click would go
 /// somewhere other than the aim, or onto something not named like the
 /// target, or nothing there could be read.
-pub fn unsure(check: &crate::ax::Check, aim: (f64, f64)) -> bool {
-    use crate::ax::Check;
+pub fn unsure(check: &Check, aim: (f64, f64)) -> bool {
     match check {
         Check::Hit(_) => false,
         Check::Moved { to, .. } => !to.contains(aim),
@@ -57,17 +90,27 @@ pub fn unsure(check: &crate::ax::Check, aim: (f64, f64)) -> bool {
     }
 }
 
-/// The check a pick makes.
-pub fn as_check(pick: &Pick, options: &[Element], aim: (f64, f64), under: Option<Element>) -> crate::ax::Check {
-    use crate::ax::Check;
-    match pick {
+/// The check a decision makes. `display` maps screenshot fractions to
+/// screen points (the screenshot is the whole main display).
+pub fn as_check(
+    d: &Decision,
+    options: &[Element],
+    aim: (f64, f64),
+    under: Option<Element>,
+    target: &str,
+    display: (f64, f64),
+) -> Check {
+    let e = match d {
         // Click where the model aimed, unconfirmed.
-        Pick::Aim => Check::Unknown,
-        Pick::Element(i) => {
-            let e = options[*i].clone();
-            if e.contains(aim) { Check::Hit(e) } else { Check::Moved { to: e, from: under } }
-        }
-    }
+        Decision::Pick(Pick::Aim) => return Check::Unknown,
+        Decision::Pick(Pick::Element(i)) => options[*i].clone(),
+        Decision::Found((l, t, r, b)) => Element {
+            role: "AXFound".into(),
+            label: target.to_string(),
+            frame: (l * display.0, t * display.1, (r - l) * display.0, (b - t) * display.1),
+        },
+    };
+    if e.contains(aim) { Check::Hit(e) } else { Check::Moved { to: e, from: under } }
 }
 
 /// How an element reads in a question: kind, name, place, distance.
@@ -83,57 +126,143 @@ fn describe(e: &Element, aim: (f64, f64)) -> String {
     }
 }
 
-/// The request body: the user's words, the click, and one Choice over the
-/// elements (keys `e0`.., plus `aim` for "none of them").
-pub fn body(model: &str, request: &str, target: &str, aim: (f64, f64), under: Option<&Element>, options: &[Element]) -> Value {
-    let mut criteria = serde_json::Map::new();
-    criteria.insert(
-        "aim".into(),
-        json!("None of the listed elements is what the click is for: click exactly the aimed point."),
-    );
-    for (i, e) in options.iter().take(MAX_OPTIONS).enumerate() {
-        criteria.insert(format!("e{i}"), json!(describe(e, aim)));
-    }
-    json!({
-        "model": model,
-        "state": {
-            "user_request": request,
-            "click_target": target,
-            "aimed_point": [aim.0.round(), aim.1.round()],
-            "under_aimed_point": under.map(|e| describe(e, aim)).unwrap_or_else(|| "nothing known".into()),
-            "note": "Screen points, origin top-left. A computer-use agent aimed a click at the point \
-                     and named its target. Skip links and keyboard helpers are not visible on screen. \
-                     Close, delete and leave buttons are often many with the same name: only the one \
-                     right where the agent aimed is meant.",
-        },
-        "questions": {
-            "target": {
+/// A new reference for an image in a request.
+fn image_ref() -> String {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("screen-{n:x}")
+}
+
+fn asset(jpeg: &[u8]) -> Value {
+    json!({"type": "image", "format": "jpg", "data_base64": base64::engine::general_purpose::STANDARD.encode(jpeg)})
+}
+
+/// The request for one click: a Choice over the elements (keys `e0`..,
+/// plus `aim` for "none of them") when there are any, and with a
+/// screenshot, whether the target is on it and its box.
+pub fn body(
+    model: &str,
+    request: &str,
+    target: &str,
+    aim: (f64, f64),
+    under: Option<&Element>,
+    options: &[Element],
+    screen: Option<(&str, &[u8])>,
+) -> Value {
+    let mut state = json!({
+        "user_request": request,
+        "click_target": target,
+        "aimed_point": [aim.0.round(), aim.1.round()],
+        "under_aimed_point": under.map(|e| describe(e, aim)).unwrap_or_else(|| "nothing known".into()),
+        "note": "Screen points, origin top-left. A computer-use agent aimed a click at the point \
+                 and named its target. Skip links and keyboard helpers are not visible on screen. \
+                 Close, delete and leave buttons are often many with the same name: only the one \
+                 right where the agent aimed is meant.",
+    });
+    let mut questions = serde_json::Map::new();
+    if !options.is_empty() {
+        let mut criteria = serde_json::Map::new();
+        criteria.insert(
+            "aim".into(),
+            json!("None of the listed elements is what the click is for: click exactly the aimed point."),
+        );
+        for (i, e) in options.iter().take(MAX_OPTIONS).enumerate() {
+            criteria.insert(format!("e{i}"), json!(describe(e, aim)));
+        }
+        questions.insert(
+            "target".into(),
+            json!({
                 "type": "choice",
                 "instructions": "Which element is the one the agent means to click, given the user's request \
                                  and the name it gave? Prefer the element under or nearest the aimed point \
                                  when it fits the name and the request.",
                 "criteria": criteria,
-            }
-        }
-    })
+            }),
+        );
+    }
+    let mut assets = serde_json::Map::new();
+    if let Some((r, jpeg)) = screen {
+        state["screen"] = json!(r);
+        assets.insert(r.to_string(), asset(jpeg));
+        questions.insert(
+            "visible".into(),
+            json!({
+                "type": "noul",
+                "instructions": format!("Is the control the agent means by \u{201c}{target}\u{201d} visible on the screenshot `screen`?"),
+            }),
+        );
+        questions.insert(
+            "where".into(),
+            json!({
+                "type": "box",
+                "instructions": format!(
+                    "The control the agent means to click, named \u{201c}{target}\u{201d}, in `screen`: \
+                     the clickable thing itself (button, icon, link, field), not a heading or the page."
+                ),
+            }),
+        );
+    }
+    let mut b = json!({"model": model, "state": state, "questions": questions});
+    if !assets.is_empty() {
+        b["assets"] = Value::Object(assets);
+    }
+    b
 }
 
-/// The pick and its confidence from a response.
-pub fn parse(v: &Value, options: usize) -> Option<(Pick, f64)> {
-    let a = v.get("answers")?.get("target")?;
-    let choice = a.get("choice")?.as_str()?;
-    let conf = a.get("confidence")?.as_f64()?;
-    let pick = match choice {
-        "aim" => Pick::Aim,
-        k => {
-            let i: usize = k.strip_prefix('e')?.parse().ok()?;
-            if i >= options.min(MAX_OPTIONS) {
-                return None;
+/// Read every answer a click request got.
+pub fn parse(v: &Value, options: usize) -> Answer {
+    let Some(a) = v.get("answers") else { return Answer::default() };
+    let pick = a.get("target").and_then(|t| {
+        let choice = t.get("choice")?.as_str()?;
+        let conf = t.get("confidence")?.as_f64()?;
+        let pick = match choice {
+            "aim" => Pick::Aim,
+            k => {
+                let i: usize = k.strip_prefix('e')?.parse().ok()?;
+                if i >= options.min(MAX_OPTIONS) {
+                    return None;
+                }
+                Pick::Element(i)
             }
-            Pick::Element(i)
-        }
-    };
-    Some((pick, conf))
+        };
+        Some((pick, conf))
+    });
+    let visible = a.get("visible").and_then(|n| n.get("noul")?.as_f64());
+    let found = a.get("where").and_then(|w| {
+        let b = w.get("box")?;
+        let edge = |k: &str| b.get(k).and_then(|x| x.as_f64());
+        let r = (edge("left")?, edge("top")?, edge("right")?, edge("bottom")?);
+        Some((r, w.get("confidence")?.as_f64()?))
+    });
+    Answer { pick, visible, found }
+}
+
+/// One decision from the answers: a sure pick of an element first, then a
+/// sure box on the screenshot (a sane one: inside it, control-sized), then
+/// a sure "where it aimed". None: keep the rules' answer.
+pub fn combine(a: &Answer, min_confidence: f64) -> Option<Decision> {
+    if let Some((Pick::Element(i), c)) = &a.pick
+        && *c >= min_confidence
+    {
+        return Some(Decision::Pick(Pick::Element(*i)));
+    }
+    if let (Some(seen), Some(((l, t, r, b), c))) = (a.visible, a.found)
+        && seen >= SEEN
+        && c >= BOX_SURE
+        && (0.0..=1.0).contains(&l)
+        && (0.0..=1.0).contains(&t)
+        && r > l
+        && b > t
+        && r <= 1.0
+        && b <= 1.0
+        && r - l <= BOX_MAX
+        && b - t <= BOX_MAX
+    {
+        return Some(Decision::Found((l, t, r, b)));
+    }
+    match &a.pick {
+        Some((Pick::Aim, c)) if *c >= min_confidence => Some(Decision::Pick(Pick::Aim)),
+        _ => None,
+    }
 }
 
 fn client(timeout: Duration) -> &'static reqwest::blocking::Client {
@@ -147,8 +276,31 @@ fn client(timeout: Duration) -> &'static reqwest::blocking::Client {
     })
 }
 
-/// Ask the decider. None when it isn't set up, fails, is slow, or isn't
-/// sure enough (below `min_confidence`): the caller keeps its own answer.
+/// Send a request; None (logged) on any failure.
+fn ask(cfg: &DeciderConfig, body: &Value) -> Option<Value> {
+    let key = cfg.api_key()?;
+    let t = Instant::now();
+    let url = format!("{}{}", cfg.base_url.trim_end_matches('/'), cfg.path);
+    let res = client(Duration::from_millis(cfg.timeout_ms))
+        .post(url)
+        .timeout(Duration::from_millis(cfg.timeout_ms))
+        .bearer_auth(key)
+        .json(body)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json::<Value>());
+    match res {
+        Ok(v) => Some(v),
+        Err(e) => {
+            log::warn!("decider: no answer in {:?}: {e}", t.elapsed());
+            None
+        }
+    }
+}
+
+/// Ask where a click goes. `screen`: the newest screenshot, sent only
+/// when nothing at the point could be read. None when the decider isn't
+/// set up, fails, is slow, or isn't sure: the caller keeps its answer.
 pub fn choose(
     cfg: &DeciderConfig,
     request: &str,
@@ -156,36 +308,72 @@ pub fn choose(
     aim: (f64, f64),
     under: Option<&Element>,
     options: &[Element],
-) -> Option<Pick> {
-    let key = cfg.api_key()?;
+    screen: Option<&[u8]>,
+) -> Option<Decision> {
+    if options.is_empty() && screen.is_none() {
+        return None;
+    }
     let t = Instant::now();
-    let url = format!("{}{}", cfg.base_url.trim_end_matches('/'), cfg.path);
-    let res = client(Duration::from_millis(cfg.timeout_ms))
-        .post(url)
-        .bearer_auth(key)
-        .json(&body(&cfg.model, request, target, aim, under, options))
-        .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.json::<Value>());
-    let v = match res {
-        Ok(v) => v,
-        Err(e) => {
-            log::warn!("decider: no answer in {:?}: {e}", t.elapsed());
-            return None;
+    let r = image_ref();
+    let v = ask(cfg, &body(&cfg.model, request, target, aim, under, options, screen.map(|j| (r.as_str(), j))))?;
+    let a = parse(&v, options.len());
+    let d = combine(&a, cfg.min_confidence);
+    log::info!("decider: {target:?}: {a:?} -> {d:?} in {:?}", t.elapsed());
+    d
+}
+
+/// The request asking whether the screenshot shows the task done.
+pub fn done_body(model: &str, request: &str, summary: &str, r: &str, jpeg: &[u8]) -> Value {
+    json!({
+        "model": model,
+        "state": {
+            "user_request": request,
+            "agent_says": summary,
+            "screen": r,
+        },
+        "assets": { r: asset(jpeg) },
+        "questions": {
+            "done": {
+                "type": "noul",
+                "instructions": "Does the screenshot `screen` show that what the user asked for has really \
+                                 happened (for example: the button shows it was pressed, the message shows \
+                                 as sent, the page that was asked for is open)?",
+                "criteria": {
+                    "true": "The screen shows the result the user asked for.",
+                    "false": "The screen doesn't show it: not done yet, done wrong, or still loading."
+                }
+            }
         }
-    };
-    let (pick, conf) = parse(&v, options.len())?;
-    let what = match &pick {
-        Pick::Aim => "the aimed point".to_string(),
-        Pick::Element(i) => describe(&options[*i], aim),
-    };
-    let used = conf >= cfg.min_confidence;
-    log::info!(
-        "decider: {target:?} -> {what} (confidence {conf:.2}{}) in {:?}",
-        if used { "" } else { ", not sure enough: ignored" },
-        t.elapsed()
-    );
-    used.then_some(pick)
+    })
+}
+
+/// Probability that the screen shows the task done. None without a decider
+/// or an answer.
+pub fn finished(cfg: &DeciderConfig, request: &str, summary: &str, jpeg: &[u8]) -> Option<f64> {
+    let t = Instant::now();
+    let v = ask(cfg, &done_body(&cfg.model, request, summary, &image_ref(), jpeg))?;
+    let p = v.get("answers")?.get("done")?.get("noul")?.as_f64()?;
+    log::info!("decider: done {summary:?}: {p:.2} in {:?}", t.elapsed());
+    Some(p)
+}
+
+/// What to do with a `done` from the probability the screen shows it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DoneCall {
+    /// The screen shows it: let it through without holding.
+    Pass,
+    /// The screen doesn't: hold it back.
+    Hold,
+    /// Not sure: the rules decide.
+    Rules,
+}
+
+pub fn done_call(p: Option<f64>) -> DoneCall {
+    match p {
+        Some(p) if p >= DONE_YES => DoneCall::Pass,
+        Some(p) if p <= DONE_NO => DoneCall::Hold,
+        _ => DoneCall::Rules,
+    }
 }
 
 #[cfg(test)]
@@ -200,7 +388,7 @@ mod tests {
     fn the_question_lists_every_element_and_none() {
         let field = el("AXTextField", "I'm looking for…", 213.0, 128.0, 280.0, 34.0);
         let skip = el("AXButton", "Skip to search", 164.0, 127.0, 140.0, 32.0);
-        let b = body("jev-latest", "search for data analyst jobs", "Search", (373.0, 143.0), Some(&field), &[field.clone(), skip]);
+        let b = body("jev-latest", "search for data analyst jobs", "Search", (373.0, 143.0), Some(&field), &[field.clone(), skip], None);
         assert_eq!(b["model"], "jev-latest");
         assert_eq!(b["state"]["click_target"], "Search");
         assert_eq!(b["state"]["user_request"], "search for data analyst jobs");
@@ -209,25 +397,66 @@ mod tests {
         assert!(c["e0"].as_str().unwrap().contains("right under the aimed point"));
         assert!(c["e1"].as_str().unwrap().contains("Skip to search"));
         assert_eq!(b["questions"]["target"]["type"], "choice");
+        // No screenshot: no image questions, no assets.
+        assert!(b["questions"].get("where").is_none());
+        assert!(b.get("assets").is_none());
+    }
+
+    #[test]
+    fn a_screenshot_adds_where_and_whether() {
+        let b = body("jev", "like the post", "Like", (447.0, 443.0), None, &[], Some(("screen-1", b"\xff\xd8jpeg")));
+        assert!(b["questions"].get("target").is_none(), "no elements: no choice");
+        assert_eq!(b["questions"]["visible"]["type"], "noul");
+        assert_eq!(b["questions"]["where"]["type"], "box");
+        assert!(b["questions"]["where"]["instructions"].as_str().unwrap().contains("`screen`"));
+        assert_eq!(b["state"]["screen"], "screen-1");
+        let a = &b["assets"]["screen-1"];
+        assert_eq!(a["format"], "jpg");
+        assert_eq!(a["data_base64"], "/9hqcGVn");
     }
 
     #[test]
     fn at_most_twelve_elements_are_offered() {
         let many: Vec<_> = (0..20).map(|i| el("AXButton", &format!("b{i}"), i as f64 * 50.0, 0.0, 40.0, 20.0)).collect();
-        let b = body("jev", "", "x", (0.0, 0.0), None, &many);
+        let b = body("jev", "", "x", (0.0, 0.0), None, &many, None);
         assert_eq!(b["questions"]["target"]["criteria"].as_object().unwrap().len(), MAX_OPTIONS + 1);
     }
 
     #[test]
     fn answers_are_read_and_checked() {
         let ok = json!({"answers": {"target": {"type": "choice", "choice": "e1", "confidence": 0.91, "probabilities": {}}}});
-        assert_eq!(parse(&ok, 3), Some((Pick::Element(1), 0.91)));
+        assert_eq!(parse(&ok, 3).pick, Some((Pick::Element(1), 0.91)));
         let aim = json!({"answers": {"target": {"choice": "aim", "confidence": 0.8}}});
-        assert_eq!(parse(&aim, 3), Some((Pick::Aim, 0.8)));
+        assert_eq!(parse(&aim, 3).pick, Some((Pick::Aim, 0.8)));
         // A key that wasn't offered, or no answer, is no pick.
         let bad = json!({"answers": {"target": {"choice": "e7", "confidence": 0.99}}});
-        assert_eq!(parse(&bad, 3), None);
-        assert_eq!(parse(&json!({"error": "unauthorized"}), 3), None);
+        assert_eq!(parse(&bad, 3).pick, None);
+        assert_eq!(parse(&json!({"error": "unauthorized"}), 3), Answer::default());
+        let seen = json!({"answers": {
+            "visible": {"type": "noul", "noul": 0.93},
+            "where": {"type": "box", "box": {"top": 0.5, "bottom": 0.54, "left": 0.3, "right": 0.36}, "confidence": 0.7}
+        }});
+        let a = parse(&seen, 0);
+        assert_eq!(a.visible, Some(0.93));
+        assert_eq!(a.found, Some(((0.3, 0.5, 0.36, 0.54), 0.7)));
+    }
+
+    #[test]
+    fn sure_answers_win_and_unsure_ones_are_dropped() {
+        let bx = Some(((0.3, 0.5, 0.36, 0.54), 0.7));
+        // A sure pick comes first.
+        let a = Answer { pick: Some((Pick::Element(2), 0.9)), visible: Some(0.95), found: bx };
+        assert_eq!(combine(&a, 0.7), Some(Decision::Pick(Pick::Element(2))));
+        // Then a sure box.
+        let a = Answer { pick: Some((Pick::Element(2), 0.5)), visible: Some(0.95), found: bx };
+        assert_eq!(combine(&a, 0.7), Some(Decision::Found((0.3, 0.5, 0.36, 0.54))));
+        // Not seen, or an unsure box, or a page-sized box: no box.
+        assert_eq!(combine(&Answer { pick: None, visible: Some(0.4), found: bx }, 0.7), None);
+        assert_eq!(combine(&Answer { pick: None, visible: Some(0.9), found: Some(((0.3, 0.5, 0.36, 0.54), 0.2)) }, 0.7), None);
+        assert_eq!(combine(&Answer { pick: None, visible: Some(0.9), found: Some(((0.0, 0.0, 0.9, 0.9), 0.9)) }, 0.7), None);
+        // A sure "where it aimed" last.
+        let a = Answer { pick: Some((Pick::Aim, 0.8)), visible: None, found: None };
+        assert_eq!(combine(&a, 0.7), Some(Decision::Pick(Pick::Aim)));
     }
 
     #[test]
@@ -244,28 +473,60 @@ mod tests {
 
     #[test]
     fn only_unsure_clicks_are_asked_about() {
-        use crate::ax::Check;
         let close = el("AXButton", "Close", 1354.0, 39.0, 26.0, 26.0);
         assert!(!unsure(&Check::Hit(close.clone()), (1360.0, 50.0)));
         assert!(unsure(&Check::Moved { to: close.clone(), from: None }, (1427.0, 72.0)));
         assert!(!unsure(&Check::Moved { to: close.clone(), from: None }, (1360.0, 50.0)));
         assert!(unsure(&Check::Unknown, (0.0, 0.0)));
         assert!(unsure(&Check::Wrong { under: close.clone() }, (1360.0, 50.0)));
-        // A pick turns back into a check.
-        assert_eq!(as_check(&Pick::Aim, std::slice::from_ref(&close), (1427.0, 72.0), None), Check::Unknown);
-        assert_eq!(as_check(&Pick::Element(0), std::slice::from_ref(&close), (1360.0, 50.0), None), Check::Hit(close.clone()));
-        assert!(matches!(as_check(&Pick::Element(0), &[close], (1427.0, 72.0), None), Check::Moved { .. }));
+    }
+
+    #[test]
+    fn decisions_turn_back_into_checks() {
+        let close = el("AXButton", "Close", 1354.0, 39.0, 26.0, 26.0);
+        let d = (1470.0, 956.0);
+        let aim = Decision::Pick(Pick::Aim);
+        assert_eq!(as_check(&aim, std::slice::from_ref(&close), (1427.0, 72.0), None, "Close", d), Check::Unknown);
+        let first = Decision::Pick(Pick::Element(0));
+        assert_eq!(as_check(&first, std::slice::from_ref(&close), (1360.0, 50.0), None, "Close", d), Check::Hit(close.clone()));
+        assert!(matches!(as_check(&first, &[close], (1427.0, 72.0), None, "Close", d), Check::Moved { .. }));
+        // A box on the screenshot becomes screen points on the display.
+        let found = Decision::Found((0.3, 0.5, 0.36, 0.54));
+        match as_check(&found, &[], (100.0, 100.0), None, "Like", d) {
+            Check::Moved { to, .. } => {
+                assert_eq!(to.label, "Like");
+                let (cx, cy) = to.center();
+                assert!((cx - 0.33 * 1470.0).abs() < 0.5 && (cy - 0.52 * 956.0).abs() < 0.5, "{cx}, {cy}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The aim already inside the box: a hit.
+        assert!(matches!(as_check(&found, &[], (0.33 * 1470.0, 0.52 * 956.0), None, "Like", d), Check::Hit(_)));
+    }
+
+    #[test]
+    fn done_is_passed_held_or_left_to_the_rules() {
+        assert_eq!(done_call(Some(0.9)), DoneCall::Pass);
+        assert_eq!(done_call(Some(0.1)), DoneCall::Hold);
+        assert_eq!(done_call(Some(0.5)), DoneCall::Rules);
+        assert_eq!(done_call(None), DoneCall::Rules);
+        let b = done_body("jev", "like his latest post", "Liked the post", "screen-2", b"jpg");
+        assert_eq!(b["questions"]["done"]["type"], "noul");
+        assert_eq!(b["state"]["agent_says"], "Liked the post");
+        assert!(b["assets"].get("screen-2").is_some());
     }
 
     #[test]
     fn without_a_key_nothing_is_asked() {
         let cfg = DeciderConfig { api_key_env: "OPEN_SKYDIVE_TEST_NO_SUCH_KEY".into(), ..Default::default() };
-        assert_eq!(choose(&cfg, "", "Close", (0.0, 0.0), None, &[]), None);
+        let e = el("AXButton", "Close", 0.0, 0.0, 10.0, 10.0);
+        assert_eq!(choose(&cfg, "", "Close", (0.0, 0.0), None, &[e], Some(b"jpg")), None);
+        assert_eq!(finished(&cfg, "", "done", b"jpg"), None);
     }
 
     /// Real calls against Jev with the clicks that went wrong in real
     /// sessions. Needs TYPESAFE_API_KEY (or set JEV_BASE_URL, JEV_MODEL and
-    /// JEV_KEY_ENV for OpenRouter).
+    /// JEV_KEY_ENV for OpenRouter; images only go through TypeSafe's API).
     /// `cargo test --release jev_probe -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -326,10 +587,31 @@ mod tests {
         let mut right = 0;
         for (req, target, aim, under, opts, want) in &cases {
             let t = Instant::now();
-            let got = choose(&cfg, req, target, *aim, under.as_ref(), opts);
+            let got = choose(&cfg, req, target, *aim, under.as_ref(), opts, None);
             println!("{target:?}: got {got:?}, want {want:?}, {:?}", t.elapsed());
-            right += (got.as_ref() == Some(want)) as usize;
+            right += (got == Some(Decision::Pick(want.clone()))) as usize;
         }
         println!("jev_probe: {right}/{} right", cases.len());
+    }
+
+    /// Jev's box on a real screenshot: PROBE_FRAME=<jpeg> PROBE_TARGET=Like
+    /// [PROBE_SPOT=x,y as fractions, to score it]
+    /// `cargo test --release jev_box_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn jev_box_probe() {
+        let cfg = DeciderConfig { min_confidence: 0.0, ..Default::default() };
+        let jpeg = std::fs::read(std::env::var("PROBE_FRAME").expect("PROBE_FRAME")).expect("frame");
+        let target = std::env::var("PROBE_TARGET").unwrap_or_else(|_| "Like".into());
+        let t = Instant::now();
+        let r = image_ref();
+        let v = ask(&cfg, &body(&cfg.model, "", &target, (0.0, 0.0), None, &[], Some((r.as_str(), &jpeg)))).expect("answer");
+        let a = parse(&v, 0);
+        println!("{target:?}: {a:?} in {:?}", t.elapsed());
+        if let (Ok(spot), Some(((l, tp, rt, b), _))) = (std::env::var("PROBE_SPOT"), a.found) {
+            let mut it = spot.split(',').map(|s| s.trim().parse::<f64>().unwrap());
+            let (x, y) = (it.next().unwrap(), it.next().unwrap());
+            println!("spot {} the box", if (l..=rt).contains(&x) && (tp..=b).contains(&y) { "inside" } else { "outside" });
+        }
     }
 }

@@ -103,28 +103,38 @@ click, the call waits up to 2.5 s for the screen to react. A text box taking
 focus counts as a reaction. If nothing changed, the model is told so, and its
 next `done` is held until it has looked again.
 
-## Optional: a decision model for unsure clicks (Jev)
+## Optional: a decision model (Jev) for unsure clicks and done
 
-When the name rules above can't tell where a click goes, the app can ask TypeSafe's [Jev](https://docs.typesafe.ai/introduction) to decide. Jev is a decision model that answers a typed question with probabilities in about a tenth of a second. Those unsure clicks are:
+TypeSafe's [Jev](https://docs.typesafe.ai/introduction) is a decision model. It answers typed questions with probabilities in about a tenth of a second (a little more with a screenshot), so it can sit inside a live call. With a key set, the app asks it in three places. Its answer is used only when it is sure. Otherwise, after 1.5 s without an answer, or without a key, the rules above decide as before.
 
-- the point is off its target;
-- the thing under the point has another name;
-- nothing there can be read.
+1. **Which element a click means.** The app asks when the name rules are unsure: the point is off its target, the thing under it has another name, or nothing there can be read. Jev picks from the named controls near the point, nearest first, or "none of these: click where it aimed". It sees your request and the name the model gave, and its pick counts at a confidence of 0.7 or more. Clicks already on their target never ask.
+2. **Where the target is on the screen.** When nothing at the point can be read (icons, canvases, unnamed buttons), the same question also carries the newest screenshot. Jev says whether the target is on it (used at 0.7+) and boxes it (used at 0.5+, and only if the box is control-sized). The click then goes to the box's centre. TypeSafe calls image questions experimental. Screenshots are sent only for these clicks.
+3. **Whether it's really done.** After a click that couldn't be confirmed, or one that changed nothing, the model's `done` waits for Jev to look at the screen:
+   - at 0.8 or more that it's done, it goes through without the slower advisor;
+   - at 0.3 or less, the model is told the screen doesn't show it and to finish or fix it;
+   - anything in between goes to the rule above (hold once).
 
-The question lists the named controls near the point, nearest first, plus "none of these: click where it aimed". It also includes your request and the name the model gave. Jev's pick is used only at a confidence of 0.7 or more. Otherwise, or after 1.5 s without an answer, the name rules decide as before. Clicks that already land on their target never ask.
+   Each `done` is checked once.
 
 It is off unless a key is set:
 
 ```toml
 [decider]
 api_key_file = "~/.config/open-skydive/typesafe.key"   # or api_key_env = "TYPESAFE_API_KEY"
-# Through OpenRouter instead:
+# Through OpenRouter instead (element picks only: images reach Jev only through TypeSafe's API):
 # base_url = "https://openrouter.ai/api"
 # model = "~typesafe/jev-latest"
 # api_key_env = "OPENROUTER_API_KEY"
 ```
 
-Check it against the clicks that went wrong in real calls: `TYPESAFE_API_KEY=… cargo test --release jev_probe -- --ignored --nocapture`. Each decision is logged as `decider: "Close" -> … (confidence 0.92) in 104ms`.
+Optional: `min_confidence` (0.7) and `timeout_ms` (1500).
+
+Measure it on your own key:
+
+- `TYPESAFE_API_KEY=… cargo test --release jev_probe -- --ignored --nocapture` replays clicks that went wrong in real calls.
+- `PROBE_FRAME=shot.jpg PROBE_TARGET=Like PROBE_SPOT=0.33,0.52 cargo test --release jev_box_probe -- --ignored --nocapture` boxes a target on a screenshot and says whether the right spot is inside the box.
+
+Every answer is in the log: `decider: "Close": Answer { … } -> Some(Pick(Aim)) in 104ms`, `decider: done "Liked the post": 0.12 in 310ms`.
 
 ## The aim check
 

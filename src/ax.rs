@@ -43,6 +43,8 @@ impl Element {
             "Image" => "image",
             "Tab" => "tab",
             "Cell" | "Row" => "row",
+            // Located on the screenshot by the decider model.
+            "Found" => "spot found on the screenshot as",
             _ => "element",
         };
         if self.label.is_empty() {
