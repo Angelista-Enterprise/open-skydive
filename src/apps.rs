@@ -80,6 +80,67 @@ pub fn front() -> Option<String> {
     None
 }
 
+/// Not apps anyone types into.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const NOT_TARGETS: &[&str] = &[
+    "Open Skydive", "loginwindow", "Dock", "Window Server", "Control Center", "Notification Center", "Spotlight",
+    "SystemUIServer",
+];
+
+/// App names from `lsappinfo visibleProcessList`, front first (it writes
+/// spaces as underscores).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn parse_visible(list: &str) -> Vec<String> {
+    list.split("ASN:")
+        .filter_map(|part| {
+            let a = part.find('"')? + 1;
+            let b = a + part[a..].find('"')?;
+            Some(part[a..b].replace('_', " "))
+        })
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// The first app in `order` (front first) that isn't Open Skydive or part
+/// of the system: the one the user was in before they typed to us.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn behind_us_in(order: &[String]) -> Option<String> {
+    order.iter().find(|n| !NOT_TARGETS.iter().any(|t| same_app(n, t))).cloned()
+}
+
+/// The app the user was in before Open Skydive came to the front.
+/// LaunchServices keeps this order itself, so it is always current.
+#[cfg(target_os = "macos")]
+pub fn behind_us() -> Option<String> {
+    let out = std::process::Command::new("/usr/bin/lsappinfo").arg("visibleProcessList").output().ok()?;
+    behind_us_in(&parse_visible(&String::from_utf8_lossy(&out.stdout)))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn behind_us() -> Option<String> {
+    None
+}
+
+/// Ask a running app to come to the front. False if it isn't running or
+/// can't be activated.
+#[cfg(target_os = "macos")]
+pub fn activate(name: &str) -> bool {
+    use objc2_app_kit::{NSApplicationActivationOptions, NSWorkspace};
+    let apps = NSWorkspace::sharedWorkspace().runningApplications();
+    for i in 0..apps.count() {
+        let app = apps.objectAtIndex(i);
+        if app.localizedName().is_some_and(|n| same_app(&n.to_string(), name)) {
+            return app.activateWithOptions(NSApplicationActivationOptions::empty());
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn activate(_: &str) -> bool {
+    false
+}
+
 /// Wait up to `max` for `name` to come to the front; the app in front then.
 pub fn wait_front(name: &str, max: Duration) -> Option<String> {
     let until = Instant::now() + max;
@@ -134,6 +195,17 @@ pub fn quit(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keys_go_to_the_app_behind_us() {
+        let list = r#"ASN:0x0-0x392392-"Open_Skydive": ASN:0x0-0x5a05a-"Google_Chrome": ASN:0x0-0x63063-"Code": "#;
+        let order = parse_visible(list);
+        assert_eq!(order, ["Open Skydive", "Google Chrome", "Code"]);
+        assert_eq!(behind_us_in(&order).as_deref(), Some("Google Chrome"));
+        let only_system: Vec<String> = ["Open Skydive", "Dock", "loginwindow"].map(String::from).to_vec();
+        assert_eq!(behind_us_in(&only_system), None);
+        assert!(parse_visible("").is_empty());
+    }
+
     use super::*;
 
     #[test]

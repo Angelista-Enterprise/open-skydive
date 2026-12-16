@@ -289,31 +289,52 @@ impl Agent {
         }
     }
 
+    /// Keys and text go to the app the user is working in, never into Open
+    /// Skydive's own window: while it is in front (the user just typed to
+    /// it), the app before it comes back first. From freefall's act/focus.py.
+    fn focus_for_keys(&self) -> Result<()> {
+        let Some(front) = crate::apps::front() else { return Ok(()) };
+        if !crate::apps::same_app(&front, "Open Skydive") {
+            return Ok(());
+        }
+        let Some(app) = crate::apps::behind_us() else {
+            log::warn!("focus: Open Skydive is in front and no other app is open; nothing typed");
+            anyhow::bail!("refused: Open Skydive's own window is in front and no other app is open to type into");
+        };
+        let started = Instant::now();
+        let back = crate::apps::activate(&app)
+            && crate::apps::wait_front(&app, Duration::from_millis(1500)).is_some_and(|f| crate::apps::same_app(&f, &app));
+        if !back {
+            log::warn!("focus: could not bring {app} back in front of Open Skydive; nothing typed");
+            anyhow::bail!("refused: could not bring {app} to the front, so nothing was typed; click into it first");
+        }
+        log::info!("focus: brought {app} back in front of Open Skydive before typing ({} ms)", started.elapsed().as_millis());
+        Ok(())
+    }
+
     /// Run `text` at once if it is an instant command ("scroll down",
     /// "next tab", "again"): no model call. Only while idle and not live.
     fn instant(&mut self, text: &str) -> bool {
         if self.shared.live.load(Ordering::SeqCst) {
             return false;
         }
-        let front = crate::apps::front();
+        // The user typed this to us, so we are usually in front: page keys
+        // are meant for the app behind.
+        let front = match crate::apps::front() {
+            Some(f) if crate::apps::same_app(&f, "Open Skydive") => crate::apps::behind_us(),
+            f => f,
+        };
         let last = self.last_instant.as_ref().map(|(at, c)| (*at, c));
         let Some(mut cmd) = crate::instant::parse(text, front.as_deref(), last) else { return false };
-        match &cmd {
-            // At the pointer: not when it's on our own window (the user
-            // just typed there).
-            crate::instant::Cmd::Click { .. } => {
-                let (x, y) = self.ctl.as_ref().map(|c| c.cursor()).unwrap_or((0, 0));
-                let p = egui::pos2(x as f32, y as f32);
-                let ui = self.shared.ui.lock();
-                if ui.chat_rect.is_some_and(|r| r.contains(p)) || ui.bar_rect.is_some_and(|r| r.expand(4.0).contains(p)) {
-                    return false;
-                }
-            }
-            // Where the focus is: not into our own text box.
-            crate::instant::Cmd::Type(_) if front.as_deref().is_some_and(|f| crate::apps::same_app(f, "Open Skydive")) => {
+        // At the pointer: not when it's on our own window (the user just
+        // typed there).
+        if let crate::instant::Cmd::Click { .. } = &cmd {
+            let (x, y) = self.ctl.as_ref().map(|c| c.cursor()).unwrap_or((0, 0));
+            let p = egui::pos2(x as f32, y as f32);
+            let ui = self.shared.ui.lock();
+            if ui.chat_rect.is_some_and(|r| r.contains(p)) || ui.bar_rect.is_some_and(|r| r.expand(4.0).contains(p)) {
                 return false;
             }
-            _ => {}
         }
         if let crate::instant::Cmd::Open(name) = &cmd {
             // Only an app we can name for sure; anything else is for the model.
@@ -348,14 +369,14 @@ impl Agent {
                 self.clear_way(x, y);
                 self.ctl_mut().and_then(|c| c.scroll(x, y, 0, *lines))
             }
-            crate::instant::Cmd::Key(k) => self.ctl_mut().and_then(|c| c.key_combo(k)),
-            crate::instant::Cmd::Press(k) => self.ctl_mut().and_then(|c| c.key_combo(k)),
+            crate::instant::Cmd::Key(k) => self.focus_for_keys().and_then(|_| self.ctl_mut()?.key_combo(k)),
+            crate::instant::Cmd::Press(k) => self.focus_for_keys().and_then(|_| self.ctl_mut()?.key_combo(k)),
             crate::instant::Cmd::Click { button, count } => {
                 let (x, y) = self.ctl.as_ref().map(|c| c.cursor()).unwrap_or((0, 0));
                 let b = button_from(button);
                 self.ctl_mut().and_then(|c| c.click(x, y, b, *count))
             }
-            crate::instant::Cmd::Type(text) => self.ctl_mut().and_then(|c| c.type_text(text)),
+            crate::instant::Cmd::Type(text) => self.focus_for_keys().and_then(|_| self.ctl_mut()?.type_text(text)),
             crate::instant::Cmd::Link(url) => match crate::apps::front().filter(|f| crate::apps::is_browser(f)) {
                 Some(b) => open_url_in(url, &b),
                 None => open_target(url),
@@ -1671,6 +1692,7 @@ impl Agent {
                 ok("ok")
             }
             Action::Type { text } => {
+                self.focus_for_keys()?;
                 self.ctl_mut()?.type_text(text)?;
                 ok(&typed_result(text))
             }
@@ -1678,6 +1700,7 @@ impl Agent {
                 // cmd+q quits whatever is in front: say which, so the model
                 // knows (it often means another app).
                 let quits = guard::normalise_combo(combo) == guard::normalise_combo("cmd+q");
+                self.focus_for_keys()?;
                 let front = if quits { crate::apps::front() } else { None };
                 self.ctl_mut()?.key_combo(combo)?;
                 match front {
