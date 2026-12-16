@@ -30,6 +30,8 @@ pub enum Cmd {
     /// Open an app by the name the user said (the agent checks that it's
     /// installed; if not, the phrase goes to the model).
     Open(String),
+    /// Open a web address the user said ("open github.com"), already an https link.
+    Link(String),
     /// Click where the pointer is: "left" or "right", once or twice.
     Click { button: &'static str, count: u32 },
     /// Type this text where the focus is.
@@ -45,6 +47,7 @@ impl Cmd {
             Cmd::Key(k) => format!("pressed {k}"),
             Cmd::Press(k) => format!("pressed {k}"),
             Cmd::Open(a) => format!("opened {a}"),
+            Cmd::Link(u) => format!("opened {}", u.trim_start_matches("https://")),
             Cmd::Click { button: "right", .. } => "right-clicked at the pointer".into(),
             Cmd::Click { count: 2, .. } => "double-clicked at the pointer".into(),
             Cmd::Click { .. } => "clicked at the pointer".into(),
@@ -81,7 +84,7 @@ pub fn parse(text: &str, front: Option<&str>, last: Option<(Instant, &Cmd)>) -> 
         }
         _ => {}
     }
-    if let Some(c) = scroll(&t) {
+    if let Some(c) = scroll(&t).or_else(|| link(text)) {
         return Some(c);
     }
     if let Some(c) = press(&t).or_else(|| open(&t)).or_else(|| click(&t)).or_else(|| typed(text)) {
@@ -172,10 +175,28 @@ fn open(t: &str) -> Option<Cmd> {
     let name = ["open ", "launch ", "start "].iter().find_map(|p| t.strip_prefix(p))?;
     let words: Vec<&str> = name.split(' ').collect();
     const TASKY: &[&str] = &["and", "then", "to", "in", "on", "for", "with", "from", "a", "an", "new", "it", "that", "this"];
-    if words.is_empty() || words.len() > 3 || words.iter().any(|w| TASKY.contains(w)) {
+    // An address or path is not an app name (web links are handled by `link`).
+    if words.is_empty() || words.len() > 3 || words.iter().any(|w| TASKY.contains(w)) || name.contains([':', '/']) {
         return None;
     }
     Some(Cmd::Open(name.to_string()))
+}
+
+/// "open github.com", "go to x.com/home", "visit news.ycombinator.com": a
+/// web address said outright, with a real top-level domain. Read from the
+/// text as typed, since paths are case-sensitive.
+fn link(text: &str) -> Option<Cmd> {
+    let t = text.trim().trim_end_matches(['!', '?', ' ']);
+    let t = t.strip_suffix('.').unwrap_or(t);
+    let lower = t.to_ascii_lowercase();
+    let lower = lower.strip_prefix("please ").unwrap_or(&lower);
+    let t = &t[t.len() - lower.len()..];
+    let n = ["open ", "go to ", "visit ", "navigate to ", "load "].iter().find(|p| lower.starts_with(**p))?.len();
+    let name = t[n..].trim();
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    crate::links::web_link(name).map(Cmd::Link)
 }
 
 /// "click", "click here", "double click", "right click" at the pointer.
@@ -334,6 +355,12 @@ mod tests {
         assert_eq!(p("hit the enter key"), Some(Cmd::Press("enter".into())));
         assert_eq!(p("press the like button"), None);
         assert_eq!(p("open slack"), Some(Cmd::Open("slack".into())));
+        assert_eq!(p("open github.com"), Some(Cmd::Link("https://github.com".into())));
+        assert_eq!(p("Please go to YouTube.com/watch?v=dQw4w9WgXcQ."), Some(Cmd::Link("https://YouTube.com/watch?v=dQw4w9WgXcQ".into())));
+        assert_eq!(p("visit news.ycombinator.com"), Some(Cmd::Link("https://news.ycombinator.com".into())));
+        assert_eq!(p("open notes.app"), Some(Cmd::Open("notes.app".into())));
+        assert_eq!(p("open file:///etc/passwd"), None);
+        assert_eq!(p("go to github.com and star the repo"), None);
         assert_eq!(p("Launch Visual Studio Code"), Some(Cmd::Open("visual studio code".into())));
         assert_eq!(p("open the settings"), Some(Cmd::Open("the settings".into())));
         assert_eq!(p("open slack and message dana"), None);

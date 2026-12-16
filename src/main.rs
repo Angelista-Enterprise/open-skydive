@@ -21,6 +21,7 @@ mod guard;
 mod instant;
 mod intent;
 mod lessons;
+mod links;
 mod llm;
 mod mcp;
 mod realtime;

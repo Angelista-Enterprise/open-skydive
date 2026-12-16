@@ -356,6 +356,10 @@ impl Agent {
                 self.ctl_mut().and_then(|c| c.click(x, y, b, *count))
             }
             crate::instant::Cmd::Type(text) => self.ctl_mut().and_then(|c| c.type_text(text)),
+            crate::instant::Cmd::Link(url) => match crate::apps::front().filter(|f| crate::apps::is_browser(f)) {
+                Some(b) => open_url_in(url, &b),
+                None => open_target(url),
+            },
             crate::instant::Cmd::Open(app) => {
                 let r = open_app(app);
                 if r.is_ok() {
@@ -1703,6 +1707,11 @@ impl Agent {
                     Some(f) => format!("ok; {name} is starting ({f} is still in front). Don't open it again; wait for it."),
                     None => "ok".to_string(),
                 })
+            }
+            Action::OpenUrl { url, .. } if crate::links::link_error(url).is_some() => {
+                let why = crate::links::link_error(url).unwrap_or(crate::links::INVALID);
+                log::warn!("open_url {url:?}: {why}");
+                anyhow::bail!("{why}")
             }
             Action::OpenUrl { url, app } if url.trim().to_lowercase().starts_with("mailto:") => {
                 // The user's mail handler, not a browser tab.
