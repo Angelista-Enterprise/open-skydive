@@ -154,6 +154,7 @@ impl Agent {
         let mut last_error: Option<String> = None;
         let mut stuck = StuckClicks::default();
         let mut reclick = Reclick::default();
+        let mut aim = AimCheck::default();
         // An action in the model's current batch opened a new window or
         // page: the rest of that batch was planned blind, so it waits.
         let mut batch_jumped = false;
@@ -185,7 +186,7 @@ impl Agent {
                         if self.shared.stop_requested() {
                             self.halt(player.as_ref(), true, &mut halted);
                         }
-                        if halted {
+                        if halted || aim.active() {
                             continue 'session;
                         }
                         if muted_since.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
@@ -225,6 +226,7 @@ impl Agent {
                             self.repeats.user_asked(&user_text);
                             doubt.user();
                             reclick = Reclick::default();
+                            aim.cancel();
                             let t = std::mem::take(&mut user_text);
                             desk.user(&t);
                             self.shared.ui.lock().live_partial.clear();
@@ -243,6 +245,11 @@ impl Agent {
                             model_text = text;
                         } else {
                             model_text.push_str(&text);
+                        }
+                        if done && aim.active() {
+                            // Said during an aim check: not for the user.
+                            model_text.clear();
+                            continue 'session;
                         }
                         if done && !model_text.trim().is_empty() {
                             let t = std::mem::take(&mut model_text);
@@ -298,6 +305,26 @@ impl Agent {
                             }
                             self.shared.agent_cursor_visible.store(true, Ordering::SeqCst);
                             cursor_used_at = Some(Instant::now());
+                        }
+                        if call.name == "point" || (aim.active() && call.name == "click") {
+                            let at = match (call.args.get("x").and_then(|v| v.as_f64()), call.args.get("y").and_then(|v| v.as_f64())) {
+                                (Some(x), Some(y)) => Some((x, y)),
+                                _ => None,
+                            };
+                            let output = if aim.active() {
+                                aim.answer(at)
+                            } else {
+                                let target = call.args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                                self.point_result(at, target)
+                            };
+                            log::info!("live: {} {} -> {}", call.name, call.args, output);
+                            let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
+                            continue 'session;
+                        }
+                        if aim.active() {
+                            let output = "not run: an aim check is running; you'll be asked again in a moment.";
+                            let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output: output.into() });
+                            continue 'session;
                         }
                         if call.name == "think" {
                             let q = call.args.get("question").and_then(|v| v.as_str()).unwrap_or("what next?").to_string();
@@ -360,6 +387,17 @@ impl Agent {
                                 continue 'session;
                             }
                         }
+                        // First click on a screen that nothing can confirm: check
+                        // the model's aim on that screen first.
+                        if let Some(p) = click_at
+                            && let Some(target) = call.args.get("target").and_then(|v| v.as_str())
+                            && let Some(marks) = self.aim_marks(p, target, aim.checked.as_deref())
+                            && aim.start(&marks.0, target, marks.1)
+                        {
+                            log::info!("live: aim check on {:?} before clicking {target:?}", marks.0);
+                            let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output: HELD_FOR_AIM.into() });
+                            continue 'session;
+                        }
                         // Clicking again where clicks just did nothing: refuse.
                         if let Some(p) = click_at
                             && stuck.refuses(p)
@@ -390,6 +428,7 @@ impl Agent {
                             self.repeats.user_asked(&t);
                             doubt.user();
                             reclick = Reclick::default();
+                            aim.cancel();
                             desk.user(&t);
                             self.shared.push_feed(FeedKind::User, t.clone());
                             self.log("user", &t);
@@ -512,6 +551,10 @@ impl Agent {
                     }
                     Ok(Output::TurnComplete) => {
                         log::info!("live: turn complete");
+                        if let Some(next) = aim.next() {
+                            log::info!("live: aim check: {}", clip(&next, 120));
+                            let _ = tx.send(Input::Text(next));
+                        }
                         turn_open = false;
                         batch_jumped = false;
                         halted = false;
@@ -538,6 +581,7 @@ impl Agent {
                         self.repeats.user_asked(&t);
                         doubt.user();
                         reclick = Reclick::default();
+                        aim.cancel();
                         desk.user(&t);
                         self.shared.push_feed(FeedKind::User, t.clone());
                         self.log("user", &t);
@@ -823,6 +867,50 @@ fn while_listening<T: Send>(
     })
 }
 
+impl super::Agent {
+    /// For a click at `p` (model coordinates) meant for `target` that
+    /// Accessibility can't confirm, on a screen whose aim isn't checked yet:
+    /// the screen's key and two named landmarks on it (model coordinates).
+    fn aim_marks(&self, p: (f64, f64), target: &str, checked: Option<&str>) -> Option<(String, Vec<Landmark>)> {
+        if !crate::ax::trusted() {
+            return None;
+        }
+        let key = crate::ax::screen_key()?;
+        if checked == Some(key.as_str()) {
+            return None;
+        }
+        let (sx, sy) = self.to_screen(p.0, p.1);
+        if !matches!(self.check_click((sx, sy), Some(target)), crate::ax::Check::Unknown) {
+            return None;
+        }
+        let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
+        let found = crate::ax::named_on_screen();
+        let marks = crate::ax::pick_landmarks(&found, (sx as f64, sy as f64), target, (w as f64, h as f64))
+            .into_iter()
+            .map(|e| {
+                let (cx, cy) = e.center();
+                (e.label.clone(), self.screen_to_model(cx.round() as i32, cy.round() as i32))
+            })
+            .collect::<Vec<_>>();
+        Some((key, marks))
+    }
+
+    /// `point` outside an aim check: where the named element really is.
+    fn point_result(&self, at: Option<(f64, f64)>, target: &str) -> String {
+        let Some(p) = at else { return "give x, y and target.".into() };
+        let (sx, sy) = self.to_screen(p.0, p.1);
+        match self.check_click((sx, sy), Some(target)) {
+            crate::ax::Check::Hit(e) => format!("on target: that is {}.", e.describe()),
+            crate::ax::Check::Moved { to, .. } => {
+                let (cx, cy) = to.center();
+                point_feedback(target, p, self.screen_to_model(cx.round() as i32, cy.round() as i32))
+            }
+            crate::ax::Check::Wrong { under } => format!("that point is on {}, not \u{201c}{target}\u{201d}.", under.describe()),
+            crate::ax::Check::Unknown => "nothing named there could be found to check against.".into(),
+        }
+    }
+}
+
 /// What a live call starts with: the instructions and the tools.
 fn setup(
     cfg: &crate::config::Config,
@@ -837,6 +925,7 @@ fn setup(
     system.push_str(&crate::lessons::prompt());
     let mut specs = crate::tools::specs();
     specs.extend(super::extension_specs(&active_skills));
+    specs.push(point_spec());
     if crate::advisor::model_config(cfg).is_some() {
         system.push_str(THINK_PROMPT);
         specs.push(crate::llm::ToolSpec {
@@ -855,6 +944,129 @@ fn clip(s: &str, max: usize) -> String {
         Some((i, _)) => format!("{}…", &s[..i]),
         None => s.to_string(),
     }
+}
+
+/// The `point` tool: aim without clicking, to line up on a new screen.
+fn point_spec() -> crate::llm::ToolSpec {
+    crate::llm::ToolSpec {
+        name: "point",
+        description: "Point at a named element without clicking, to check your aim on this screen. The result says where it really is.",
+        parameters: serde_json::json!({"type": "object", "properties": {
+            "x": {"type": "number"}, "y": {"type": "number"},
+            "target": {"type": "string", "description": "The element's label as on screen"}
+        }, "required": ["x", "y", "target"]}),
+    }
+}
+
+
+/// A named thing on screen and where it is, in the model's coordinates.
+type Landmark = (String, (f64, f64));
+
+/// Checks the model's aim on a new screen before its first click there
+/// that nothing could confirm. On a screen without accessible names (a
+/// chess board, a canvas) Gemini Live's first clicks land 300-400 px off in
+/// about a third of sessions, and then stay off. After it has pointed at
+/// two named things on that same screen, in turns of their own, it lands
+/// within a few pixels (chess probe: 91% of squares hit, every session on
+/// target, against 38% without). Pointing inside the held click's own turn
+/// helped far less (60%), so each check is a turn of its own.
+#[derive(Default)]
+struct AimCheck {
+    /// The screen (app and window title) whose aim was last checked.
+    checked: Option<String>,
+    run: Option<AimRun>,
+}
+
+struct AimRun {
+    screen: String,
+    target: String,
+    /// Landmarks still to point at, in the model's coordinates.
+    left: std::collections::VecDeque<(String, (f64, f64))>,
+    current: Option<(String, (f64, f64))>,
+    started: Instant,
+}
+
+impl AimCheck {
+    const MAX: Duration = Duration::from_secs(20);
+
+    fn active(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// Whether to hold an unconfirmed click on `screen` for a check first.
+    fn start(&mut self, screen: &str, target: &str, marks: Vec<(String, (f64, f64))>) -> bool {
+        if self.run.is_some() || marks.is_empty() || self.checked.as_deref() == Some(screen) {
+            return false;
+        }
+        self.run = Some(AimRun {
+            screen: screen.to_string(),
+            target: target.to_string(),
+            left: marks.into(),
+            current: None,
+            started: Instant::now(),
+        });
+        true
+    }
+
+    /// A turn ended: the text for the next step, if a check is running.
+    fn next(&mut self) -> Option<String> {
+        let run = self.run.as_mut()?;
+        if run.started.elapsed() > Self::MAX {
+            self.run = None;
+            return None;
+        }
+        if let Some(m) = run.left.pop_front() {
+            let text = aim_check(&m.0);
+            run.current = Some(m);
+            return Some(text);
+        }
+        let run = self.run.take()?;
+        self.checked = Some(run.screen);
+        Some(format!(
+            "Aim check done (not a request from the user). Now click \u{201c}{}\u{201d} again: aim the same \
+             way you just did on this screen.",
+            run.target
+        ))
+    }
+
+    /// The model pointed (or clicked) during a check: how far off it was.
+    fn answer(&self, at: Option<(f64, f64)>) -> String {
+        match (self.run.as_ref().and_then(|r| r.current.as_ref()), at) {
+            (Some((name, truth)), Some(p)) => point_feedback(name, p, *truth),
+            _ => "wait: an aim check is running; you'll be asked again in a moment.".into(),
+        }
+    }
+
+    /// The user spoke: their words come first.
+    fn cancel(&mut self) {
+        self.run = None;
+    }
+}
+
+/// The result of a click held for an aim check.
+const HELD_FOR_AIM: &str = "not clicked yet: nothing on screen could confirm this point, so first a quick \
+aim check on this screen. Wait for it, then you'll be asked again.";
+
+/// One aim-check turn: point at a named element on this screen.
+fn aim_check(name: &str) -> String {
+    format!("Aim check (not a request from the user, say nothing): use point on the text \u{201c}{name}\u{201d}.")
+}
+
+/// The answer to `point`: how far off it was.
+fn point_feedback(name: &str, at: (f64, f64), truth: (f64, f64)) -> String {
+    let (dx, dy) = (at.0 - truth.0, at.1 - truth.1);
+    if dx.abs() <= 8.0 && dy.abs() <= 8.0 {
+        return format!("on target: \u{201c}{name}\u{201d} is at ({:.0}, {:.0}).", truth.0, truth.1);
+    }
+    format!(
+        "\u{201c}{name}\u{201d} is really at ({:.0}, {:.0}); you pointed {:.0} {} and {:.0} {} of it.",
+        truth.0,
+        truth.1,
+        dx.abs(),
+        if dx > 0.0 { "right" } else { "left" },
+        dy.abs(),
+        if dy > 0.0 { "below" } else { "above" }
+    )
 }
 
 const THINK_PROMPT: &str = " When you can't tell what to click, a step failed, or a task needs \
@@ -1039,6 +1251,32 @@ mod tests {
         assert!(r.check("5+0 Blitz", (520.0, 603.0), ms(800)).is_none());
         r.record("10+0 Rapid", (341.0, 603.0), false, t0);
         assert!(r.check("10+0 Rapid", (341.0, 603.0), ms(800)).is_none());
+    }
+
+    #[test]
+    fn a_new_screen_gets_one_aim_check() {
+        use super::AimCheck;
+        let mut a = AimCheck::default();
+        let marks = vec![("Moves".to_string(), (538.0, 214.0)), ("Chess benchmark".to_string(), (119.0, 40.0))];
+        assert!(a.start("Chrome | Chess benchmark", "e2", marks.clone()));
+        assert!(a.active());
+        assert!(!a.start("Chrome | Chess benchmark", "e2", marks.clone()), "one at a time");
+        let t = a.next().unwrap();
+        assert!(t.contains("point") && t.contains("“Moves”"), "{t}");
+        let f = a.answer(Some((560.0, 214.0)));
+        assert!(f.contains("really at (538, 214)") && f.contains("22 right"), "{f}");
+        assert!(a.next().unwrap().contains("“Chess benchmark”"));
+        assert!(a.answer(Some((121.0, 41.0))).starts_with("on target"));
+        let again = a.next().unwrap();
+        assert!(again.contains("click “e2” again"), "{again}");
+        assert!(!a.active());
+        assert!(a.next().is_none());
+        // The same screen isn't checked again; a new one is.
+        assert!(!a.start("Chrome | Chess benchmark", "e4", marks.clone()));
+        assert!(a.start("Chrome | lichess.org", "e4", marks.clone()));
+        a.cancel();
+        assert!(!a.active());
+        assert!(!a.start("Chrome | Chess benchmark", "e4", vec![]), "no landmarks, no check");
     }
 
     #[test]
@@ -1267,7 +1505,20 @@ mod live_probe {
         let image = std::env::var("PROBE_SPACE").is_ok_and(|v| v == "image");
         let space = if image { CoordinateSpace::Image } else { CoordinateSpace::Normalized1000 };
         let scale = if image { (1.0, 1.0) } else { (frame.0 / 1000.0, frame.1 / 1000.0) };
+        let ground = std::env::var("PROBE_GROUND").unwrap_or_default();
+        let marks: Vec<(String, f64, f64)> = std::env::var("PROBE_GROUND_MARKS")
+            .unwrap_or_default()
+            .split(';')
+            .filter_map(|t| {
+                let (name, rest) = t.split_once('@')?;
+                let (x, y) = rest.split_once(',')?;
+                Some((name.trim().to_string(), x.trim().parse().ok()?, y.trim().parse().ok()?))
+            })
+            .collect();
+        // Landmarks in the model's coordinates.
+        let marks_model: Vec<(String, (f64, f64))> = marks.iter().map(|(n, x, y)| (n.clone(), (x / scale.0, y / scale.1))).collect();
         let (system, specs) = setup(&cfg, (1470, 956), (1280, 832), space);
+        let ground = ground == "aim";
         let (tx, rx) = realtime::connect(&cfg.realtime, &system, &specs).expect("connect");
         let landmark_frame = std::env::var("PROBE_LANDMARK_FRAME").ok().map(|p| std::fs::read(p).expect("landmark frame"));
         let _ = tx.send(Input::Frame(landmark_frame.clone().unwrap_or_else(|| jpeg.clone())));
@@ -1307,10 +1558,69 @@ mod live_probe {
         if landmark_frame.is_some() {
             let _ = tx.send(Input::Frame(jpeg.clone()));
         }
+        // How long the frame sits before the first question, and how many
+        // copies are sent (a live call streams one per second).
+        let delay: u64 = std::env::var("PROBE_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let copies: u32 = std::env::var("PROBE_COPIES").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        for _ in 1..copies {
+            std::thread::sleep(Duration::from_millis(1000));
+            let _ = tx.send(Input::Frame(jpeg.clone()));
+        }
+        std::thread::sleep(Duration::from_millis(delay));
         let (mut hits, mut clicks, mut wrong_square, mut nopoint) = (0, 0, 0, 0);
         let mut errs = Vec::new();
+        // One turn: send `text`, answer tool calls with `answer`, return the
+        // calls once the turn is complete.
+        let turn = |text: String, answer: &mut dyn FnMut(&crate::llm::ToolCall) -> String| -> Vec<crate::llm::ToolCall> {
+            let _ = tx.send(Input::Text(text));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut calls = Vec::new();
+            while Instant::now() < deadline {
+                let Ok(out) = rx.recv_timeout(Duration::from_millis(200)) else { continue };
+                match out {
+                    Output::ToolCall(call) => {
+                        let output = answer(&call);
+                        let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
+                        calls.push(call);
+                    }
+                    Output::TurnComplete if !calls.is_empty() => break,
+                    _ => {}
+                }
+            }
+            calls
+        };
+        // PROBE_GROUND=aim: the call's own aim check (AimCheck) on the
+        // first click, with PROBE_GROUND_MARKS as the screen's landmarks.
+        let mut again = None;
+        if ground {
+            let mut aim = AimCheck::default();
+            let first = ask.replace("{t}", &squares[0]);
+            let mut held = false;
+            turn(first, &mut |c| {
+                if c.name == "click" && !held && aim.start("probe", &squares[0], marks_model.clone()) {
+                    held = true;
+                    return HELD_FOR_AIM.into();
+                }
+                "ok".into()
+            });
+            while let Some(next) = aim.next() {
+                if !aim.active() {
+                    again = Some(next);
+                    break;
+                }
+                turn(next, &mut |c| {
+                    let at = match (c.args.get("x").and_then(|v| v.as_f64()), c.args.get("y").and_then(|v| v.as_f64())) {
+                        (Some(x), Some(y)) => Some((x, y)),
+                        _ => None,
+                    };
+                    let out = aim.answer(at);
+                    println!("POINT {}", out);
+                    out
+                });
+            }
+        }
         for sq in &squares {
-            let _ = tx.send(Input::Text(ask.replace("{t}", sq)));
+            let _ = tx.send(Input::Text(again.take().unwrap_or_else(|| ask.replace("{t}", sq))));
             let deadline = Instant::now() + Duration::from_secs(20);
             let mut seen = Vec::new();
             while Instant::now() < deadline {
