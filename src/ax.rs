@@ -159,6 +159,32 @@ pub enum Check {
 /// click there (screen points). Further away is likely a different one.
 pub const SNAP: f64 = 160.0;
 
+/// For a click that closes, deletes or leaves something, how far a slip
+/// may be fixed. Many such buttons share one name (every tab has a
+/// "Close"), and moving onto the wrong one can't be undone.
+pub const RISKY_SNAP: f64 = 24.0;
+
+/// Links that only show on keyboard focus ("Skip to main content"): in the
+/// accessibility tree, at a place on screen, but not visible there.
+pub fn hidden_helper(label: &str) -> bool {
+    let l = label.trim().to_lowercase();
+    ["skip to ", "skip navigation", "jump to ", "keyboard shortcuts"].iter().any(|p| l.starts_with(p))
+}
+
+/// Target words that close, delete or leave something.
+fn risky(tw: &[String]) -> bool {
+    const RISKY: &[&str] =
+        &["close", "delete", "remove", "discard", "trash", "quit", "unfollow", "unsubscribe", "leave", "logout", "signout"];
+    tw.iter().any(|w| RISKY.contains(&w.as_str())) || (tw.iter().any(|w| w == "sign") && tw.iter().any(|w| w == "out"))
+}
+
+/// Target words that only say "the box you type into" ("Search", "search
+/// bar"): any text field under the point is that.
+fn names_a_field(tw: &[String]) -> bool {
+    const FIELD: &[&str] = &["search", "searchbar", "searchbox", "query", "find", "url", "address", "bar", "input", "type", "here"];
+    tw.iter().all(|w| FIELD.contains(&w.as_str()))
+}
+
 pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Element]) -> Check {
     let tw = target_words(target);
     if tw.is_empty() {
@@ -173,6 +199,14 @@ pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Ele
     {
         return Check::Hit(e.clone());
     }
+    if let Some(e) = &under
+        && takes_text(&e.role)
+        && names_a_field(&tw)
+    {
+        return Check::Hit(e.clone());
+    }
+    let helpers_ok = hidden_helper(target);
+    let snap = if risky(&tw) { RISKY_SNAP } else { SNAP };
     let dist = |e: &Element| {
         if e.contains(p) {
             return 0.0;
@@ -185,18 +219,22 @@ pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Ele
         .filter(|e| clickable(e) && e.frame.2 >= 4.0 && e.frame.3 >= 4.0)
         // Hidden copies sit off screen (negative or far-out positions).
         .filter(|e| e.frame.0 + e.frame.2 > 0.0 && e.frame.1 + e.frame.3 > 0.0 && e.frame.0 < 20000.0 && e.frame.1 < 20000.0)
+        .filter(|e| helpers_ok || !hidden_helper(&e.label))
         .map(|e| (label_score(&e.role, &e.label, &tw), dist(e), e))
         .filter(|(s, _, _)| *s > 0)
         .collect();
     // Close to the aim: the model was a little off. Best name, then nearest.
     let near = scored
         .iter()
-        .filter(|(_, d, _)| *d <= SNAP)
+        .filter(|(_, d, _)| *d <= snap)
         .max_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
     // Anywhere in the window: the model's pointing can be hundreds of
     // points off while the name it gives is right. Only to the one element
     // named exactly that: "Show more" far from an aim at "more" is another.
     let anywhere = || {
+        if snap < SNAP {
+            return None;
+        }
         let mut exact = scored.iter().filter(|(s, _, _)| *s == EXACT);
         match (exact.next(), exact.next()) {
             (Some(e), None) => Some(e),
@@ -286,6 +324,7 @@ pub fn pick_landmarks(found: &[Element], aim: (f64, f64), target: &str, display:
             && e.frame.2 >= 8.0
             && e.frame.3 >= 8.0
             && on_display(e, display)
+            && !hidden_helper(&e.label)
             && (tw.is_empty() || score(&e.label, &tw) == 0)
             && found.iter().filter(|o| o.label.eq_ignore_ascii_case(&e.label)).count() == 1
     };
@@ -775,6 +814,51 @@ mod tests {
         assert_eq!(c, Check::Moved { to: polish.clone(), from: Some(field) });
         let c = decide((480.0, 885.0), "Polish", Some(polish.clone()), std::slice::from_ref(&polish));
         assert_eq!(c, Check::Hit(polish));
+    }
+
+    /// From the 19:21 call: aimed at LinkedIn's search box ("I'm looking
+    /// for…") for "Search", and the click was moved onto the hidden
+    /// "Skip to search" link beside it.
+    #[test]
+    fn a_search_box_under_the_point_is_the_search() {
+        let field = el("AXTextField", "I'm looking for…", 213.0, 128.0, 280.0, 34.0);
+        let skip = el("AXButton", "Skip to search", 164.0, 127.0, 140.0, 32.0);
+        let c = decide((373.0, 143.0), "Search", Some(field.clone()), &[skip.clone(), field.clone()]);
+        assert_eq!(c, Check::Hit(field.clone()));
+        assert_eq!(decide((373.0, 143.0), "search box", Some(field.clone()), std::slice::from_ref(&skip)), Check::Hit(field));
+        // A skip link only shows on keyboard focus: never a place to move to.
+        let blank = el("AXGroup", "", 0.0, 100.0, 1400.0, 80.0);
+        assert_eq!(decide((373.0, 143.0), "Search", Some(blank), std::slice::from_ref(&skip)), Check::Unknown);
+        // Unless that is what was asked for.
+        assert!(matches!(decide((373.0, 143.0), "Skip to search", None, std::slice::from_ref(&skip)), Check::Moved { .. }));
+    }
+
+    /// From the 19:21 call: "Close" aimed 60 pt right of a Chrome tab's
+    /// close button was moved onto it, twice, closing tabs. A small slip
+    /// is still fixed; a big one isn't, for a click that closes or deletes.
+    #[test]
+    fn a_close_far_from_the_aim_is_not_taken() {
+        let strip = el("AXGroup", "", 86.0, 32.0, 1384.0, 41.0);
+        let close = el("AXButton", "Close", 1354.0, 39.0, 26.0, 26.0);
+        assert_eq!(decide((1427.0, 72.0), "Close", Some(strip.clone()), std::slice::from_ref(&close)), Check::Unknown);
+        assert_eq!(decide((1427.0, 72.0), "Delete", Some(strip.clone()), &[el("AXButton", "Delete", 1354.0, 39.0, 26.0, 26.0)]), Check::Unknown);
+        let c = decide((1384.0, 56.0), "Close", Some(strip.clone()), std::slice::from_ref(&close));
+        assert_eq!(c, Check::Moved { to: close, from: Some(strip) });
+    }
+
+    /// From the 19:22 aim check: hidden skip links were the landmarks, the
+    /// model couldn't see them, and the next click went 250 pt off.
+    #[test]
+    fn hidden_links_are_not_landmarks() {
+        let found = [
+            el("AXLink", "Skip to main content", 211.0, 134.0, 140.0, 32.0),
+            el("AXButton", "Keyboard shortcuts", 348.0, 134.0, 140.0, 32.0),
+            el("AXLink", "Home", 600.0, 130.0, 40.0, 40.0),
+            el("AXLink", "Jobs", 900.0, 130.0, 40.0, 40.0),
+        ];
+        let marks = pick_landmarks(&found, (447.0, 443.0), "Like", (1470.0, 956.0));
+        let names: Vec<_> = marks.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(names, ["Home", "Jobs"]);
     }
 
     #[test]
