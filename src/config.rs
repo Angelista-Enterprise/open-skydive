@@ -412,12 +412,16 @@ pub struct PrivacyConfig {
     /// Keep a text transcript of what was asked, said and done, plus a
     /// text summary of the screen. Images, video and audio are never saved.
     pub save_transcripts: bool,
+    /// Private mode: frames sent to models show only the app in front (and
+    /// the menu bar); other apps' windows are blacked out.
+    pub private_mode: bool,
 }
 
 impl Default for PrivacyConfig {
     fn default() -> Self {
         Self {
             save_transcripts: true,
+            private_mode: false,
         }
     }
 }

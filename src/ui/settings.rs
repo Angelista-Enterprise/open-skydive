@@ -1043,6 +1043,8 @@ impl SettingsPage {
             });
             row(ui, pal, "Transcripts", |ui| {
                 ui.checkbox(&mut d.privacy.save_transcripts, "Keep text transcripts (needed for chat history)");
+                ui.checkbox(&mut d.privacy.private_mode, "Private mode: models see only the app in front")
+                    .on_hover_text("Other apps' windows are blacked out in every frame sent to a model (the menu bar stays).");
             });
             row(ui, pal, "", |ui| {
                 ui.label(
