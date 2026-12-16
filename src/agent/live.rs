@@ -1173,6 +1173,9 @@ impl super::Agent {
             .filter(|e| crate::ax::on_display(e, display))
             .collect();
         let (_, named) = crate::ax::best_named(target, &here);
+        // One on top of a covered rest (a dialog's "Send" over the page's):
+        // that one, by find_named.
+        let named = crate::ax::uncovered(named, crate::ax::on_top);
         let n = named.len();
         if n < 2 {
             return None;
