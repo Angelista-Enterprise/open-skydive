@@ -25,6 +25,11 @@ pub enum Cmd {
     Scroll(i32),
     /// One key chord, as `control::key_combo` takes it.
     Key(&'static str),
+    /// A chord the user named ("press cmd shift t").
+    Press(String),
+    /// Open an app by the name the user said (the agent checks that it's
+    /// installed; if not, the phrase goes to the model).
+    Open(String),
 }
 
 impl Cmd {
@@ -34,6 +39,8 @@ impl Cmd {
             Cmd::Scroll(l) if *l > 0 => format!("scrolled down {l} lines"),
             Cmd::Scroll(l) => format!("scrolled up {} lines", -l),
             Cmd::Key(k) => format!("pressed {k}"),
+            Cmd::Press(k) => format!("pressed {k}"),
+            Cmd::Open(a) => format!("opened {a}"),
         }
     }
 }
@@ -67,6 +74,9 @@ pub fn parse(text: &str, front: Option<&str>, last: Option<(Instant, &Cmd)>) -> 
         _ => {}
     }
     if let Some(c) = scroll(&t) {
+        return Some(c);
+    }
+    if let Some(c) = press(&t).or_else(|| open(&t)) {
         return Some(c);
     }
     let key = match t.as_str() {
@@ -131,6 +141,33 @@ fn scroll(t: &str) -> Option<Cmd> {
         _ => return None,
     };
     Some(Cmd::Scroll(sign * lines.clamp(1, MAX_LINES)))
+}
+
+/// "press cmd shift t", "hit escape", "press enter": a chord the combo
+/// parser knows, at most four keys.
+fn press(t: &str) -> Option<Cmd> {
+    let rest = t.strip_prefix("press ").or_else(|| t.strip_prefix("hit "))?;
+    let rest = rest.strip_prefix("the ").unwrap_or(rest);
+    let rest = rest.strip_suffix(" key").unwrap_or(rest);
+    let keys: Vec<&str> = rest.split([' ', '+']).filter(|k| !k.is_empty() && *k != "plus").collect();
+    if keys.is_empty() || keys.len() > 4 {
+        return None;
+    }
+    let combo = keys.join("+");
+    crate::control::parse_combo(&combo).ok()?;
+    Some(Cmd::Press(combo))
+}
+
+/// "open slack", "launch notes": one to three words, nothing that makes
+/// it a task ("open the settings and turn on dark mode").
+fn open(t: &str) -> Option<Cmd> {
+    let name = ["open ", "launch ", "start "].iter().find_map(|p| t.strip_prefix(p))?;
+    let words: Vec<&str> = name.split(' ').collect();
+    const TASKY: &[&str] = &["and", "then", "to", "in", "on", "for", "with", "from", "a", "an", "new", "it", "that", "this"];
+    if words.is_empty() || words.len() > 3 || words.iter().any(|w| TASKY.contains(w)) {
+        return None;
+    }
+    Some(Cmd::Open(name.to_string()))
 }
 
 fn is_page(w: &str) -> bool {
@@ -249,6 +286,20 @@ mod tests {
     }
 
     #[test]
+    fn presses_and_opens() {
+        assert_eq!(p("press cmd shift t"), Some(Cmd::Press("cmd+shift+t".into())));
+        assert_eq!(p("press escape"), Some(Cmd::Press("escape".into())));
+        assert_eq!(p("hit the enter key"), Some(Cmd::Press("enter".into())));
+        assert_eq!(p("press the like button"), None);
+        assert_eq!(p("open slack"), Some(Cmd::Open("slack".into())));
+        assert_eq!(p("Launch Visual Studio Code"), Some(Cmd::Open("visual studio code".into())));
+        assert_eq!(p("open the settings"), Some(Cmd::Open("the settings".into())));
+        assert_eq!(p("open slack and message dana"), None);
+        assert_eq!(p("open a new window"), None);
+        assert_eq!(p("open it"), None);
+    }
+
+    #[test]
     fn tasks_go_to_the_model() {
         for s in [
             "scroll down to the comments",
@@ -257,12 +308,12 @@ mod tests {
             "go up",
             "go down the list",
             "open a new tab and search for cats",
+            "open my email from dana",
             "find Jev on this page",
             "zoom in on the chart",
             "next",
             "scroll down 500",
             "undo the last email",
-            "open safari",
         ] {
             assert_eq!(p(s), None, "{s}");
         }
