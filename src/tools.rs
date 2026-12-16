@@ -370,6 +370,26 @@ fn parse_reflex(a: &Value) -> Result<ReflexSpec> {
     })
 }
 
+/// Most wheel notches one scroll call may move.
+pub const MAX_NOTCHES: i32 = 50;
+/// Roughly what a notch moves in a browser, for amounts given in pixels.
+const PX_PER_NOTCH: f64 = 40.0;
+
+/// A scroll amount in wheel notches. The tool asks for notches (3-10), but
+/// models sometimes send pixels: from a live call, dy -500 and -800 (500
+/// notches flew to the end of the LinkedIn feed). Past `MAX_NOTCHES` the
+/// amount is read as pixels, and capped either way.
+pub fn notches(v: f64) -> i32 {
+    let n = if v.abs() > MAX_NOTCHES as f64 {
+        let n = (v / PX_PER_NOTCH).round();
+        log::info!("scroll: {v} read as pixels: {n} notches");
+        n
+    } else {
+        v.round()
+    };
+    (n as i32).clamp(-MAX_NOTCHES, MAX_NOTCHES)
+}
+
 pub fn parse(call: &ToolCall) -> Result<Planned> {
     let a = normalise_args(&call.args);
     let sensitive = a.get("sensitive").and_then(|s| s.as_bool()).unwrap_or(false);
@@ -415,8 +435,8 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
         "scroll" => Action::Scroll {
             x: req_num(&a, "x")?,
             y: req_num(&a, "y")?,
-            dx: num(&a, "dx").unwrap_or(0.0).round() as i32,
-            dy: num(&a, "dy").unwrap_or(0.0).round() as i32,
+            dx: notches(num(&a, "dx").unwrap_or(0.0)),
+            dy: notches(num(&a, "dy").unwrap_or(0.0)),
         },
         "type_text" | "type" | "write" => Action::Type { text: req_str(&a, "text")? },
         "key" | "press" | "hotkey" | "key_press" => Action::Key {
@@ -507,6 +527,19 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_amounts_in_pixels_are_turned_into_notches() {
+        assert_eq!(notches(-5.0), -5);
+        assert_eq!(notches(10.0), 10);
+        assert_eq!(notches(50.0), 50);
+        // From a live call: pixels, not notches.
+        assert_eq!(notches(-500.0), -13);
+        assert_eq!(notches(-800.0), -20);
+        assert_eq!(notches(-10000.0), -MAX_NOTCHES);
+        let p = parse(&call("scroll", json!({"x": 500, "y": 500, "dy": -800}))).unwrap();
+        assert!(matches!(p.action, Action::Scroll { dy: -20, .. }), "{:?}", p.action);
+    }
 
     fn call(name: &str, args: Value) -> ToolCall {
         ToolCall { id: "1".into(), name: name.into(), args }
