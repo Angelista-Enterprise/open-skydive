@@ -17,6 +17,7 @@ mod control;
 mod decider;
 mod demo;
 mod guard;
+mod instant;
 mod intent;
 mod lessons;
 mod llm;

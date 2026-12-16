@@ -81,6 +81,8 @@ pub struct Agent {
     rx: Receiver<AgentCmd>,
     history: Vec<Message>,
     pending: Vec<String>,
+    /// The last instant command and when it ran (for "again").
+    last_instant: Option<(Instant, crate::instant::Cmd)>,
     transcript: Transcript,
     ctl: Option<Controller>,
     brain: Option<(String, Box<dyn ChatModel>)>,
@@ -205,6 +207,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 rx,
                 history: Vec::new(),
                 pending: Vec::new(),
+                last_instant: None,
                 transcript: Transcript::new(save),
                 ctl: None,
                 brain: None,
@@ -256,6 +259,9 @@ impl Agent {
         while let Ok(cmd) = self.rx.recv() {
             match cmd {
                 AgentCmd::Message(t) => {
+                    if self.instant(&t) {
+                        continue;
+                    }
                     self.repeats.user_asked(&t);
                     self.pending.push(t);
                     // Let quick follow-up phrases arrive in the same turn.
@@ -273,6 +279,56 @@ impl Agent {
                 _ => {}
             }
         }
+    }
+
+    /// Run `text` at once if it is an instant command ("scroll down",
+    /// "next tab", "again"): no model call. Only while idle and not live.
+    fn instant(&mut self, text: &str) -> bool {
+        if self.shared.live.load(Ordering::SeqCst) {
+            return false;
+        }
+        let front = crate::apps::front();
+        let last = self.last_instant.as_ref().map(|(at, c)| (*at, c));
+        let Some(cmd) = crate::instant::parse(text, front.as_deref(), last) else { return false };
+        if self.ctl.is_none() {
+            match Controller::new(self.shared.clone()) {
+                Ok(c) => self.ctl = Some(c),
+                Err(_) => return false,
+            }
+        }
+        let started = Instant::now();
+        self.shared.push_feed(FeedKind::User, text.trim().to_string());
+        let done = match &cmd {
+            crate::instant::Cmd::Scroll(lines) => {
+                // At the pointer, unless it is over our own window.
+                let (x, y) = self.ctl.as_ref().map(|c| c.cursor()).unwrap_or((0, 0));
+                let ours = {
+                    let ui = self.shared.ui.lock();
+                    let p = egui::pos2(x as f32, y as f32);
+                    ui.chat_rect.is_some_and(|r| r.contains(p)) || ui.bar_rect.is_some_and(|r| r.contains(p))
+                };
+                let (x, y) = if ours {
+                    let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
+                    (w / 2, h / 2)
+                } else {
+                    (x, y)
+                };
+                self.clear_way(x, y);
+                self.ctl_mut().and_then(|c| c.scroll(x, y, 0, *lines))
+            }
+            crate::instant::Cmd::Key(k) => self.ctl_mut().and_then(|c| c.key_combo(k)),
+        };
+        match done {
+            Ok(()) => {
+                log::info!("instant: {text:?} -> {cmd:?} in {} ms", started.elapsed().as_millis());
+                self.shared.push_feed(FeedKind::Action, cmd.describe());
+                self.last_instant = Some((Instant::now(), cmd));
+            }
+            Err(e) => self.shared.push_feed(FeedKind::Error, format!("{}: {e:#}", cmd.describe())),
+        }
+        self.shared.stop.store(false, Ordering::SeqCst);
+        self.shared.repaint();
+        true
     }
 
     fn reset(&mut self) {
