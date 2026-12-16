@@ -166,6 +166,8 @@ impl Agent {
         // Why the last step may not have worked: `done` is held once while
         // this is set, so the model looks before it says it finished.
         let mut doubt = Doubt::default();
+        // The screen just before the last action, for the done check.
+        let mut before_last: Option<std::sync::Arc<Vec<u8>>> = None;
         // A stronger model to ask when the call gets stuck.
         let mut desk = crate::advisor::Desk::new(crate::advisor::Advisor::new(&cfg));
         if let Some(name) = desk.name() {
@@ -414,7 +416,7 @@ impl Agent {
                             && let Some(f) = self.feed.latest()
                         {
                             let summary = call.args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-                            let p = crate::decider::finished(&dcfg, desk.request(), summary, &f.jpeg);
+                            let p = crate::decider::finished(&dcfg, desk.request(), summary, &f.jpeg, before_last.as_deref().map(|v| v.as_slice()));
                             match crate::decider::done_call(p) {
                                 crate::decider::DoneCall::Pass => {
                                     log::info!("live: done let through: the screen shows it");
@@ -503,6 +505,12 @@ impl Agent {
                             continue 'session;
                         }
                         let before = self.feed.latest();
+                        if matches!(
+                            call.name.as_str(),
+                            "click" | "type_text" | "key" | "scroll" | "drag" | "move_mouse" | "compose_email" | "open_url" | "open_app"
+                        ) {
+                            before_last = before.as_ref().map(|f| f.jpeg.clone());
+                        }
                         let acted_at = Instant::now();
                         let (result, after) = self.execute(&call);
                         log::info!("live: {} -> {}", call.name, clip(&result, 200));

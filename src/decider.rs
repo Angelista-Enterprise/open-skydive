@@ -500,21 +500,41 @@ pub fn choose(
 }
 
 /// The request asking whether the screenshot shows the task done.
-pub fn done_body(model: &str, request: &str, summary: &str, r: &str, jpeg: &[u8]) -> Value {
+/// With `before` (the screen just before the agent's last action), the
+/// question compares the two: a small change (a line rewritten, a label
+/// flipped, a log line added) is easy to miss on one screenshot and easy
+/// to see side by side. Freefall's step_done asks the same way.
+pub fn done_body(model: &str, request: &str, summary: &str, r: &str, jpeg: &[u8], before: Option<(&str, &[u8])>) -> Value {
+    let mut state = json!({
+        "user_request": request,
+        "agent_says": summary,
+        "screen": r,
+    });
+    let mut assets = json!({ r: asset(jpeg) });
+    let instructions = match before {
+        Some((b, img)) => {
+            state["before"] = json!(b);
+            assets[b] = asset(img);
+            format!(
+                "`{b}` is the screen just before the agent's last action and `{r}` is the screen now. \
+                 Comparing them, has what the user asked for really happened (for example: the button \
+                 shows it was pressed, text was changed as asked, the message shows as sent, the page \
+                 that was asked for is open)? Look closely for small changes."
+            )
+        }
+        None => "Does the screenshot `screen` show that what the user asked for has really \
+                 happened (for example: the button shows it was pressed, the message shows \
+                 as sent, the page that was asked for is open)?"
+            .replace("`screen`", &format!("`{r}`")),
+    };
     json!({
         "model": model,
-        "state": {
-            "user_request": request,
-            "agent_says": summary,
-            "screen": r,
-        },
-        "assets": { r: asset(jpeg) },
+        "state": state,
+        "assets": assets,
         "questions": {
             "done": {
                 "type": "noul",
-                "instructions": "Does the screenshot `screen` show that what the user asked for has really \
-                                 happened (for example: the button shows it was pressed, the message shows \
-                                 as sent, the page that was asked for is open)?",
+                "instructions": instructions,
                 "criteria": {
                     "true": "The screen shows the result the user asked for.",
                     "false": "The screen doesn't show it: not done yet, done wrong, or still loading."
@@ -526,11 +546,13 @@ pub fn done_body(model: &str, request: &str, summary: &str, r: &str, jpeg: &[u8]
 
 /// Probability that the screen shows the task done. None without a decider
 /// or an answer.
-pub fn finished(cfg: &DeciderConfig, request: &str, summary: &str, jpeg: &[u8]) -> Option<f64> {
+pub fn finished(cfg: &DeciderConfig, request: &str, summary: &str, jpeg: &[u8], before: Option<&[u8]>) -> Option<f64> {
     let t = Instant::now();
-    let v = ask(cfg, &done_body(&cfg.model, request, summary, &image_ref(), jpeg))?;
+    let r = image_ref();
+    let b = format!("{r}-before");
+    let v = ask(cfg, &done_body(&cfg.model, request, summary, &r, jpeg, before.map(|img| (b.as_str(), img))))?;
     let p = v.get("answers")?.get("done")?.get("noul")?.as_f64()?;
-    log::info!("decider: done {summary:?}: {p:.2} in {:?}", t.elapsed());
+    log::info!("decider: done {summary:?}: {p:.2} in {:?} (before and after: {})", t.elapsed(), before.is_some());
     Some(p)
 }
 
@@ -758,10 +780,17 @@ mod tests {
         assert_eq!(done_call(Some(0.1)), DoneCall::Hold);
         assert_eq!(done_call(Some(0.5)), DoneCall::Rules);
         assert_eq!(done_call(None), DoneCall::Rules);
-        let b = done_body("jev", "like his latest post", "Liked the post", "screen-2", b"jpg");
+        let b = done_body("jev", "like his latest post", "Liked the post", "screen-2", b"jpg", None);
         assert_eq!(b["questions"]["done"]["type"], "noul");
         assert_eq!(b["state"]["agent_says"], "Liked the post");
         assert!(b["assets"].get("screen-2").is_some());
+        assert!(b["questions"]["done"]["instructions"].as_str().unwrap().contains("`screen-2`"));
+        // With the screen before the last action, both go and are compared.
+        let b = done_body("jev", "polish the text", "Polished it", "screen-3", b"after", Some(("screen-3-before", b"before")));
+        assert!(b["assets"].get("screen-3").is_some() && b["assets"].get("screen-3-before").is_some());
+        assert_eq!(b["state"]["before"], "screen-3-before");
+        let q = b["questions"]["done"]["instructions"].as_str().unwrap();
+        assert!(q.contains("`screen-3-before`") && q.contains("`screen-3`") && q.contains("small changes"), "{q}");
     }
 
     #[test]
@@ -769,7 +798,7 @@ mod tests {
         let cfg = DeciderConfig { api_key_env: "OPEN_SKYDIVE_TEST_NO_SUCH_KEY".into(), ..Default::default() };
         let e = el("AXButton", "Close", 0.0, 0.0, 10.0, 10.0);
         assert_eq!(choose(&cfg, "", "Close", (0.0, 0.0), None, &[e], Some(b"jpg")), None);
-        assert_eq!(finished(&cfg, "", "done", b"jpg"), None);
+        assert_eq!(finished(&cfg, "", "done", b"jpg", None), None);
     }
 
     /// Real calls against Jev with the clicks that went wrong in real
@@ -840,6 +869,26 @@ mod tests {
             right += (got == Some(Decision::Pick(want.clone()))) as usize;
         }
         println!("jev_probe: {right}/{} right", cases.len());
+    }
+
+    /// The done check on real screenshots, with and without the one before:
+    /// PROBE_AFTER=<jpeg> [PROBE_BEFORE=<jpeg>] PROBE_REQUEST=… PROBE_SUMMARY=…
+    /// `cargo test --release jev_done_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn jev_done_probe() {
+        let cfg = DeciderConfig::default();
+        let _ = env_logger::builder().is_test(true).filter_module("open_skydive", log::LevelFilter::Info).try_init();
+        let after = std::fs::read(std::env::var("PROBE_AFTER").expect("PROBE_AFTER")).expect("after");
+        let before = std::env::var("PROBE_BEFORE").ok().map(|p| std::fs::read(p).expect("before"));
+        let request = std::env::var("PROBE_REQUEST").unwrap_or_default();
+        let summary = std::env::var("PROBE_SUMMARY").unwrap_or_default();
+        let one = finished(&cfg, &request, &summary, &after, None);
+        println!("DONE one screen: {one:?} -> {:?}", done_call(one));
+        if let Some(b) = &before {
+            let two = finished(&cfg, &request, &summary, &after, Some(b));
+            println!("DONE before+after: {two:?} -> {:?}", done_call(two));
+        }
     }
 
     /// Jev's box on a real screenshot: PROBE_FRAME=<jpeg> PROBE_TARGET=Like
