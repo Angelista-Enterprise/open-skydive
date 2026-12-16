@@ -5,6 +5,9 @@
 //! screen, a click aimed at the wrong element), a short note is recorded
 //! against the app it happened in. The same mistake again raises its count.
 //! The most frequent and recent notes go into the next session's prompt.
+//! The user can also teach it directly ("note this down"): the model saves
+//! that with the `remember` tool, and it goes into every later prompt ahead
+//! of the automatic notes.
 //! The file is `lessons.json` next to the config; delete it to start over.
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +23,10 @@ pub struct Lesson {
     pub count: u32,
     /// Unix seconds of the last time.
     pub last: u64,
+    /// Saved because the user asked (the `remember` tool), not noticed by
+    /// the agent. Kept ahead of mistakes and shown first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taught: bool,
 }
 
 /// A recognisable mistake.
@@ -64,6 +71,10 @@ impl Lessons {
     const KEEP: usize = 60;
     /// Given to the model at most.
     const SHOW: usize = 8;
+    /// What the user taught, shown at most.
+    const SHOW_TAUGHT: usize = 12;
+    /// Longest note the user can have saved, in characters.
+    const NOTE_MAX: usize = 300;
 
     pub fn file() -> PathBuf {
         crate::config::Config::dir().join("lessons.json")
@@ -86,14 +97,44 @@ impl Lessons {
                 l.count += 1;
                 l.last = now;
             }
-            None => self.list.push(Lesson { app: app.to_string(), note, count: 1, last: now }),
+            None => self.list.push(Lesson { app: app.to_string(), note, count: 1, last: now, taught: false }),
         }
-        if self.list.len() > Self::KEEP {
-            self.list.sort_by(|a, b| b.count.cmp(&a.count).then(b.last.cmp(&a.last)));
-            self.list.truncate(Self::KEEP);
-        }
+        self.trim();
         log::info!("lessons: {mistake:?} in {app:?}");
         self.save();
+    }
+
+    /// Save something the user asked to be remembered, in `app`. Returns
+    /// the tool result for the model.
+    pub fn teach(&mut self, app: &str, note: &str, now: u64) -> String {
+        let note: String = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        if note.is_empty() {
+            return "Nothing saved: the note was empty.".into();
+        }
+        let note = if note.chars().count() > Self::NOTE_MAX {
+            note.chars().take(Self::NOTE_MAX).collect::<String>() + "\u{2026}"
+        } else {
+            note
+        };
+        if let Some(l) = self.list.iter_mut().find(|l| l.taught && l.note.eq_ignore_ascii_case(&note)) {
+            l.last = now;
+            self.save();
+            return "Already saved; it is in your instructions for every session.".into();
+        }
+        self.list.push(Lesson { app: app.to_string(), note, count: 1, last: now, taught: true });
+        self.trim();
+        log::info!("lessons: taught in {app:?}");
+        self.save();
+        "Saved. It will be in your instructions in every later session. Tell the user in a few words.".into()
+    }
+
+    /// Keep at most KEEP: what the user taught first, then the most
+    /// repeated and recent mistakes.
+    fn trim(&mut self) {
+        if self.list.len() > Self::KEEP {
+            self.list.sort_by(|a, b| b.taught.cmp(&a.taught).then(b.count.cmp(&a.count)).then(b.last.cmp(&a.last)));
+            self.list.truncate(Self::KEEP);
+        }
     }
 
     fn save(&self) {
@@ -116,13 +157,24 @@ impl Lessons {
         if self.list.is_empty() {
             return String::new();
         }
-        let mut list: Vec<&Lesson> = self.list.iter().collect();
-        list.sort_by(|a, b| b.count.cmp(&a.count).then(b.last.cmp(&a.last)));
-        let mut s = String::from("\n\nLessons from earlier sessions (mistakes not to repeat):\n");
-        for l in list.into_iter().take(Self::SHOW) {
-            let at = if l.app.is_empty() { String::new() } else { format!("In {}: ", l.app) };
-            let times = if l.count > 1 { format!(" ({} times)", l.count) } else { String::new() };
-            s.push_str(&format!("- {at}{}{times}\n", l.note));
+        let at = |l: &Lesson| if l.app.is_empty() { String::new() } else { format!("In {}: ", l.app) };
+        let mut s = String::new();
+        let mut taught: Vec<&Lesson> = self.list.iter().filter(|l| l.taught).collect();
+        if !taught.is_empty() {
+            taught.sort_by_key(|l| std::cmp::Reverse(l.last));
+            s.push_str("\n\nWhat the user taught you (follow it):\n");
+            for l in taught.into_iter().take(Self::SHOW_TAUGHT) {
+                s.push_str(&format!("- {}{}\n", at(l), l.note));
+            }
+        }
+        let mut list: Vec<&Lesson> = self.list.iter().filter(|l| !l.taught).collect();
+        if !list.is_empty() {
+            list.sort_by(|a, b| b.count.cmp(&a.count).then(b.last.cmp(&a.last)));
+            s.push_str("\n\nLessons from earlier sessions (mistakes not to repeat):\n");
+            for l in list.into_iter().take(Self::SHOW) {
+                let times = if l.count > 1 { format!(" ({} times)", l.count) } else { String::new() };
+                s.push_str(&format!("- {}{}{times}\n", at(l), l.note));
+            }
         }
         s
     }
@@ -140,6 +192,15 @@ pub fn note(mistake: Mistake) {
     }
     let app = crate::apps::front().unwrap_or_default();
     Lessons::load(&Lessons::file()).record(&app, &mistake, now());
+}
+
+/// Save what the user asked to be remembered (the `remember` tool).
+pub fn remember(note: &str) -> String {
+    if cfg!(test) {
+        return "Saved.".into();
+    }
+    let app = crate::apps::front().unwrap_or_default();
+    Lessons::load(&Lessons::file()).teach(&app, note, now())
 }
 
 /// The lessons section for a system prompt.
@@ -187,6 +248,26 @@ mod tests {
         let p = l.prompt();
         assert_eq!(p.matches("\n- ").count(), Lessons::SHOW);
         assert!(p.contains("“Button 3”"), "a repeated one is kept and shown");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn what_the_user_teaches_comes_first_and_is_kept() {
+        let path = temp("taught");
+        let mut l = Lessons::load(&path);
+        for i in 0..100 {
+            l.record("App", &Mistake::Misaimed { target: format!("Button {i}") }, 1000 + i);
+        }
+        let how = "To expand a LinkedIn post, move the mouse onto \u{201c}more\u{201d} first, then click.";
+        assert!(l.teach("Google Chrome", how, 5).starts_with("Saved"));
+        assert!(l.teach("Google Chrome", &format!("  {how} "), 6).starts_with("Already"), "the same note again is not a second one");
+        assert!(l.teach("", "   ", 7).starts_with("Nothing"), "an empty note is not saved");
+        let again = Lessons::load(&path);
+        let p = again.prompt();
+        let taught = p.find("What the user taught you").expect("a section for what the user taught");
+        assert!(p.contains(how), "kept although 100 newer mistakes were recorded");
+        assert!(taught < p.find("mistakes not to repeat").unwrap(), "the user's own words come first");
+        assert_eq!(p.matches(how).count(), 1);
         let _ = std::fs::remove_file(&path);
     }
 

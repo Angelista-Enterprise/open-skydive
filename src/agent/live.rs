@@ -1399,7 +1399,7 @@ mod live_probe {
                     }
                 }
                 Output::ToolCall(call) => {
-                    let is_action = !matches!(call.name.as_str(), "use_skill" | "done" | "say" | "ask_user" | "wait");
+                    let is_action = !matches!(call.name.as_str(), "use_skill" | "done" | "say" | "ask_user" | "wait" | "remember");
                     if is_action {
                         wrapup.action();
                     } else if call.name == "done" {
@@ -1676,16 +1676,22 @@ mod live_probe {
     #[ignore = "talks to the live model; needs the realtime key"]
     fn live_probe() {
         let cfg = crate::config::Config::load().expect("config");
-        let requests = [
-            "Open the Calculator app.",
-            "Write an email to test@example.com saying hi from Open Skydive.",
-            "Open YouTube.",
-        ];
+        // PROBE_REQUESTS="first|second" replaces the default requests.
+        let custom = std::env::var("PROBE_REQUESTS").unwrap_or_default();
+        let requests: Vec<&str> = if custom.trim().is_empty() {
+            vec![
+                "Open the Calculator app.",
+                "Write an email to test@example.com saying hi from Open Skydive.",
+                "Open YouTube.",
+            ]
+        } else {
+            custom.split('|').map(str::trim).filter(|q| !q.is_empty()).collect()
+        };
         let rounds: usize = std::env::var("PROBE_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
         let mut red = 0;
         // One session at a time: the key's quota refuses parallel ones.
         for round in 0..rounds {
-            for q in requests {
+            for &q in &requests {
                 let r = run(&cfg, q);
                 let bad = r.words_before_action > 3 || r.lines > 1 || r.repeats > 0 || r.first_action.is_none();
                 red += bad as usize;
