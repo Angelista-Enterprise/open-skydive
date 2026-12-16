@@ -989,6 +989,10 @@ impl super::Agent {
         if !matches!(self.check_click((sx, sy), Some(target)), crate::ax::Check::Unknown) {
             return None;
         }
+        // A board square is placed from the board's labels: no aim needed.
+        if self.board_click(Some(target)).is_some() {
+            return None;
+        }
         let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
         let found = crate::ax::named_on_screen();
         let marks = crate::ax::pick_landmarks(&found, (sx as f64, sy as f64), target, (w as f64, h as f64))
@@ -1633,11 +1637,15 @@ mod live_probe {
         let jpeg = std::fs::read(std::env::var("PROBE_FRAME").expect("PROBE_FRAME")).expect("frame");
         let ask = std::env::var("PROBE_ASK").unwrap_or_else(|_| "Click the square {t}.".into());
         let squares: Vec<String> = std::env::var("PROBE_SQUARES").expect("PROBE_SQUARES").split_whitespace().map(String::from).collect();
+        // PROBE_SIDE=black: the board as chess.html?black=1 draws it, from
+        // black's side (a1 top right).
+        let black = std::env::var("PROBE_SIDE").is_ok_and(|v| v == "black");
         let centre = |sq: &str| -> Option<(f64, f64)> {
             let mut c = sq.trim().chars();
             let f = "abcdefgh".find(c.next()?.to_ascii_lowercase())? as f64;
             let r = c.next()?.to_digit(10)? as f64;
-            (c.next().is_none() && (1.0..=8.0).contains(&r)).then_some((40.0 + 72.0 * f + 36.0, 80.0 + 72.0 * (8.0 - r) + 36.0))
+            let (col, row) = if black { (7.0 - f, r - 1.0) } else { (f, 8.0 - r) };
+            (c.next().is_none() && (1.0..=8.0).contains(&r)).then_some((40.0 + 72.0 * col + 36.0, 80.0 + 72.0 * row + 36.0))
         };
         let frame = (1280.0, 832.0);
         let image = std::env::var("PROBE_SPACE").is_ok_and(|v| v == "image");

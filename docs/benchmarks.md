@@ -69,6 +69,31 @@ calibration at the start of a call would not help. The live call therefore
 checks each new screen once, the first time a click there can't be confirmed.
 How that works: [live-calls.md](live-calls.md#the-aim-check).
 
+### From black's side: squares placed from the board's labels
+
+`bench/chess.html?plain=1&black=1` draws the board from black's side, as
+lichess does when you play black: a1 is in the top right. Gemini Live is much
+worse at aiming on that layout:
+
+| Black's side, 4 moves per session | Clicks on the named square |
+|---|---|
+| Model's aim alone | 2/15 |
+| Model's aim, with “read the file and rank labels” in the request | 0/24 |
+| Model's aim, with the aim check | 9/23 |
+| **Placed from the board's file and rank labels** | **every click lands on the square it names** |
+
+The model *names* the squares well: with the click tool's description, it
+named the right piece and square in 10 of 12 moves. So when a click target
+names a square (“c7”, “pawn at e7”) and nothing on screen confirms the point,
+Open Skydive reads the board's edge labels (the letters a–h and digits 1–8)
+from Accessibility. It then clicks at the file label's x and the rank label's
+y. That works whichever side the board faces. It is used only when all 16
+labels are there, each edge in a line, and evenly spaced.
+
+It was checked on a real page with real clicks: Chrome, black's side, both
+clicks aimed one square off on purpose. “c7” then “c6” played pawn c7–c6, with
+0 wasted clicks.
+
 ## Clicks on named controls
 
 When the page has Accessibility names, each click is checked before the mouse
@@ -206,6 +231,7 @@ Other options:
 | `PROBE_LANDMARKS="Name@x,y;…"` | asks the model to point at these named texts before the squares |
 | `PROBE_LANDMARK_FRAME` | shows the landmarks on a different screenshot |
 | `PROBE_SPACE=image` | pixel coordinates instead of 0–1000 |
+| `PROBE_SIDE=black` | score against the board from black's side (`chess.html?black=1`) |
 | `PROBE_DELAY_MS`, `PROBE_COPIES` | wait before asking, or send the frame several times |
 
 To play it in a real live call, open `bench/chess.html?plain=1` in your

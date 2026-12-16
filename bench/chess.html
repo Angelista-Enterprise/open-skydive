@@ -13,9 +13,12 @@
              only the model's aim decides where a click lands.
   default    each square is a button named for screen readers, e.g.
              "e2 white pawn", so clicks can be checked and found by name.
+  ?black=1   you play black: the board is drawn from black's side (a1 at
+             the top right, as chess sites do) and the computer moves first.
 
   The layout is fixed: the board's top-left corner is at (40, 80) and each
-  square is 72 px, so square centres are known exactly for scoring.
+  square is 72 px, so square centres are known exactly for scoring
+  (from black's side, file a is the rightmost column and rank 1 the top row).
 -->
 <style>
   html, body { margin: 0; background: #f4f1ea; font: 16px -apple-system, Helvetica, sans-serif; color: #222; }
@@ -49,7 +52,11 @@
   <div id="moves"></div>
 </div>
 <script>
-const PLAIN = new URLSearchParams(location.search).has("plain");
+const PARAMS = new URLSearchParams(location.search);
+const PLAIN = PARAMS.has("plain");
+// The side you play; the computer plays the other.
+const ME = PARAMS.has("black") ? "b" : "w", AI = ME === "w" ? "b" : "w";
+const SIDE = ME === "w" ? "white" : "black";
 const FILES = "abcdefgh";
 const NAMES = { p: "pawn", n: "knight", b: "bishop", r: "rook", q: "queen", k: "king" };
 const GLYPH = { p: "♟", n: "♞", b: "♝", r: "♜", q: "♛", k: "♚" };
@@ -115,7 +122,10 @@ function label(f, r) {
 }
 function render() {
   const el = document.getElementById("board"); el.innerHTML = "";
-  for (let r = 7; r >= 0; r--) for (let f = 0; f < 8; f++) {
+  for (let i = 0; i < 64; i++) {
+    // Rows top to bottom, columns left to right, as seen from your side.
+    const row = Math.floor(i / 8), col = i % 8;
+    const r = ME === "w" ? 7 - row : row, f = ME === "w" ? col : 7 - col;
     const p = board[r][f];
     const sq = document.createElement(PLAIN ? "div" : "button");
     sq.className = "sq " + ((f + r) % 2 ? "light" : "dark") + (p ? (p[0] === "w" ? " white" : " black") : "");
@@ -137,8 +147,8 @@ function status(s) { document.getElementById("status").textContent = s; }
 function clicked(f, r) {
   stats.clicks++;
   const p = board[r][f], name = sqName(f, r);
-  if (over || turn !== "w") { stats.wasted++; say(`clicked: ${name} (not your turn)`); return render(); }
-  if (p && p[0] === "w") {
+  if (over || turn !== ME) { stats.wasted++; say(`clicked: ${name} (not your turn)`); return render(); }
+  if (p && p[0] === ME) {
     selected = [f, r]; say(`clicked: ${name}, selected the ${NAMES[p[1]]}`);
   } else if (selected) {
     const ok = legal(board, ...selected).some(([tf, tr]) => tf === f && tr === r);
@@ -153,28 +163,36 @@ function move(from, to) {
   const piece = board[from[1]][from[0]], taken = board[to[1]][to[0]];
   const text = `${NAMES[piece[1]]} ${sqName(...from)}-${sqName(...to)}${taken ? " takes " + NAMES[taken[1]] : ""}`;
   board = apply(board, from, to); selected = null; last = [from, to];
-  history.push((turn === "w" ? "you: " : "computer: ") + text);
-  if (turn === "w") { stats.moves++; say(`clicked: ${sqName(...to)}, moved ${text}`); }
+  history.push((turn === ME ? "you: " : "computer: ") + text);
+  if (turn === ME) { stats.moves++; say(`clicked: ${sqName(...to)}, moved ${text}`); }
   turn = turn === "w" ? "b" : "w";
   render();
   const replies = allMoves(board, turn);
   if (!replies.length) {
     over = true;
-    status(inCheck(board, turn) ? (turn === "b" ? "Checkmate: you win" : "Checkmate: the computer wins") : "Stalemate: draw");
+    status(inCheck(board, turn) ? (turn === AI ? "Checkmate: you win" : "Checkmate: the computer wins") : "Stalemate: draw");
     return render();
   }
-  if (turn === "b") { status("Computer is thinking…"); setTimeout(computer, 400); }
-  else status(inCheck(board, "w") ? "Your move (white): you are in check" : "Your move (white)");
+  if (turn === AI) { status("Computer is thinking…"); setTimeout(computer, 400); }
+  else status(inCheck(board, ME) ? `Your move (${SIDE}): you are in check` : `Your move (${SIDE})`);
 }
 function computer() {
-  const moves = allMoves(board, "b");
+  const moves = allMoves(board, AI);
   let best = -1, pick = [];
   for (const m of moves) { const t = board[m[1][1]][m[1][0]]; const v = t ? VALUE[t[1]] : 0;
     if (v > best) { best = v; pick = [m]; } else if (v === best) pick.push(m); }
   const [from, to] = pick[Math.floor(Math.random() * pick.length)];
   move(from, to);
 }
-setup(); render();
+setup();
+if (ME === "b") {
+  // The edge labels follow the board.
+  document.querySelector(".ranks").innerHTML = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `<div>${n}</div>`).join("");
+  document.querySelector(".files").innerHTML = [..."hgfedcba"].map((c) => `<div>${c}</div>`).join("");
+  turn = AI; status("Computer is thinking…");
+  // White's first move comes right away, so a screenshot shows your turn.
+  computer();
+} else render();
 </script>
 </body>
 </html>

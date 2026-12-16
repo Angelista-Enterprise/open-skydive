@@ -89,7 +89,11 @@ Accessibility checks the point before the mouse moves:
   count.
 - **On something else:** the click is refused once, and the model is told what
   is really there. The same click again goes ahead.
-- **Unknown:** no Accessibility information (canvases, games, chess sites). On
+- **A chess square:** when the target names a square (“e2”, “pawn at e7”) and
+  nothing confirms the point, the click goes to the square's centre. That is
+  worked out from the board's file and rank labels, so it is right from
+  either side of the board.
+- **Unknown:** no Accessibility information (canvases, games). On
   a screen that hasn't been checked yet, the [aim check](#the-aim-check) runs
   first. On a checked screen, the click goes where it was aimed and the result
   says it couldn't be confirmed.

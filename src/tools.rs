@@ -148,7 +148,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "click",
-            description: "Click an element. Always give its (x, y), the middle of the element in the newest frame, in the coordinate space described in the system prompt, and name it in `target` (its label as on screen). Many things (board squares, canvases, games, icons) have no name the app can find, so the point is what lands; where the name is found, a point that is a little off is moved onto it.",
+            description: "Click an element. Always give its (x, y), the middle of the element in the newest frame, in the coordinate space described in the system prompt, and name it in `target` (its label as on screen). Many things (board squares, canvases, games, icons) have no name the app can find, so the point is what lands; where the name is found, a point that is a little off is moved onto it. On a chess board, put the square in target (\"e2\", \"e2 pawn\"): it is placed from the board's file and rank labels, so read them, as the board may be seen from black's side. A move is two clicks: the piece's square, then where it goes.",
             parameters: json!({"type": "object", "properties": {
                 "x": xy(), "y": xy(),
                 "target": {"type": "string", "description": "The visible label or name of what you are clicking, exactly as on screen, e.g. 'Polish', 'Compose', 'Send', 'Search mail'"},
