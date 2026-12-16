@@ -298,6 +298,34 @@ fn ask(cfg: &DeciderConfig, body: &Value) -> Option<Value> {
     }
 }
 
+/// A tiny real request to check the key and endpoint: Ok(how long it
+/// took), or the error in words.
+pub fn ping(cfg: &DeciderConfig) -> Result<Duration, String> {
+    let key = cfg.api_key().ok_or("no key")?;
+    let t = Instant::now();
+    let url = format!("{}{}", cfg.base_url.trim_end_matches('/'), cfg.path);
+    let body = json!({
+        "model": cfg.model,
+        "state": "The settings page is checking the connection.",
+        "questions": {"check": {"type": "noul", "instructions": "Is this a connection check?"}},
+    });
+    let r = client(Duration::from_millis(cfg.timeout_ms))
+        .post(url)
+        .timeout(Duration::from_secs(10))
+        .bearer_auth(key)
+        .json(&body)
+        .send()
+        .map_err(|e| e.to_string())?;
+    let status = r.status();
+    let v: Value = r.json().map_err(|e| format!("{status}: {e}"))?;
+    if !status.is_success() {
+        let msg = v.get("error").map(|e| e.to_string()).unwrap_or_else(|| v.to_string());
+        return Err(format!("{status}: {}", msg.chars().take(200).collect::<String>()));
+    }
+    v.get("answers").and_then(|a| a.get("check")).ok_or_else(|| "no answer in the response".to_string())?;
+    Ok(t.elapsed())
+}
+
 /// Ask where a click goes. `screen`: the newest screenshot, sent only
 /// when nothing at the point could be read. None when the decider isn't
 /// set up, fails, is slow, or isn't sure: the caller keeps its answer.

@@ -47,6 +47,9 @@ pub struct SettingsPage {
     mcp_form: McpForm,
     /// "Paste a new key" for the realtime provider.
     rt_key: String,
+    /// "Paste a new key" for the decider, and its connection check.
+    jev_key: String,
+    jev_test: Arc<parking_lot::Mutex<Option<Result<String, String>>>>,
     /// Lid-closed mode: whether system sleep is off (read from pmset), and
     /// the result of the last switch (runs off the UI thread: macOS asks
     /// for a password).
@@ -107,6 +110,8 @@ impl SettingsPage {
             confirm_delete: None,
             mcp_form: McpForm::default(),
             rt_key: String::new(),
+            jev_key: String::new(),
+            jev_test: Default::default(),
             lid: Arc::new(parking_lot::Mutex::new(LidState { on: Some(crate::awake::lid_mode()), ..Default::default() })),
         }
     }
@@ -149,6 +154,7 @@ impl SettingsPage {
                     self.model_section(ui, pal);
                     self.voice_section(ui, pal);
                     self.live_section(ui, pal);
+                    self.decider_section(ui, pal);
                     self.behavior_section(ui, pal);
                     self.overlay_section(ui, pal);
                     self.skills_section(ui, pal);
@@ -382,6 +388,83 @@ impl SettingsPage {
                     });
                 }
             }
+        });
+    }
+
+    fn decider_section(&mut self, ui: &mut Ui, pal: &Palette) {
+        section(ui, pal, "Decision model (Jev)");
+        let status = &mut self.status;
+        let new_key = &mut self.jev_key;
+        let test = self.jev_test.clone();
+        let d = &mut self.draft.decider;
+        card(ui, pal, |ui| {
+            let mut on = d.is_some();
+            row(ui, pal, "", |ui| {
+                ui.checkbox(&mut on, "Settle unsure clicks and check \"done\" with TypeSafe's Jev");
+            });
+            if on != d.is_some() {
+                *d = on.then(crate::config::DeciderConfig::default);
+            }
+            row(ui, pal, "", |ui| {
+                ui.label(
+                    RichText::new(
+                        "Asked only when a click's target is unclear or a task's end isn't confirmed; \
+                         about 0.1 s each. Its answer counts only when it is sure. Screenshots are sent \
+                         only for clicks on things nothing on screen names.",
+                    )
+                    .size(12.0)
+                    .color(pal.muted),
+                );
+            });
+            let Some(c) = d.as_mut() else { return };
+            row(ui, pal, "Endpoint", |ui| {
+                text(ui, &mut c.base_url, "https://api.typesafe.ai", 260.0);
+            });
+            row(ui, pal, "Model", |ui| {
+                text(ui, &mut c.model, "jev-latest", 260.0);
+            });
+            row(ui, pal, "Use at confidence", |ui| {
+                ui.add(egui::Slider::new(&mut c.min_confidence, 0.5..=0.95));
+            });
+            row(ui, pal, "API key", |ui| {
+                let src = key_source(c.api_key.as_deref(), &c.api_key_env, c.api_key_file.as_deref());
+                ui.label(RichText::new(src).size(12.5).color(pal.muted));
+            });
+            row(ui, pal, "New key", |ui| {
+                ui.add(egui::TextEdit::singleline(new_key).password(true).hint_text("Paste a key").desired_width(260.0));
+                if ui.add_enabled(!new_key.trim().is_empty(), egui::Button::new("Save key")).clicked() {
+                    match write_key_file(&c.base_url, new_key.trim()) {
+                        Ok(display) => {
+                            c.api_key_file = Some(display.clone());
+                            *status = Some((format!("Key written to {display}. Press Save to use it."), true));
+                        }
+                        Err(e) => *status = Some((format!("Couldn't write the key: {e:#}"), false)),
+                    }
+                    new_key.clear();
+                }
+            });
+            row(ui, pal, "", |ui| {
+                if ui.button("Check connection").clicked() {
+                    *test.lock() = Some(Ok("checking…".into()));
+                    let cfg = c.clone();
+                    let test = test.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let r = crate::decider::ping(&cfg).map(|t| format!("Jev answered in {} ms", t.as_millis()));
+                        *test.lock() = Some(r);
+                        ctx.request_repaint();
+                    });
+                }
+                match &*test.lock() {
+                    Some(Ok(m)) => {
+                        ui.label(RichText::new(m).size(12.5).color(pal.muted));
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(format!("Failed: {e}")).size(12.5).color(pal.danger));
+                    }
+                    None => {}
+                }
+            });
         });
     }
 
