@@ -1,0 +1,264 @@
+//! Instant commands: a short list of exact phrasings ("scroll down",
+//! "next tab", "zoom in", "go back", "again") run at once, without a model
+//! call. Anything longer or looser ("scroll down to the comments", "go back
+//! to the inbox") is a task and goes to the model as before.
+//!
+//! Only used while the agent is idle and not in a live call: during a task
+//! or a call the model is already acting, and doing it here too would do
+//! it twice.
+
+use std::time::{Duration, Instant};
+
+/// How long "again" / "a little more" refer to the last instant command.
+pub const REPEAT_WINDOW: Duration = Duration::from_secs(15);
+
+/// Scroll steps (lines). A page is most of a window, so a little context stays.
+const STEP: i32 = 8;
+const LITTLE: i32 = 3;
+const LOT: i32 = 25;
+const PAGE: i32 = 18;
+const MAX_LINES: i32 = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cmd {
+    /// Scroll by `lines`: positive = down.
+    Scroll(i32),
+    /// One key chord, as `control::key_combo` takes it.
+    Key(&'static str),
+}
+
+impl Cmd {
+    /// What the feed says it did.
+    pub fn describe(&self) -> String {
+        match self {
+            Cmd::Scroll(l) if *l > 0 => format!("scrolled down {l} lines"),
+            Cmd::Scroll(l) => format!("scrolled up {} lines", -l),
+            Cmd::Key(k) => format!("pressed {k}"),
+        }
+    }
+}
+
+/// The instant command `text` asks for, or None (send it to the model).
+/// `front` is the app in front: page shortcuts (back, reload, find…) mean
+/// something else outside a browser, so they only run in one. `last` is the
+/// last instant command and when it ran, for "again" and "a little more".
+pub fn parse(text: &str, front: Option<&str>, last: Option<(Instant, &Cmd)>) -> Option<Cmd> {
+    let t = clean(text);
+    if t.is_empty() {
+        return None;
+    }
+    let recent = last.filter(|(at, _)| at.elapsed() <= REPEAT_WINDOW).map(|(_, c)| c);
+    match t.as_str() {
+        "again" | "do that again" | "do it again" | "once more" | "one more time" | "same again" => {
+            return recent.cloned();
+        }
+        "a little more" | "a bit more" | "a little bit more" | "little more" | "bit more" => {
+            return match recent {
+                Some(Cmd::Scroll(l)) => Some(Cmd::Scroll(l.signum() * (l.abs() / 2).max(1))),
+                _ => None,
+            };
+        }
+        "more" | "keep going" | "keep scrolling" | "further" => {
+            return match recent {
+                Some(c @ Cmd::Scroll(_)) => Some(c.clone()),
+                _ => None,
+            };
+        }
+        _ => {}
+    }
+    if let Some(c) = scroll(&t) {
+        return Some(c);
+    }
+    let key = match t.as_str() {
+        "next tab" | "go to the next tab" | "switch to the next tab" => "ctrl+tab",
+        "previous tab" | "prev tab" | "go to the previous tab" | "switch to the previous tab" => "ctrl+shift+tab",
+        "zoom in" => "cmd+=",
+        "zoom out" => "cmd+-",
+        "reset zoom" | "actual size" => "cmd+0",
+        "undo" | "undo that" | "undo it" => "cmd+z",
+        _ => return browser_key(&t, front).map(Cmd::Key),
+    };
+    Some(Cmd::Key(key))
+}
+
+/// Page shortcuts, only when a browser is in front.
+fn browser_key(t: &str, front: Option<&str>) -> Option<&'static str> {
+    let key = match t {
+        "back" | "go back" | "go back a page" | "previous page" => "cmd+[",
+        "go forward" | "forward a page" => "cmd+]",
+        "reload" | "refresh" | "reload the page" | "refresh the page" | "reload this page" | "refresh this page" => {
+            "cmd+r"
+        }
+        "new tab" | "open a new tab" | "open new tab" => "cmd+t",
+        "find" | "find on page" | "find on this page" | "open find" | "search this page" | "search the page" => {
+            "cmd+f"
+        }
+        "scroll to the top" | "go to the top" | "top of the page" | "back to the top" => "cmd+up",
+        "scroll to the bottom" | "go to the bottom" | "bottom of the page" => "cmd+down",
+        _ => return None,
+    };
+    front.is_some_and(crate::apps::is_browser).then_some(key)
+}
+
+fn scroll(t: &str) -> Option<Cmd> {
+    let words: Vec<&str> = t.split(' ').collect();
+    let (dir, rest) = match words.as_slice() {
+        ["page", "down"] => return Some(Cmd::Scroll(PAGE)),
+        ["page", "up"] => return Some(Cmd::Scroll(-PAGE)),
+        ["scroll" | "go" | "move", d, rest @ ..] if matches!(*d, "up" | "down") => (*d, rest),
+        _ => return None,
+    };
+    let sign = if dir == "down" { 1 } else { -1 };
+    // "go up" alone is not a scroll ("go up a level" in a folder…).
+    if words[0] != "scroll" && !rest.iter().any(|w| is_page(w)) {
+        return None;
+    }
+    let lines = match rest {
+        [] | ["more"] => STEP,
+        ["a", "little"] | ["a", "bit"] | ["a", "little", "bit"] | ["slightly"] => LITTLE,
+        ["a", "lot"] => LOT,
+        ["by", rest @ ..] => return scroll(&format!("scroll {dir} {}", rest.join(" "))),
+        [n] | [n, "times" | "notches" | "steps"] => count(n)? * 3,
+        [n, "lines" | "line"] => count(n)?,
+        ["half", "a", unit] | ["half", unit] if is_page(unit) => PAGE / 2,
+        [n, unit] | [n, "full" | "whole", unit] if is_page(unit) => count(n)? * PAGE,
+        _ => return None,
+    };
+    Some(Cmd::Scroll(sign * lines.clamp(1, MAX_LINES)))
+}
+
+fn is_page(w: &str) -> bool {
+    matches!(w, "page" | "pages" | "screen" | "screens")
+}
+
+fn count(w: &str) -> Option<i32> {
+    let n = match w {
+        "a" | "one" => 1,
+        "two" => 2,
+        "three" => 3,
+        "four" => 4,
+        "five" => 5,
+        _ => w.parse().ok().filter(|n| (1..=40).contains(n))?,
+    };
+    Some(n)
+}
+
+/// Lowercase, without polite padding or end punctuation.
+fn clean(text: &str) -> String {
+    let t = text.to_lowercase().replace([',', '\u{2019}'], " ");
+    let t = t.trim().trim_end_matches(['.', '!', '?', ' ']);
+    let mut t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    loop {
+        let before = t.len();
+        for pre in ["please ", "can you ", "could you ", "hey skydive ", "skydive ", "okay ", "ok ", "now "] {
+            if let Some(rest) = t.strip_prefix(pre) {
+                t = rest.to_string();
+            }
+        }
+        for suf in [" please", " now", " for me"] {
+            if let Some(rest) = t.strip_suffix(suf) {
+                t = rest.to_string();
+            }
+        }
+        if t.len() == before {
+            return t;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> Option<Cmd> {
+        parse(s, Some("Google Chrome"), None)
+    }
+
+    #[test]
+    fn scrolls() {
+        assert_eq!(p("scroll down"), Some(Cmd::Scroll(STEP)));
+        assert_eq!(p("Scroll up."), Some(Cmd::Scroll(-STEP)));
+        assert_eq!(p("please scroll down a little"), Some(Cmd::Scroll(LITTLE)));
+        assert_eq!(p("scroll down a lot"), Some(Cmd::Scroll(LOT)));
+        assert_eq!(p("scroll down 5"), Some(Cmd::Scroll(15)));
+        assert_eq!(p("scroll down by 2 lines"), Some(Cmd::Scroll(2)));
+        assert_eq!(p("scroll down a page"), Some(Cmd::Scroll(PAGE)));
+        assert_eq!(p("go down two pages"), Some(Cmd::Scroll(2 * PAGE)));
+        assert_eq!(p("scroll up half a page"), Some(Cmd::Scroll(-PAGE / 2)));
+        assert_eq!(p("page down"), Some(Cmd::Scroll(PAGE)));
+        assert_eq!(p("Can you scroll down, please?"), Some(Cmd::Scroll(STEP)));
+    }
+
+    #[test]
+    fn keys() {
+        assert_eq!(p("next tab"), Some(Cmd::Key("ctrl+tab")));
+        assert_eq!(p("previous tab"), Some(Cmd::Key("ctrl+shift+tab")));
+        assert_eq!(p("Zoom in"), Some(Cmd::Key("cmd+=")));
+        assert_eq!(p("zoom out"), Some(Cmd::Key("cmd+-")));
+        assert_eq!(p("go back"), Some(Cmd::Key("cmd+[")));
+        assert_eq!(p("refresh the page"), Some(Cmd::Key("cmd+r")));
+        assert_eq!(p("scroll to the top"), Some(Cmd::Key("cmd+up")));
+        assert_eq!(p("undo"), Some(Cmd::Key("cmd+z")));
+    }
+
+    #[test]
+    fn every_key_can_be_pressed() {
+        let all = [
+            "next tab", "previous tab", "zoom in", "zoom out", "reset zoom", "undo", "go back", "go forward",
+            "reload", "new tab", "find", "scroll to the top", "scroll to the bottom",
+        ];
+        for s in all {
+            let Some(Cmd::Key(k)) = p(s) else { panic!("{s}") };
+            assert!(crate::control::parse_combo(k).is_ok(), "{s} → {k}");
+        }
+    }
+
+    #[test]
+    fn page_keys_only_in_a_browser() {
+        assert_eq!(parse("go back", Some("Finder"), None), None);
+        assert_eq!(parse("reload", Some("Xcode"), None), None);
+        assert_eq!(parse("find", None, None), None);
+        // Global ones work anywhere.
+        assert_eq!(parse("undo", Some("Notes"), None), Some(Cmd::Key("cmd+z")));
+        assert_eq!(parse("scroll down", Some("Notes"), None), Some(Cmd::Scroll(STEP)));
+    }
+
+    #[test]
+    fn again_repeats_the_last_one_for_a_while() {
+        let last = Cmd::Scroll(PAGE);
+        let now = Instant::now();
+        assert_eq!(parse("again", None, Some((now, &last))), Some(Cmd::Scroll(PAGE)));
+        assert_eq!(parse("a little more", None, Some((now, &last))), Some(Cmd::Scroll(PAGE / 2)));
+        assert_eq!(parse("more", None, Some((now, &last))), Some(Cmd::Scroll(PAGE)));
+        let up = Cmd::Scroll(-LITTLE);
+        assert_eq!(parse("a little more", None, Some((now, &up))), Some(Cmd::Scroll(-1)));
+        let tab = Cmd::Key("ctrl+tab");
+        assert_eq!(parse("again", None, Some((now, &tab))), Some(Cmd::Key("ctrl+tab")));
+        assert_eq!(parse("more", None, Some((now, &tab))), None);
+        // Nothing recent: "again" is for the model.
+        assert_eq!(parse("again", None, None), None);
+        if let Some(old) = now.checked_sub(REPEAT_WINDOW + Duration::from_secs(1)) {
+            assert_eq!(parse("again", None, Some((old, &last))), None);
+        }
+    }
+
+    #[test]
+    fn tasks_go_to_the_model() {
+        for s in [
+            "scroll down to the comments",
+            "scroll down and click the first result",
+            "go back to the inbox",
+            "go up",
+            "go down the list",
+            "open a new tab and search for cats",
+            "find Jev on this page",
+            "zoom in on the chart",
+            "next",
+            "scroll down 500",
+            "undo the last email",
+            "open safari",
+        ] {
+            assert_eq!(p(s), None, "{s}");
+        }
+    }
+}
