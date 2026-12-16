@@ -298,6 +298,23 @@ impl Agent {
         let front = crate::apps::front();
         let last = self.last_instant.as_ref().map(|(at, c)| (*at, c));
         let Some(mut cmd) = crate::instant::parse(text, front.as_deref(), last) else { return false };
+        match &cmd {
+            // At the pointer: not when it's on our own window (the user
+            // just typed there).
+            crate::instant::Cmd::Click { .. } => {
+                let (x, y) = self.ctl.as_ref().map(|c| c.cursor()).unwrap_or((0, 0));
+                let p = egui::pos2(x as f32, y as f32);
+                let ui = self.shared.ui.lock();
+                if ui.chat_rect.is_some_and(|r| r.contains(p)) || ui.bar_rect.is_some_and(|r| r.expand(4.0).contains(p)) {
+                    return false;
+                }
+            }
+            // Where the focus is: not into our own text box.
+            crate::instant::Cmd::Type(_) if front.as_deref().is_some_and(|f| crate::apps::same_app(f, "Open Skydive")) => {
+                return false;
+            }
+            _ => {}
+        }
         if let crate::instant::Cmd::Open(name) = &cmd {
             // Only an app we can name for sure; anything else is for the model.
             match crate::apps::pick_app(&crate::apps::installed(), name) {
@@ -333,6 +350,12 @@ impl Agent {
             }
             crate::instant::Cmd::Key(k) => self.ctl_mut().and_then(|c| c.key_combo(k)),
             crate::instant::Cmd::Press(k) => self.ctl_mut().and_then(|c| c.key_combo(k)),
+            crate::instant::Cmd::Click { button, count } => {
+                let (x, y) = self.ctl.as_ref().map(|c| c.cursor()).unwrap_or((0, 0));
+                let b = button_from(button);
+                self.ctl_mut().and_then(|c| c.click(x, y, b, *count))
+            }
+            crate::instant::Cmd::Type(text) => self.ctl_mut().and_then(|c| c.type_text(text)),
             crate::instant::Cmd::Open(app) => {
                 let r = open_app(app);
                 if r.is_ok() {
