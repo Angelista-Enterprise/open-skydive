@@ -30,6 +30,10 @@ pub enum Cmd {
     /// Open an app by the name the user said (the agent checks that it's
     /// installed; if not, the phrase goes to the model).
     Open(String),
+    /// Click where the pointer is: "left" or "right", once or twice.
+    Click { button: &'static str, count: u32 },
+    /// Type this text where the focus is.
+    Type(String),
 }
 
 impl Cmd {
@@ -41,6 +45,10 @@ impl Cmd {
             Cmd::Key(k) => format!("pressed {k}"),
             Cmd::Press(k) => format!("pressed {k}"),
             Cmd::Open(a) => format!("opened {a}"),
+            Cmd::Click { button: "right", .. } => "right-clicked at the pointer".into(),
+            Cmd::Click { count: 2, .. } => "double-clicked at the pointer".into(),
+            Cmd::Click { .. } => "clicked at the pointer".into(),
+            Cmd::Type(t) => format!("typed \u{201c}{t}\u{201d}"),
         }
     }
 }
@@ -76,7 +84,7 @@ pub fn parse(text: &str, front: Option<&str>, last: Option<(Instant, &Cmd)>) -> 
     if let Some(c) = scroll(&t) {
         return Some(c);
     }
-    if let Some(c) = press(&t).or_else(|| open(&t)) {
+    if let Some(c) = press(&t).or_else(|| open(&t)).or_else(|| click(&t)).or_else(|| typed(text)) {
         return Some(c);
     }
     let key = match t.as_str() {
@@ -168,6 +176,40 @@ fn open(t: &str) -> Option<Cmd> {
         return None;
     }
     Some(Cmd::Open(name.to_string()))
+}
+
+/// "click", "click here", "double click", "right click" at the pointer.
+fn click(t: &str) -> Option<Cmd> {
+    let t = ["here", "there", "it", "that"].iter().fold(t.to_string(), |t, w| {
+        t.strip_suffix(&format!(" {w}")).map(str::to_string).unwrap_or(t)
+    });
+    match t.replace('-', " ").as_str() {
+        "click" | "left click" => Some(Cmd::Click { button: "left", count: 1 }),
+        "double click" => Some(Cmd::Click { button: "left", count: 2 }),
+        "right click" => Some(Cmd::Click { button: "right", count: 1 }),
+        _ => None,
+    }
+}
+
+/// "type hello world", "type \"Thanks!\"": the text as said (case kept).
+/// "type a reply to Anna" asks for writing, not these words: the model.
+fn typed(text: &str) -> Option<Cmd> {
+    let raw = text.trim();
+    let lower = raw.to_lowercase();
+    let start = ["please type ", "type "].iter().find_map(|p| lower.starts_with(p).then_some(p.len()))?;
+    let rest = raw[start..].trim();
+    let quoted = rest.len() >= 2
+        && ((rest.starts_with('"') && rest.ends_with('"')) || (rest.starts_with('\u{201c}') && rest.ends_with('\u{201d}')));
+    let words = if quoted {
+        rest.trim_matches(|c| c == '"' || c == '\u{201c}' || c == '\u{201d}').to_string()
+    } else {
+        let first = rest.split_whitespace().next().unwrap_or("").to_lowercase();
+        if matches!(first.as_str(), "a" | "an" | "the" | "my" | "some" | "out" | "up" | "in" | "into" | "it" | "this" | "that") {
+            return None;
+        }
+        rest.to_string()
+    };
+    (!words.is_empty() && words.chars().count() <= 200 && !words.contains('\n')).then_some(Cmd::Type(words))
 }
 
 fn is_page(w: &str) -> bool {
@@ -297,6 +339,19 @@ mod tests {
         assert_eq!(p("open slack and message dana"), None);
         assert_eq!(p("open a new window"), None);
         assert_eq!(p("open it"), None);
+    }
+
+    #[test]
+    fn clicks_and_typing_at_the_pointer() {
+        assert_eq!(p("click"), Some(Cmd::Click { button: "left", count: 1 }));
+        assert_eq!(p("Click here."), Some(Cmd::Click { button: "left", count: 1 }));
+        assert_eq!(p("double-click it"), Some(Cmd::Click { button: "left", count: 2 }));
+        assert_eq!(p("right click"), Some(Cmd::Click { button: "right", count: 1 }));
+        assert_eq!(p("click the blue button"), None);
+        assert_eq!(p("type Hello World"), Some(Cmd::Type("Hello World".into())));
+        assert_eq!(p("type \"Thanks, see you Monday!\""), Some(Cmd::Type("Thanks, see you Monday!".into())));
+        assert_eq!(p("type a reply to Anna"), None);
+        assert_eq!(p("type out my address"), None);
     }
 
     #[test]
