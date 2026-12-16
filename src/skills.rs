@@ -27,6 +27,7 @@ const MAX_DESC_CHARS: usize = 240;
 
 /// Skills shipped with the app: (folder name, SKILL.md).
 const BUNDLED: &[(&str, &str)] = &[
+    ("recovering", include_str!("../skills/recovering/SKILL.md")),
     ("browser", include_str!("../skills/browser/SKILL.md")),
     ("email", include_str!("../skills/email/SKILL.md")),
     ("calendar", include_str!("../skills/calendar/SKILL.md")),
@@ -669,6 +670,20 @@ mod tests {
             assert_eq!(p.name.as_deref(), Some(*name), "name of {name}");
             assert!(p.description.as_deref().is_some_and(|d| d.len() > 30), "description of {name}");
             assert!(p.body.lines().count() >= 20, "body of {name}");
+        }
+    }
+
+    #[test]
+    fn a_recovery_playbook_is_bundled() {
+        let (_, text) = BUNDLED.iter().find(|(n, _)| *n == "recovering").expect("a skill for when a step fails");
+        let p = parse(text);
+        let d = p.description.unwrap_or_default();
+        for when in ["missed", "did nothing", "didn't land", "unsure"] {
+            assert!(d.contains(when), "description says when to use it: {when}");
+        }
+        assert!(d.len() <= MAX_DESC_CHARS, "fits in the prompt");
+        for rule in ["Never repeat", "keyboard", "ask_user"] {
+            assert!(p.body.contains(rule), "playbook covers: {rule}");
         }
     }
 
