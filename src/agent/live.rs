@@ -155,6 +155,7 @@ impl Agent {
         let mut stuck = StuckClicks::default();
         let mut reclick = Reclick::default();
         let mut aim = AimCheck::default();
+        let mut glide = Glide::default();
         // An action in the model's current batch opened a new window or
         // page: the rest of that batch was planned blind, so it waits.
         let mut batch_jumped = false;
@@ -184,7 +185,8 @@ impl Agent {
                     Ok(Output::Audio(pcm, rate)) => {
                         turn_open = true;
                         if self.shared.stop_requested() {
-                            self.halt(player.as_ref(), true, &mut halted);
+                        glide.stop();
+                        self.halt(player.as_ref(), true, &mut halted);
                         }
                         if halted || aim.active() {
                             continue 'session;
@@ -213,6 +215,9 @@ impl Agent {
                         self.shared.set_status(Status::Listening);
                     }
                     Ok(Output::UserTranscript { text, done }) => {
+                        if !text.trim().is_empty() && glide.stop() {
+                            log::info!("live: stopped scrolling: the user spoke");
+                        }
                         if done {
                             user_text = text;
                         } else {
@@ -280,7 +285,8 @@ impl Agent {
                         turn_open = true;
                         // Stop may be waiting in the other channel: honour it first.
                         if self.shared.stop_requested() {
-                            self.halt(player.as_ref(), true, &mut halted);
+                        glide.stop();
+                        self.halt(player.as_ref(), true, &mut halted);
                         }
                         if halted {
                             let output = "cancelled: the user pressed Stop. Don't continue; wait for their next request.";
@@ -345,6 +351,40 @@ impl Agent {
                         let is_done = call.name == "done";
                         if let Some(output) = batch_gate(acts, is_done, batch_jumped, done_reported) {
                             log::info!("live: held back {} ({})", call.name, if is_done { "done already" } else { "planned blind" });
+                            let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output: output.into() });
+                            continue 'session;
+                        }
+                        if acts && glide.stop() {
+                            log::info!("live: stopped scrolling: the model acted again");
+                        }
+                        if let Some(crate::tools::Action::Scroll { x, y, dx, dy }) = planned.as_ref().map(|p| &p.action)
+                            && keeps_scrolling(&call.args)
+                        {
+                            let (sx, sy) = self.to_screen(*x, *y);
+                            let (gx, gy) = glide_step(*dx, *dy);
+                            let shared = self.shared.clone();
+                            glide.start(move || {
+                                let mut ctl = Controller::new(shared).ok();
+                                let mut first = true;
+                                move || {
+                                    let Some(c) = ctl.as_mut() else { return false };
+                                    // The user moved the mouse away: theirs now.
+                                    let (cx, cy) = c.cursor();
+                                    if !first && ((cx - sx).pow(2) + (cy - sy).pow(2)) > 40 * 40 {
+                                        log::info!("live: stopped scrolling: the user moved the mouse");
+                                        return false;
+                                    }
+                                    first = false;
+                                    // Model: dy > 0 = up. enigo: positive = down.
+                                    c.scroll(sx, sy, gx, -gy).is_ok()
+                                }
+                            });
+                            log::info!("live: scrolling by itself, {gy} a step");
+                            done_reported = false;
+                            wrapup.action();
+                            let output = "scrolling by itself now; it stops when the user speaks or you act again. \
+                                          Don't call scroll again to continue (only with a new dy to change speed); \
+                                          stay quiet and wait.";
                             let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output: output.into() });
                             continue 'session;
                         }
@@ -587,7 +627,10 @@ impl Agent {
                         self.log("user", &t);
                         let _ = tx.send(Input::Text(t));
                     }
-                    Ok(super::AgentCmd::Stop) => self.halt(player.as_ref(), turn_open, &mut halted),
+                    Ok(super::AgentCmd::Stop) => {
+                        glide.stop();
+                        self.halt(player.as_ref(), turn_open, &mut halted);
+                    }
                     Ok(super::AgentCmd::Resume) => self.shared.takeover.store(false, Ordering::SeqCst),
                     Ok(_) => {}
                 },
@@ -624,6 +667,7 @@ impl Agent {
                         }
                     }
                     if self.shared.stop_requested() {
+                        glide.stop();
                         self.halt(player.as_ref(), turn_open, &mut halted);
                     }
                 }
@@ -691,6 +735,68 @@ fn batch_gate(acts: bool, is_done: bool, batch_jumped: bool, done_reported: bool
 /// right away, without the user asking, mostly undoes it: from a real call,
 /// "10+0 Rapid" on lichess clicked five times in five seconds, starting and
 /// cancelling the game search each time.
+/// Scrolling that goes on by itself ("keep scrolling till I tell you
+/// stop"), on its own thread, until the user speaks, the model acts again,
+/// the user moves the mouse, Stop is pressed, or MAX passes.
+#[derive(Default)]
+struct Glide(Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>);
+
+impl Glide {
+    const STEP: Duration = Duration::from_millis(100);
+    const MAX: Duration = Duration::from_secs(90);
+
+    /// Start (replacing any running one). `make` runs on the new thread and
+    /// returns the step, called every STEP until it returns false.
+    fn start<F, S>(&mut self, make: F)
+    where
+        F: FnOnce() -> S + Send + 'static,
+        S: FnMut() -> bool,
+    {
+        self.stop();
+        let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = on.clone();
+        let handle = std::thread::spawn(move || {
+            let mut step = make();
+            let t0 = Instant::now();
+            while flag.load(Ordering::SeqCst) && t0.elapsed() < Self::MAX && step() {
+                std::thread::sleep(Self::STEP);
+            }
+        });
+        self.0 = Some((on, handle));
+    }
+
+    /// Stop it; true when one was still running.
+    fn stop(&mut self) -> bool {
+        let Some((on, handle)) = self.0.take() else { return false };
+        let was = !handle.is_finished();
+        on.store(false, Ordering::SeqCst);
+        let _ = handle.join();
+        was
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> bool {
+        self.0.as_ref().is_some_and(|(_, h)| !h.is_finished())
+    }
+}
+
+impl Drop for Glide {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// A scroll call asking to keep going by itself.
+fn keeps_scrolling(args: &serde_json::Value) -> bool {
+    args.get("keep").and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true"))).unwrap_or(false)
+}
+
+/// Wheel notches per glide step: what the model gave, within reason.
+fn glide_step(dx: i32, dy: i32) -> (i32, i32) {
+    let (dx, dy) = (dx.clamp(-15, 15), dy.clamp(-15, 15));
+    if dx == 0 && dy == 0 { (0, -3) } else { (dx, dy) }
+}
+
 #[derive(Default)]
 struct Reclick(Option<(String, (f64, f64), Instant)>);
 
@@ -1234,6 +1340,38 @@ mod tests {
     }
 
     #[test]
+    fn keep_scrolling_goes_on_until_stopped() {
+        // "Keep scrolling till I tell you stop": in a real call it scrolled
+        // once per request and the user had to ask again and again.
+        use super::{Glide, keeps_scrolling};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        assert!(keeps_scrolling(&serde_json::json!({"x": 500, "y": 500, "dy": -5, "keep": true})));
+        assert!(!keeps_scrolling(&serde_json::json!({"x": 500, "y": 500, "dy": -5})));
+        let steps = Arc::new(AtomicU32::new(0));
+        let mut g = Glide::default();
+        let s = steps.clone();
+        g.start(move || {
+            move || {
+                s.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        });
+        std::thread::sleep(Glide::STEP * 5);
+        assert!(g.active());
+        assert!(g.stop(), "it was running");
+        let after = steps.load(Ordering::SeqCst);
+        assert!(after >= 3, "it kept going by itself: {after} steps");
+        std::thread::sleep(Glide::STEP * 3);
+        assert_eq!(steps.load(Ordering::SeqCst), after, "nothing after stop");
+        assert!(!g.stop(), "stopping twice is harmless");
+        // A step that fails (the user took the mouse) ends it.
+        g.start(|| || false);
+        std::thread::sleep(Glide::STEP * 2);
+        assert!(!g.active());
+    }
+
+    #[test]
     fn a_click_that_worked_is_not_repeated_right_away() {
         use super::Reclick;
         use std::time::{Duration, Instant};
@@ -1369,7 +1507,7 @@ mod live_probe {
             let at = t0.elapsed().as_secs_f32();
             match &out {
                 Output::ModelTranscript { text, done: true } => r.trace.push(format!("{at:.1} said-end {text:?}")),
-                Output::ToolCall(c) => r.trace.push(format!("{at:.1} call {}", c.name)),
+                Output::ToolCall(c) => r.trace.push(format!("{at:.1} call {} {}", c.name, clip(&c.args.to_string(), 100))),
                 Output::CallsEnd => r.trace.push(format!("{at:.1} calls-end")),
                 Output::TurnComplete => r.trace.push(format!("{at:.1} turn-complete")),
                 _ => {}

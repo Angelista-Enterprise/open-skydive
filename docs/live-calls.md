@@ -8,6 +8,7 @@ choice are in [benchmarks.md](benchmarks.md).
 - [Setting one up](#setting-one-up)
 - [What the model can do](#what-the-model-can-do)
 - [Quiet while it works](#quiet-while-it-works)
+- [Keep scrolling](#keep-scrolling)
 - [Checked clicks](#checked-clicks)
 - [The aim check](#the-aim-check)
 - [Not repeating itself](#not-repeating-itself)
@@ -44,7 +45,7 @@ headphones make interrupting instant.
 |---|---|
 | `click` | clicks a point and names what it means to click (`target`, such as “Send” or “e4”); checked before the mouse moves |
 | `point` | asks where a named element really is, without clicking |
-| `move_mouse`, `drag`, `scroll` | hovers (at a point or over a named element), drags, scrolls |
+| `move_mouse`, `drag`, `scroll` | hovers (at a point or over a named element), drags, scrolls; “keep scrolling” scrolls by itself until you speak |
 | `type_text`, `key` | types, then reads the focused field to report whether the text landed; presses keys and shortcuts |
 | `open_url`, `open_app`, `quit_app` | opens a page in the browser in front (or the one you named), opens or quits an app |
 | `compose_email` | opens a new email with the fields filled in |
@@ -64,6 +65,13 @@ which is answered silently. After that it says at most one short line, and
 anything more is dropped until you speak again or it acts again. Your
 microphone keeps streaming while the call waits for the screen after an
 action, so you can interrupt in the middle of a task.
+
+## Keep scrolling
+
+“Keep scrolling till I say stop” starts a scroll that goes on by itself, about
+ten small steps a second. It stops as soon as you say anything, when the model
+does something else, when you move the mouse, when you press Stop, or after
+90 s. Say “faster” or “slower” and it starts again at the new speed.
 
 ## Checked clicks
 
