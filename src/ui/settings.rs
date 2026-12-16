@@ -590,6 +590,12 @@ impl SettingsPage {
                     .on_hover_text("Holds off sleep during a task or live call, and for a minute after.");
             });
             row(ui, pal, "", |ui| {
+                ui.checkbox(&mut b.allow_other_apps, "Let other apps use Open Skydive (MCP)").on_hover_text(
+                    "Agents such as Claude Code can give it tasks and see the screen through \
+                     `open-skydive --mcp`. Only apps running as you on this Mac can connect.",
+                );
+            });
+            row(ui, pal, "", |ui| {
                 ui.checkbox(&mut b.guide_mode, "Guide mode: show each step, don't do it").on_hover_text(
                     "Circles where to click and says what to do; you do it. Nothing is clicked, typed or opened.",
                 );
