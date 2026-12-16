@@ -1,0 +1,153 @@
+# Live calls: how they work
+
+A live call is a voice and video call with your Mac. You talk, it watches your
+screen (one frame a second by default), and it acts while you talk. This page
+describes what happens on each step, and why. The measurements behind each
+choice are in [benchmarks.md](benchmarks.md).
+
+- [Setting one up](#setting-one-up)
+- [What the model can do](#what-the-model-can-do)
+- [Quiet while it works](#quiet-while-it-works)
+- [Checked clicks](#checked-clicks)
+- [The aim check](#the-aim-check)
+- [Not repeating itself](#not-repeating-itself)
+- [When it is stuck: the advisor](#when-it-is-stuck-the-advisor)
+- [Learning from its mistakes](#learning-from-its-mistakes)
+- [What to expect](#what-to-expect)
+
+## Setting one up
+
+```toml
+[realtime]
+enabled = true
+provider = "gemini"         # gemini | openai
+# model = "gemini-4-live"
+api_key_file = "~/.config/open-skydive/gemini.key"
+frames_per_second = 1.0
+
+# Optional: a stronger model to ask when the call is stuck (any vision chat model).
+# Without it, the main [model] is used if it can see images.
+[advisor]
+provider = "openai"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+name = "qwen/qwen3-vl-235b-a22b-instruct"
+vision = true
+```
+
+Click the mic, or start with `--listen`. Talk over it at any time;
+headphones make interrupting instant.
+
+## What the model can do
+
+| Tool | What it does |
+|---|---|
+| `click` | clicks a point and names what it means to click (`target`, such as “Send” or “e4”); checked before the mouse moves |
+| `point` | asks where a named element really is, without clicking |
+| `move_mouse`, `drag`, `scroll` | hovers (at a point or over a named element), drags, scrolls |
+| `type_text`, `key` | types, then reads the focused field to report whether the text landed; presses keys and shortcuts |
+| `open_url`, `open_app`, `quit_app` | opens a page in the browser in front (or the one you named), opens or quits an app |
+| `compose_email` | opens a new email with the fields filled in |
+| `reflex` | hands a fast perception → action loop to the local reflex engine |
+| `wait`, `ask_user` | waits for the screen, or asks you a question |
+| `think` | asks the advisor model for the next step |
+| `done` | finishes a task silently |
+| skills, MCP tools | the same skills and MCP servers as the chat agent |
+
+Only the main display is used. A control on another display is not clicked,
+and the model is told so.
+
+## Quiet while it works
+
+The call acts without announcing each step. It finishes a task with `done`,
+which is answered silently. After that it says at most one short line, and
+anything more is dropped until you speak again or it acts again. Your
+microphone keeps streaming while the call waits for the screen after an
+action, so you can interrupt in the middle of a task.
+
+## Checked clicks
+
+Vision models name things well but point at them badly. In our probes Gemini
+Live named the right button every time and aimed 240–440 pt away from it.
+So every click carries a point *and* the label it means, and macOS
+Accessibility checks the point before the mouse moves:
+
+- **On target:** the element under the point carries that label. The click goes
+  ahead.
+- **A little off:** the best-named element within 160 pt gets the click at its
+  centre, and the model is told where the click really went.
+- **Far off:** the click jumps only to the one element in the window whose name
+  matches the target exactly. A second, merely similar match far away doesn't
+  count.
+- **On something else:** the click is refused once, and the model is told what
+  is really there. The same click again goes ahead.
+- **Unknown:** no Accessibility information (canvases, games, chess sites). On
+  a screen that hasn't been checked yet, the [aim check](#the-aim-check) runs
+  first. On a checked screen, the click goes where it was aimed and the result
+  says it couldn't be confirmed.
+
+A control's name is the start of its label, up to the first comma. After a
+click, the call waits up to 2.5 s for the screen to react. A text box taking
+focus counts as a reaction. If nothing changed, the model is told so, and its
+next `done` is held until it has looked again.
+
+## The aim check
+
+On a screen with no Accessibility names, nothing can correct a click, so
+everything depends on the model's aim. Its first points on a new screen are
+often hundreds of pixels off. After it has pointed at two named things on that
+same screen, it lands within a few pixels. So the first unconfirmed click on
+each new screen is held:
+
+1. The click is held, and the model is told it hasn't been clicked yet.
+2. Two short, unique texts on the screen are picked from Accessibility: the one
+   nearest the aim, and one at least 150 pt away, so both axes are covered.
+3. In two turns of their own, the model is asked to `point` at each one. After
+   each, it is told where the text really is (“you pointed 22 right and 0
+   above of it”). It says nothing during this, and anything it does say is
+   dropped.
+4. It is asked to click its target again, and the screen (app plus window
+   title) is marked as checked.
+
+The check costs about 1.8 s per new screen. On the plain chess board it raised
+hits from 50% to 91% (benchmarks.md has the details). If you speak, the check
+is cancelled, and it gives up after 20 s.
+
+## Not repeating itself
+
+- After a click that changed the screen, the same click on the same target is
+  held once if it comes again within 2.5 s. The model is told to look at the
+  newest frame first and click again only if the first click didn't work.
+- Pages open in the browser in front, unless you named another one.
+- Advice from the advisor never carries pixel coordinates, so the model can't
+  copy a stale point.
+
+## When it is stuck: the advisor
+
+A refused click, clicks that change nothing, or a `done` that hasn't been
+proved are signs the call is stuck. The advisor, a stronger chat model, then
+gets the screenshot, your request and the last 8 steps, and answers with the
+next step in words. The model can also ask it with `think`. Each consultation
+takes several seconds, so it happens at most twice per request, plus once more
+when the model asks.
+
+## Learning from its mistakes
+
+Mistakes the checks catch are written to `lessons.json` next to the config: a
+click that changed nothing, a click that missed, and a `done` that hadn't been
+proved. The 8 most recent go into the next call's prompt, and the file keeps
+60. Delete it to start over.
+
+There is also a bundled skill, [`recovering`](../skills/recovering/SKILL.md).
+It tells the model what to do when an action didn't work: look again, try
+another way, and don't repeat what failed.
+
+## What to expect
+
+- Named controls in browsers and Mac apps (buttons, links, menus) are found by
+  name, and wrong clicks are refused.
+- Unlabelled surfaces such as boards, canvases and maps depend on the model's
+  aim. The aim check makes the first click on each screen reliable in most
+  sessions, but not all: the worst session in our runs still missed 2 of 8.
+- Experimental: OpenAI Realtime gets the same tools and checks, but most
+  measurements here are on Gemini Live.
