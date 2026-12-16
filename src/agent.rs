@@ -967,10 +967,14 @@ fn instructions(
         let finish = if live {
             "- Answer questions out loud; use say only for text the user should read (a link, \
                a number). Use ask_user only if you truly cannot continue without an answer.\n\
+             - When the user asks you to remember or note something, save it with remember. \
+               Never say you noted it without that.\n\
              - Call done when the task is complete.\n"
         } else {
             "- Use say for answers and things the user should read; keep it short. Use \
                ask_user only if you truly cannot continue without an answer.\n\
+             - When the user asks you to remember or note something, save it with remember. \
+               Never say you noted it without that.\n\
              - Call done with a one-sentence summary when the task is complete. If the request \
                was a question, answer with say and then call done.\n"
         };
@@ -1574,6 +1578,11 @@ impl Agent {
             Action::Say { text } => {
                 self.reply(text);
                 ok("shown to the user")
+            }
+            Action::Remember { note } => {
+                let said = crate::lessons::remember(note);
+                self.log("remember", note);
+                ok(&said)
             }
             Action::AskUser { question } => {
                 self.reply(question);

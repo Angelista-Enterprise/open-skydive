@@ -48,6 +48,8 @@ pub enum Action {
     Say { text: String },
     Done { summary: String },
     AskUser { question: String },
+    /// Save what the user asked to be remembered, for every later session.
+    Remember { note: String },
     /// Hand a fast perception→action loop to local code (see `reflex`).
     Reflex(ReflexSpec),
 }
@@ -99,6 +101,7 @@ impl Action {
             Action::Say { .. } => "Replying".into(),
             Action::Done { .. } => "Done".into(),
             Action::AskUser { .. } => "Asking you".into(),
+            Action::Remember { .. } => "Remembering".into(),
             Action::Reflex(spec) => spec.describe(),
         }
     }
@@ -254,6 +257,11 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "ask_user",
             description: "Ask the user a question and wait for their answer (only when you truly cannot proceed).",
             parameters: json!({"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}),
+        },
+        ToolSpec {
+            name: "remember",
+            description: "Save something the user asks you to remember or note down (how they want a thing done, a preference, a fact about them) so it is in your instructions in every later session. Write it as an instruction to yourself, with the app or site it is about, e.g. \"On LinkedIn, move the mouse onto 'more' first, then click it.\" Only when the user asks; never say you noted something without calling this.",
+            parameters: json!({"type": "object", "properties": {"note": {"type": "string"}}, "required": ["note"]}),
         },
         ToolSpec {
             name: "reflex",
@@ -483,6 +491,9 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
         "ask_user" | "ask" => Action::AskUser {
             question: string(&a, "question").or_else(|| string(&a, "text")).ok_or_else(|| anyhow!("missing 'question'"))?,
         },
+        "remember" | "note" | "save_note" | "memorize" => Action::Remember {
+            note: string(&a, "note").or_else(|| string(&a, "text")).ok_or_else(|| anyhow!("missing 'note'"))?,
+        },
         "reflex" | "react" | "auto_click" | "watch_and_click" => Action::Reflex(parse_reflex(&a)?),
         "done" | "finish" | "complete" | "task_complete" => Action::Done {
             summary: string(&a, "summary").or_else(|| string(&a, "text")).unwrap_or_default(),
@@ -498,6 +509,17 @@ mod tests {
 
     fn call(name: &str, args: Value) -> ToolCall {
         ToolCall { id: "1".into(), name: name.into(), args }
+    }
+
+    #[test]
+    fn what_the_user_asks_to_keep_can_be_saved() {
+        // In a real call the user said "note it down" and the model answered
+        // "I've noted it down" with no way to do so.
+        assert!(specs().iter().any(|s| s.name == "remember"));
+        let p = parse(&call("remember", json!({"note": "On LinkedIn, hover over more before clicking it."}))).unwrap();
+        assert!(matches!(p.action, Action::Remember { ref note } if note.starts_with("On LinkedIn")));
+        assert!(!p.action.is_input(), "saving a note doesn't touch the screen");
+        assert!(parse(&call("remember", json!({}))).is_err());
     }
 
     #[test]
