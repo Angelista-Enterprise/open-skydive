@@ -64,6 +64,36 @@ fn contains_bounded(hay: &str, pat: &str) -> bool {
     })
 }
 
+/// Words in a click's target that make the click irreversible: it sends,
+/// publishes, deletes, pays or cancels something. Adapted from freefall's
+/// offline risk check, narrowed to what can't be undone (opening a reply
+/// box, signing in or removing a filter isn't). Whole words only, so
+/// "postcard" or "payload" don't count.
+const RISKY_CLICK_WORDS: &[&str] = &[
+    "send", "submit", "post", "publish", "tweet", "delete", "erase", "trash", "permanently", "buy", "purchase",
+    "pay", "payment", "checkout", "transfer", "unsubscribe", "uninstall",
+];
+/// Two-word phrases with the same weight.
+const RISKY_CLICK_PHRASES: &[&str] = &[
+    "place order", "place your order", "order now", "empty trash", "cancel subscription", "cancel membership",
+    "cancel plan", "cancel account", "cancel order", "delete account", "close account", "check out",
+];
+
+/// Whether clicking something named `target` can't be undone.
+pub fn risky_click(target: &str) -> bool {
+    let words: Vec<String> = target
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    if words.iter().any(|w| RISKY_CLICK_WORDS.contains(&w.as_str())) {
+        return true;
+    }
+    let joined = format!(" {} ", words.join(" "));
+    RISKY_CLICK_PHRASES.iter().any(|p| joined.contains(&format!(" {p} ")))
+}
+
 pub(crate) fn normalise_combo(c: &str) -> String {
     let mut parts: Vec<String> = c
         .to_lowercase()
@@ -103,6 +133,11 @@ pub fn check(p: &Planned) -> Verdict {
                     return Verdict::Review((*why).to_string());
                 }
             }
+        }
+        Action::Click { target: Some(t), .. } if !p.sensitive && risky_click(t) => {
+            // The model didn't flag it, but the name says it can't be undone.
+            log::info!("guard: \u{201c}{t}\u{201d} sends, deletes or pays: review first");
+            return Verdict::Review(format!("Click \u{201c}{t}\u{201d}"));
         }
         Action::OpenUrl { url, .. } => {
             let l = url.trim().to_lowercase();
@@ -159,6 +194,26 @@ mod tests {
             check(&planned(Action::Click { at: Some((1.0, 1.0)), button: "left".into(), clicks: 1, target: None }, true)),
             Verdict::Review(_)
         ));
+    }
+
+    fn click(target: &str) -> Action {
+        Action::Click { at: Some((1.0, 1.0)), button: "left".into(), clicks: 1, target: Some(target.into()) }
+    }
+
+    #[test]
+    fn clicks_that_cannot_be_undone_are_reviewed() {
+        for t in ["Send", "Post", "Delete conversation", "Buy now", "Place order", "Proceed to checkout", "Pay $12.99", "Move to Trash", "Unsubscribe", "Cancel subscription", "Submit application"] {
+            assert!(risky_click(t), "{t}");
+            assert!(matches!(check(&planned(click(t), false)), Verdict::Review(_)), "{t}");
+        }
+    }
+
+    #[test]
+    fn ordinary_clicks_are_not_reviewed() {
+        for t in ["Like", "Reply", "Sign in", "Remove filter", "View job", "Postcard designs", "Payload", "Comment", "Search", "Close", "Cancel", "Sent", "Message"] {
+            assert!(!risky_click(t), "{t}");
+            assert_eq!(check(&planned(click(t), false)), Verdict::Allow, "{t}");
+        }
     }
 
     #[test]
