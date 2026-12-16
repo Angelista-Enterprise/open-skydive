@@ -13,6 +13,7 @@ mod bench;
 mod capture;
 mod config;
 mod control;
+mod decider;
 mod demo;
 mod guard;
 mod intent;

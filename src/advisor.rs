@@ -221,6 +221,11 @@ impl Desk {
     }
 
     /// The user said or typed something.
+    /// What the user is asking for now (pieces of speech joined).
+    pub fn request(&self) -> &str {
+        &self.request
+    }
+
     pub fn user(&mut self, said: &str) {
         let said = said.trim();
         if self.asked_at.is_some_and(|t| t.elapsed() < Self::PIECES) && !self.request.is_empty() {

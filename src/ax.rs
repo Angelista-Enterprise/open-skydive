@@ -22,7 +22,7 @@ impl Element {
         (self.frame.0 + self.frame.2 / 2.0, self.frame.1 + self.frame.3 / 2.0)
     }
 
-    fn contains(&self, p: (f64, f64)) -> bool {
+    pub fn contains(&self, p: (f64, f64)) -> bool {
         p.0 >= self.frame.0
             && p.0 <= self.frame.0 + self.frame.2
             && p.1 >= self.frame.1
@@ -308,7 +308,7 @@ pub fn typed(focused: Option<(Element, Option<String>, bool)>, text: &str) -> Ty
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{board_labels, element_at, focused, labelled_near, named_on_screen, screen_key, trusted};
+pub use mac::{board_labels, controls_near, element_at, focused, labelled_near, named_on_screen, screen_key, trusted};
 
 /// Two named things on screen to check the model's aim against: short,
 /// unique labels, on the display, not the target itself; the nearest to
@@ -404,6 +404,11 @@ fn board_edge(labels: &[Element], symbols: &str, files: bool) -> Option<[f64; 8]
 pub fn element_at(_: f64, _: f64) -> Option<Element> {
     None
 }
+#[cfg(not(target_os = "macos"))]
+pub fn controls_near(_: (f64, f64), _: f64) -> Vec<Element> {
+    Vec::new()
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn labelled_near(_: (f64, f64), _: f64, _: &str) -> Vec<Element> {
     Vec::new()
@@ -666,6 +671,12 @@ mod mac {
     /// Elements within `radius` of `p` whose label names `target`, in the
     /// window under `p`. Bounded in time and size: a huge page is cut short
     /// rather than holding up the click.
+    /// Every named control within `radius` of `p` in the window there.
+    pub fn controls_near(p: (f64, f64), radius: f64) -> Vec<Element> {
+        let win = hit(p.0, p.1).and_then(|h| attr(h.0, "AXWindow").or_else(|| attr(h.0, "AXTopLevelUIElement")));
+        win.as_ref().map(|w| search(w, p, radius, &[], 300)).unwrap_or_default()
+    }
+
     pub fn labelled_near(p: (f64, f64), radius: f64, target: &str) -> Vec<Element> {
         let tw = target_words(target);
         if tw.is_empty() {
@@ -774,7 +785,9 @@ mod mac {
                 && let Some(frame) = fr
             {
                 let l = label(e.0, &role);
-                if label_score(&role, &l, tw) > 0 {
+                // No target words: every named control (for the decider).
+                let keep = if tw.is_empty() { actionable(&role) && !l.is_empty() } else { label_score(&role, &l, tw) > 0 };
+                if keep {
                     out.push(Element { role, label: l, frame });
                 }
             }

@@ -185,6 +185,8 @@ pub struct Shared {
     /// When the last computer-use task ended: follow-up speech right after
     /// it ("and then open LinkedIn") continues it.
     pub last_task_end: Mutex<Option<std::time::Instant>>,
+    /// What the user last asked for, in their words (for the click decider).
+    pub request: Mutex<String>,
     /// Raw microphone audio for a realtime model session (audio goes
     /// straight to the model). Never stored.
     pub mic_tap: Mutex<Option<MicTap>>,
@@ -220,6 +222,7 @@ impl Shared {
             user_speaking: AtomicBool::new(false),
             phrases_in_flight: std::sync::atomic::AtomicU32::new(0),
             last_task_end: Mutex::new(None),
+            request: Mutex::new(String::new()),
             mic_tap: Mutex::new(None),
             live: AtomicBool::new(false),
             agent_x: AtomicI32::new(0),
