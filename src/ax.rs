@@ -303,8 +303,36 @@ pub fn best_named(target: &str, elements: &[Element]) -> (bool, Vec<Element>) {
             kept.push(e.clone());
         }
     }
-    kept.sort_by(|a, b| a.frame.1.total_cmp(&b.frame.1).then(a.frame.0.total_cmp(&b.frame.0)));
+    // Reading order: rows (within 8 pt) top to bottom, then left to right.
+    kept.sort_by(|a, b| {
+        let row = |e: &Element| (e.frame.1 / 8.0).round() as i64;
+        row(a).cmp(&row(b)).then(a.frame.0.total_cmp(&b.frame.0))
+    });
     (best == EXACT, kept)
+}
+
+/// "second View job", "the 3rd Reply", "last Like": the position asked
+/// for (1-based, -1 for last) and the label without it. From freefall's
+/// live/resolve.py.
+pub fn ordinal(target: &str) -> Option<(i32, String)> {
+    const ORDINALS: &[(&str, i32)] = &[
+        ("first", 1), ("1st", 1), ("second", 2), ("2nd", 2), ("third", 3), ("3rd", 3), ("fourth", 4), ("4th", 4),
+        ("fifth", 5), ("5th", 5), ("sixth", 6), ("6th", 6), ("seventh", 7), ("7th", 7), ("eighth", 8), ("8th", 8),
+        ("ninth", 9), ("9th", 9), ("tenth", 10), ("10th", 10), ("last", -1),
+    ];
+    let words: Vec<&str> = target.split_whitespace().collect();
+    let (i, n) = words.iter().enumerate().find_map(|(i, w)| {
+        let w = w.to_lowercase();
+        ORDINALS.iter().find(|(o, _)| *o == w).map(|(_, n)| (i, *n))
+    })?;
+    let rest: Vec<&str> = words
+        .iter()
+        .enumerate()
+        .filter(|(j, w)| *j != i && !(*j + 1 == i && w.eq_ignore_ascii_case("the")) && !w.eq_ignore_ascii_case("one"))
+        .map(|(_, w)| *w)
+        .collect();
+    let label = rest.join(" ");
+    (!target_words(&label).is_empty()).then_some((n, label))
 }
 
 pub fn on_display(e: &Element, size: (f64, f64)) -> bool {
@@ -923,6 +951,21 @@ mod tests {
         let (exact, named) = best_named("Messaging", &cards);
         assert!(named.len() == 1 && named[0].role == "AXButton", "{exact} {named:?}");
         assert!(best_named("Quantum", &cards).1.is_empty());
+    }
+
+    #[test]
+    fn ordinals_pick_by_reading_order() {
+        assert_eq!(ordinal("second View job"), Some((2, "View job".into())));
+        assert_eq!(ordinal("the 3rd Reply"), Some((3, "Reply".into())));
+        assert_eq!(ordinal("last Like"), Some((-1, "Like".into())));
+        assert_eq!(ordinal("Reply on the first one"), Some((1, "Reply on".into())));
+        assert_eq!(ordinal("View job"), None);
+        assert_eq!(ordinal("first"), None);
+        let el = |x: f64, y: f64| Element { role: "AXButton".into(), label: "Reply".into(), frame: (x, y, 50.0, 20.0) };
+        // Same row a few points apart reads left to right.
+        let (_, named) = best_named("Reply", &[el(300.0, 403.0), el(100.0, 400.0), el(100.0, 200.0)]);
+        let xs: Vec<(f64, f64)> = named.iter().map(|e| (e.frame.0, e.frame.1)).collect();
+        assert_eq!(xs, [(100.0, 200.0), (100.0, 400.0), (300.0, 403.0)]);
     }
 
     use super::*;

@@ -1105,6 +1105,9 @@ impl super::Agent {
                 e.describe()
             )
         };
+        if let Some(found) = self.nth_named(target, &say) {
+            return found;
+        }
         if let Some(found) = self.same_named(target, request, aim, &say) {
             return found;
         }
@@ -1135,6 +1138,38 @@ impl super::Agent {
             format!("nothing named \u{201c}{target}\u{201d} was found. Look at the newest frame: if it isn't there, scroll or open the page it is on; if it has no label, aim at it from the frame."),
             false,
         )
+    }
+
+    /// "second View job", "last Reply": counted in reading order among the
+    /// controls with that label.
+    fn nth_named(&self, target: &str, say: &dyn Fn(&crate::ax::Element, &str) -> String) -> Option<(String, bool)> {
+        let (n, label) = crate::ax::ordinal(target)?;
+        if !crate::ax::trusted() {
+            return None;
+        }
+        let display = self.display();
+        let middle = (display.0 / 2.0, display.1 / 2.0);
+        // A label that says it ("First name", "Last seen") is not an ordinal.
+        let whole: Vec<_> = crate::ax::labelled_near(middle, 0.0, target).into_iter().filter(|e| crate::ax::on_display(e, display)).collect();
+        if matches!(crate::ax::best_named(target, &whole), (true, ref v) if !v.is_empty()) {
+            return None;
+        }
+        let here: Vec<_> = crate::ax::labelled_near(middle, 0.0, &label)
+            .into_iter()
+            .filter(|e| crate::ax::on_display(e, display))
+            .collect();
+        let (_, named) = crate::ax::best_named(&label, &here);
+        if named.is_empty() {
+            return None;
+        }
+        let i = if n < 0 { named.len() - 1 } else { (n - 1) as usize };
+        Some(match named.get(i) {
+            Some(e) => (say(e, &format!("number {} of {} labelled \u{201c}{label}\u{201d}, top to bottom", i + 1, named.len())), true),
+            None => (
+                format!("only {} controls are labelled \u{201c}{label}\u{201d} on screen; scroll to see more, or pick one of those.", named.len()),
+                false,
+            ),
+        })
     }
 
     /// Several controls share the label ("View job" on every job card): the
@@ -1254,7 +1289,7 @@ fn clip(s: &str, max: usize) -> String {
 fn find_spec() -> crate::llm::ToolSpec {
     crate::llm::ToolSpec {
         name: "find",
-        description: "Find a control by its label and get its exact x, y, read from the screen. Use it before clicking anything with a label (a button, link, tab, field), then click at that x, y with the same target.",
+        description: "Find a control by its label and get its exact x, y, read from the screen. Use it before clicking anything with a label (a button, link, tab, field), then click at that x, y with the same target. For one of several with the same label, say which ('second View job', 'last Reply') or give x, y near it.",
         parameters: serde_json::json!({"type": "object", "properties": {
             "target": {"type": "string", "description": "The label as on screen, e.g. 'View job', 'Search', 'Send'"},
             "x": {"type": "number", "description": "Optional: roughly where you see it, to pick between controls with the same label"},
