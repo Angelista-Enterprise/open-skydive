@@ -27,6 +27,7 @@ mod reflex;
 mod shared;
 mod skills;
 mod speech;
+mod timings;
 mod tools;
 mod transcript;
 mod ui;
@@ -214,6 +215,13 @@ fn main() -> anyhow::Result<()> {
                 let t = std::time::Instant::now();
                 let r = ax::press(&e);
                 println!("press {} -> {r:?} in {:?}; pointer {before:?} -> {:?}", e.describe(), t.elapsed(), pointer());
+                return Ok(());
+            }
+            "--timings" => {
+                // p50/p90 per tool from the actions logged so far.
+                let p = timings::path();
+                let lines = std::fs::read_to_string(&p).unwrap_or_default();
+                println!("{}\n{}", p.display(), timings::summary(&lines));
                 return Ok(());
             }
             "--ax-at" => {

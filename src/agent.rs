@@ -81,6 +81,8 @@ pub struct Agent {
     rx: Receiver<AgentCmd>,
     history: Vec<Message>,
     pending: Vec<String>,
+    /// How the last click was done ("press" or "pointer"), for timings.
+    last_via: Option<&'static str>,
     /// The element last pressed through Accessibility, and when: a second
     /// click on it soon after means the press didn't take, so it gets a
     /// real pointer click.
@@ -211,6 +213,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 rx,
                 history: Vec::new(),
                 pending: Vec::new(),
+                last_via: None,
                 last_press: None,
                 last_instant: None,
                 transcript: Transcript::new(save),
@@ -1309,7 +1312,25 @@ impl Agent {
         })
     }
 
+    /// Run one tool call, and log how long it took (`timings.jsonl`).
     fn execute(&mut self, call: &ToolCall) -> (String, After) {
+        let t = Instant::now();
+        self.last_via = None;
+        let r = self.execute_inner(call);
+        let target = call.args.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        crate::timings::record(&crate::timings::Entry {
+            at: crate::timings::now(),
+            live: self.shared.live.load(Ordering::SeqCst),
+            tool: call.name.clone(),
+            target,
+            ms: t.elapsed().as_millis() as u64,
+            outcome: crate::timings::outcome(&r.0),
+            via: self.last_via.map(str::to_string),
+        });
+        r
+    }
+
+    fn execute_inner(&mut self, call: &ToolCall) -> (String, After) {
         if let Some(r) = self.execute_extension(call) {
             return r;
         }
@@ -1529,12 +1550,14 @@ impl Agent {
                                 self.ripple(sx, sy);
                                 self.shared.agent_acted.store(true, Ordering::SeqCst);
                                 self.last_press = Some((e.clone(), Instant::now()));
+                                self.last_via = Some("press");
                                 return ok(&format!("{said} (pressed without moving the pointer)"));
                             }
                             Err(why) => log::info!("click: background press of {} skipped ({why}); using the pointer", e.describe()),
                         }
                     }
                 }
+                self.last_via = Some("pointer");
                 self.clear_way(sx, sy);
                 self.ripple(sx, sy);
                 self.ctl_mut()?.click(sx, sy, button_from(button), *clicks)?;
