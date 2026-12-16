@@ -145,7 +145,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "click",
-            description: "Click an element. Name it in `target` (its label as on screen) and give its (x, y) in the coordinate space described in the system prompt. The click is checked against what is really there and moved onto the named element when the point is off. If you can't place it, give just `target` and it is found by name.",
+            description: "Click an element. Always give its (x, y), the middle of the element in the newest frame, in the coordinate space described in the system prompt, and name it in `target` (its label as on screen). Many things (board squares, canvases, games, icons) have no name the app can find, so the point is what lands; where the name is found, a point that is a little off is moved onto it.",
             parameters: json!({"type": "object", "properties": {
                 "x": xy(), "y": xy(),
                 "target": {"type": "string", "description": "The visible label or name of what you are clicking, exactly as on screen, e.g. 'Polish', 'Compose', 'Send', 'Search mail'"},
@@ -153,7 +153,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 "clicks": {"type": "integer", "description": "1 = click, 2 = double-click, 3 = triple-click"},
                 "sensitive": sensitive_prop(),
                 "reason": {"type": "string", "description": "If sensitive: what this does, e.g. 'Send the email to Dana'"}
-            }, "required": ["target"]}),
+            }, "required": ["x", "y", "target"]}),
         },
         ToolSpec {
             name: "move_mouse",
@@ -498,6 +498,18 @@ mod tests {
 
     fn call(name: &str, args: Value) -> ToolCall {
         ToolCall { id: "1".into(), name: name.into(), args }
+    }
+
+    #[test]
+    fn a_click_always_asks_for_a_point() {
+        // A name alone fails wherever the app names nothing (boards,
+        // canvases): in the chess probe 31% of clicks came without a point.
+        let click = specs().into_iter().find(|s| s.name == "click").unwrap();
+        let req: Vec<&str> = click.parameters["required"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(req.contains(&"x") && req.contains(&"y") && req.contains(&"target"));
+        assert!(!click.description.contains("give just `target`"));
+        // A name-only click from an older prompt still parses.
+        assert!(parse(&call("click", json!({"target": "Send"}))).is_ok());
     }
 
     #[test]
