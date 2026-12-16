@@ -116,7 +116,7 @@ TypeSafe's [Jev](https://docs.typesafe.ai/introduction) is a decision model. It 
 
    Each `done` is checked once.
 
-It is off unless a key is set:
+It is off unless a key is set. The easy way is **Settings → Decision model (Jev)**: tick the box, paste the key, press *Save key*, then *Save*. *Check connection* sends one tiny question and shows how long Jev took to answer, or why it failed. Or in the config:
 
 ```toml
 [decider]
