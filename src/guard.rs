@@ -79,6 +79,30 @@ const RISKY_CLICK_PHRASES: &[&str] = &[
     "cancel plan", "cancel account", "cancel order", "delete account", "close account", "check out",
 ];
 
+/// Field names that hold secrets or money details: typing into one is
+/// reviewed first, whatever the model said. From freefall's SENSITIVE_FIELD.
+const SENSITIVE_FIELD_WORDS: &[&str] = &[
+    "password", "passwd", "passcode", "pin", "cvv", "cvc", "csc", "ssn", "otp", "2fa", "iban", "swift",
+];
+const SENSITIVE_FIELD_PHRASES: &[&str] = &[
+    "security code", "card number", "credit card", "debit card", "expiry", "expiration", "social security",
+    "one-time", "one time code", "verification code", "authentication code", "routing number", "account number",
+    "sort code", "tax id", "secret", "recovery phrase", "seed phrase", "private key",
+];
+
+/// Why typing into the focused field needs a review: a password field, or
+/// one named like card numbers, codes or account details. None otherwise.
+pub fn sensitive_field(label: &str, secure: bool) -> Option<String> {
+    if secure {
+        return Some("Type into a password field".into());
+    }
+    let lower = label.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let hit = words.iter().any(|w| SENSITIVE_FIELD_WORDS.contains(w))
+        || SENSITIVE_FIELD_PHRASES.iter().any(|p| lower.contains(p));
+    hit.then(|| format!("Type into \u{201c}{}\u{201d}", label.trim()))
+}
+
 /// Whether clicking something named `target` can't be undone.
 pub fn risky_click(target: &str) -> bool {
     let words: Vec<String> = target
@@ -160,6 +184,17 @@ pub fn check(p: &Planned) -> Verdict {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typing_into_secret_fields_is_reviewed() {
+        assert_eq!(sensitive_field("", true).as_deref(), Some("Type into a password field"));
+        for label in ["Password", "Card number", "CVV", "Security code (3 digits)", "Enter the one-time code", "PIN", "Routing number"] {
+            assert!(sensitive_field(label, false).is_some(), "{label}");
+        }
+        for label in ["Search", "Message", "Subject", "First name", "Spinner speed", "Pinned notes", "Opinion"] {
+            assert_eq!(sensitive_field(label, false), None, "{label}");
+        }
+    }
+
     use super::*;
 
     fn planned(action: Action, sensitive: bool) -> Planned {

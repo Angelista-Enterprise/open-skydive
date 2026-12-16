@@ -1401,6 +1401,22 @@ impl Agent {
         r
     }
 
+    /// Typing into a password, card or code field is reviewed first, even
+    /// when the model didn't flag it: the field in focus says what it is.
+    fn field_verdict(&self, planned: &tools::Planned) -> Verdict {
+        if !matches!(planned.action, Action::Type { .. }) || planned.sensitive {
+            return Verdict::Allow;
+        }
+        let Some((field, _, secure)) = ax::focused() else { return Verdict::Allow };
+        match guard::sensitive_field(&field.label, secure) {
+            Some(why) => {
+                log::info!("guard: focused {} is sensitive; reviewing the typing", field.describe());
+                Verdict::Review(why)
+            }
+            None => Verdict::Allow,
+        }
+    }
+
     fn execute_inner(&mut self, call: &ToolCall) -> (String, After) {
         if let Some(r) = self.execute_extension(call) {
             return r;
@@ -1414,7 +1430,11 @@ impl Agent {
         };
         let desc = planned.action.describe();
 
-        match guard::check(&planned) {
+        let verdict = match guard::check(&planned) {
+            Verdict::Allow => self.field_verdict(&planned),
+            v => v,
+        };
+        match verdict {
             Verdict::Allow => {}
             Verdict::Block(why) => {
                 self.shared.push_feed(FeedKind::Error, why.clone());

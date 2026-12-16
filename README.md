@@ -101,7 +101,7 @@ Things to try:
 
 ### Safety and privacy
 
-- **Review before risky steps.** Sending messages, permanent deletes and purchases pause with a countdown. Destructive commands are blocked.
+- **Review before risky steps.** Sending messages, permanent deletes and purchases pause with a countdown. So does typing into a password, card-number, security-code or one-time-code field, judged from the field in focus, not from what the model says. Destructive commands are blocked.
 - **What leaves your Mac.** With a local model, your screen stays on your Mac. With a hosted model, screenshots go to that provider, and live calls also send microphone audio.
 - **What is saved.** Your settings, text transcripts and weekly active time, all on your Mac. Turn transcripts off in **Settings → Usage & privacy**.
 
