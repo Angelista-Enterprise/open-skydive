@@ -275,6 +275,38 @@ pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Ele
 /// origin top-left). Only that display is captured and controlled, so an
 /// element named like the target but on another display is not the one
 /// the model saw.
+/// Every control in `elements` whose label matches `target` best, one per
+/// control (a link and the text inside it count once), and whether that
+/// best match is exact. Several means same-named controls ("View job" on
+/// each job card): which one is meant needs the task or the model's aim.
+pub fn best_named(target: &str, elements: &[Element]) -> (bool, Vec<Element>) {
+    let tw = target_words(target);
+    if tw.is_empty() {
+        return (false, Vec::new());
+    }
+    let helpers_ok = hidden_helper(target);
+    let scored: Vec<(u32, &Element)> = elements
+        .iter()
+        .filter(|e| clickable(e) && e.frame.2 >= 4.0 && e.frame.3 >= 4.0)
+        .filter(|e| e.frame.0 + e.frame.2 > 0.0 && e.frame.1 + e.frame.3 > 0.0 && e.frame.0 < 20000.0 && e.frame.1 < 20000.0)
+        .filter(|e| helpers_ok || !hidden_helper(&e.label))
+        .map(|e| (label_score(&e.role, &e.label, &tw), e))
+        .filter(|(s, _)| *s > 0)
+        .collect();
+    let Some(best) = scored.iter().map(|(s, _)| *s).max() else { return (false, Vec::new()) };
+    let mut top: Vec<&Element> = scored.into_iter().filter(|(s, _)| *s == best).map(|(_, e)| e).collect();
+    // Largest first, so a link is kept and the text inside it dropped.
+    top.sort_by(|a, b| (b.frame.2 * b.frame.3).total_cmp(&(a.frame.2 * a.frame.3)));
+    let mut kept: Vec<Element> = Vec::new();
+    for e in top {
+        if !kept.iter().any(|k| k.contains(e.center())) {
+            kept.push(e.clone());
+        }
+    }
+    kept.sort_by(|a, b| a.frame.1.total_cmp(&b.frame.1).then(a.frame.0.total_cmp(&b.frame.0)));
+    (best == EXACT, kept)
+}
+
 pub fn on_display(e: &Element, size: (f64, f64)) -> bool {
     let (x, y) = e.center();
     (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y)
@@ -873,6 +905,26 @@ mod mac {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn same_named_controls_are_all_found_once_each() {
+        let el = |role: &str, label: &str, frame| Element { role: role.into(), label: label.into(), frame };
+        let cards = [
+            el("AXLink", "View job", (860.0, 270.0, 70.0, 24.0)),
+            el("AXStaticText", "View job", (866.0, 274.0, 58.0, 17.0)),
+            el("AXLink", "View job", (860.0, 520.0, 70.0, 24.0)),
+            el("AXButton", "Messaging, 0 new notifications", (878.0, 119.0, 80.0, 52.0)),
+            el("AXLink", "View jobs in Phoenix", (40.0, 700.0, 160.0, 20.0)),
+        ];
+        let (exact, named) = best_named("View job", &cards);
+        assert!(exact);
+        assert_eq!(named.len(), 2, "{named:?}");
+        assert_eq!(named[0].frame.1, 270.0);
+        assert_eq!(named[1].frame.1, 520.0);
+        let (exact, named) = best_named("Messaging", &cards);
+        assert!(named.len() == 1 && named[0].role == "AXButton", "{exact} {named:?}");
+        assert!(best_named("Quantum", &cards).1.is_empty());
+    }
+
     use super::*;
 
 

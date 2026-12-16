@@ -318,7 +318,11 @@ impl Agent {
                         if call.name == "find" {
                             let target = call.args.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let t = Instant::now();
-                            let (output, found) = self.find_result(&target, desk.request());
+                            let aim = match (call.args.get("x").and_then(|v| v.as_f64()), call.args.get("y").and_then(|v| v.as_f64())) {
+                                (Some(x), Some(y)) => Some((x, y)),
+                                _ => None,
+                            };
+                            let (output, found) = self.find_result(&target, desk.request(), aim);
                             log::info!("live: find {target:?} -> {output} in {} ms", t.elapsed().as_millis());
                             crate::timings::record(&crate::timings::Entry {
                                 at: crate::timings::now(),
@@ -1089,7 +1093,7 @@ impl super::Agent {
     /// decider looking at the newest frame. The bool is whether it was
     /// found. As in freefall, the model clicks at a point the screen gave
     /// it instead of one it guessed.
-    fn find_result(&self, target: &str, request: &str) -> (String, bool) {
+    fn find_result(&self, target: &str, request: &str, aim: Option<(f64, f64)>) -> (String, bool) {
         if crate::ax::target_words(target).is_empty() {
             return ("give the target's label as on screen.".into(), false);
         }
@@ -1101,6 +1105,9 @@ impl super::Agent {
                 e.describe()
             )
         };
+        if let Some(found) = self.same_named(target, request, aim, &say) {
+            return found;
+        }
         match self.find_named(target) {
             Ok(e) => return (say(&e, "read from the screen"), true),
             Err(true) => {
@@ -1128,6 +1135,67 @@ impl super::Agent {
             format!("nothing named \u{201c}{target}\u{201d} was found. Look at the newest frame: if it isn't there, scroll or open the page it is on; if it has no label, aim at it from the frame."),
             false,
         )
+    }
+
+    /// Several controls share the label ("View job" on every job card): the
+    /// one nearest the model's aim; else the one the decider picks for this
+    /// task from exactly those; else the list, for the model to choose.
+    fn same_named(
+        &self,
+        target: &str,
+        request: &str,
+        aim: Option<(f64, f64)>,
+        say: &dyn Fn(&crate::ax::Element, &str) -> String,
+    ) -> Option<(String, bool)> {
+        if !crate::ax::trusted() {
+            return None;
+        }
+        let display = self.display();
+        let middle = (display.0 / 2.0, display.1 / 2.0);
+        let here: Vec<_> = crate::ax::labelled_near(middle, 0.0, target)
+            .into_iter()
+            .filter(|e| crate::ax::on_display(e, display))
+            .collect();
+        let (_, named) = crate::ax::best_named(target, &here);
+        let n = named.len();
+        if n < 2 {
+            return None;
+        }
+        if let Some((x, y)) = aim {
+            let (sx, sy) = self.to_screen(x, y);
+            let p = (sx as f64, sy as f64);
+            let dist = |e: &crate::ax::Element| {
+                let c = e.center();
+                (c.0 - p.0).hypot(c.1 - p.1)
+            };
+            let e = named.iter().min_by(|a, b| dist(a).total_cmp(&dist(b)))?;
+            return Some((say(e, &format!("the nearest to where you aimed, of {n} with this label")), true));
+        }
+        let cfg = self.shared.config.read().decider.clone();
+        let jpeg = self.feed.latest().map(|f| f.jpeg);
+        if let Some(cfg) = cfg
+            && let Some(d) = crate::decider::choose(&cfg, request, target, middle, None, &named, jpeg.as_deref().map(Vec::as_slice))
+            && let crate::ax::Check::Moved { to, .. } | crate::ax::Check::Hit(to) =
+                crate::decider::as_check(&d, &named, middle, None, target, display)
+        {
+            return Some((say(&to, &format!("picked for this task from {n} with this label")), true));
+        }
+        let list: Vec<String> = named
+            .iter()
+            .take(6)
+            .map(|e| {
+                let (cx, cy) = e.center();
+                let (mx, my) = self.screen_to_model(cx.round() as i32, cy.round() as i32);
+                format!("x={mx:.0}, y={my:.0}")
+            })
+            .collect();
+        Some((
+            format!(
+                "{n} controls are labelled \u{201c}{target}\u{201d}, at {}. Look at the newest frame, then call find again with the x, y of the one you mean.",
+                list.join("; ")
+            ),
+            false,
+        ))
     }
 
     /// `point` outside an aim check: where the named element really is.
@@ -1188,7 +1256,9 @@ fn find_spec() -> crate::llm::ToolSpec {
         name: "find",
         description: "Find a control by its label and get its exact x, y, read from the screen. Use it before clicking anything with a label (a button, link, tab, field), then click at that x, y with the same target.",
         parameters: serde_json::json!({"type": "object", "properties": {
-            "target": {"type": "string", "description": "The label as on screen, e.g. 'View job', 'Search', 'Send'"}
+            "target": {"type": "string", "description": "The label as on screen, e.g. 'View job', 'Search', 'Send'"},
+            "x": {"type": "number", "description": "Optional: roughly where you see it, to pick between controls with the same label"},
+            "y": {"type": "number"}
         }, "required": ["target"]}),
     }
 }
