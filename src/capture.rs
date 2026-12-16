@@ -397,6 +397,7 @@ impl LiveFeed {
     }
 
     fn ingest(&self, img: RgbaImage) {
+        let private = self.shared.config.read().privacy.private_mode;
         let (width, quality) = {
             let c = self.shared.config.read();
             let w = match c.behavior.speed {
@@ -405,7 +406,19 @@ impl LiveFeed {
             };
             (w.max(320), c.capture.jpeg_quality.clamp(20, 95))
         };
-        let frame = encode_frame(&img, width, quality);
+        let frame = if private {
+            // Shrink first: masking a 1280-wide frame is a fifth of the work.
+            let mut small = if img.width() > width {
+                let h = (img.height() as u64 * width as u64 / img.width() as u64).max(1) as u32;
+                imageops::thumbnail(&img, width, h)
+            } else {
+                img
+            };
+            private::mask(&mut small);
+            encode_frame(&small, width, quality)
+        } else {
+            encode_frame(&img, width, quality)
+        };
         let mut b = self.buffers.lock();
         let push_history = b
             .history
@@ -440,6 +453,98 @@ impl LiveFeed {
 }
 
 /// Scale to `max_width`, JPEG-encode and fingerprint one frame.
+/// Private mode: black out everything but the app in front.
+pub mod private {
+    use image::RgbaImage;
+    use parking_lot::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// A rectangle in screen points: x, y, width, height.
+    pub type Rect = (f64, f64, f64, f64);
+
+    /// The menu bar's height in points (37 on a notched MacBook), kept so
+    /// menus stay usable.
+    const MENU_BAR: f64 = 38.0;
+    const REFRESH: Duration = Duration::from_millis(500);
+
+    struct Cache {
+        at: Option<Instant>,
+        keep: Vec<Rect>,
+        screen_w: f64,
+        app: Option<String>,
+    }
+    static CACHE: Mutex<Cache> = Mutex::new(Cache { at: None, keep: Vec::new(), screen_w: 0.0, app: None });
+
+    /// What to keep: the front app's windows and the menu bar (screen
+    /// points), refreshed twice a second. While Open Skydive itself is in
+    /// front, the app before it is kept.
+    fn keep() -> (Vec<Rect>, f64) {
+        let mut c = CACHE.lock();
+        if c.at.is_some_and(|t| t.elapsed() < REFRESH) {
+            return (c.keep.clone(), c.screen_w);
+        }
+        c.at = Some(Instant::now());
+        let front = crate::apps::front().filter(|a| !crate::apps::same_app(a, "Open Skydive"));
+        if front.is_some() {
+            c.app = front;
+        }
+        let screen_w = super::LiveFeed::primary_monitor().ok().and_then(|m| m.width().ok()).unwrap_or(0) as f64;
+        let mut keep = vec![(0.0, 0.0, screen_w.max(1.0), MENU_BAR)];
+        if let (Some(app), Ok(windows)) = (c.app.clone(), xcap::Window::all()) {
+            for w in windows {
+                let ours = w.app_name().is_ok_and(|n| crate::apps::same_app(&n, &app));
+                if !ours || w.is_minimized().unwrap_or(false) {
+                    continue;
+                }
+                if let (Ok(x), Ok(y), Ok(wd), Ok(ht)) = (w.x(), w.y(), w.width(), w.height())
+                    && wd > 1
+                    && ht > 1
+                {
+                    keep.push((x as f64, y as f64, wd as f64, ht as f64));
+                }
+            }
+        }
+        c.keep = keep;
+        c.screen_w = screen_w;
+        (c.keep.clone(), c.screen_w)
+    }
+
+    pub fn mask(img: &mut RgbaImage) {
+        let (keep, screen_w) = keep();
+        if screen_w <= 0.0 {
+            return;
+        }
+        let scale = img.width() as f64 / screen_w;
+        black_out(img, &keep, scale);
+    }
+
+    /// Paint everything outside `keep` (screen points, `scale` pixels per
+    /// point) a flat dark grey.
+    pub fn black_out(img: &mut RgbaImage, keep: &[Rect], scale: f64) {
+        let px: Vec<(u32, u32, u32, u32)> = keep
+            .iter()
+            .map(|&(x, y, w, h)| {
+                let x0 = (x * scale).floor().max(0.0) as u32;
+                let y0 = (y * scale).floor().max(0.0) as u32;
+                let x1 = ((x + w) * scale).ceil().max(0.0) as u32;
+                let y1 = ((y + h) * scale).ceil().max(0.0) as u32;
+                (x0, y0, x1, y1)
+            })
+            .collect();
+        let width = img.width();
+        for (y, row) in img.enumerate_rows_mut() {
+            // The kept spans on this row, then paint the gaps.
+            let mut spans: Vec<(u32, u32)> = px.iter().filter(|r| y >= r.1 && y < r.3).map(|r| (r.0, r.2.min(width))).collect();
+            spans.sort_unstable();
+            for (x, _, p) in row {
+                if !spans.iter().any(|&(a, b)| x >= a && x < b) {
+                    p.0 = [24, 24, 24, 255];
+                }
+            }
+        }
+    }
+}
+
 pub fn encode_frame(img: &RgbaImage, max_width: u32, quality: u8) -> Frame {
     let at = Instant::now();
     let scaled;
@@ -647,6 +752,21 @@ pub fn clamp_region(region: Option<(i32, i32, i32, i32)>, mw: u32, mh: u32) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_mode_keeps_only_the_front_app_and_the_menu_bar() {
+        // A 100x60 pt screen at 2x: menu bar 0-10 pt, the app's window at
+        // (20, 20) 40x20 pt; everything else goes dark.
+        let mut img = solid(200, 120, 200);
+        private::black_out(&mut img, &[(0.0, 0.0, 100.0, 10.0), (20.0, 20.0, 40.0, 20.0)], 2.0);
+        let dark = |x: u32, y: u32| img.get_pixel(x, y).0 == [24, 24, 24, 255];
+        assert!(!dark(150, 5), "menu bar kept");
+        assert!(!dark(60, 60), "front window kept");
+        assert!(dark(10, 60), "left of the window");
+        assert!(dark(150, 100), "another app's corner");
+        assert!(dark(60, 30), "between the menu bar and the window");
+        assert!(!dark(41, 41) && dark(39, 39), "window edge at 2x");
+    }
 
     #[test]
     fn clamps_fast_regions() {

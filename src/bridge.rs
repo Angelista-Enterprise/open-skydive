@@ -118,7 +118,10 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             json!({"ok": true})
         }
         "observe" => match crate::capture::LiveFeed::primary_monitor().and_then(|m| Ok(m.capture_image()?)) {
-            Ok(img) => {
+            Ok(mut img) => {
+                if shared.config.read().privacy.private_mode {
+                    crate::capture::private::mask(&mut img);
+                }
                 let f = crate::capture::encode_frame(&img, 1280, 80);
                 json!({"jpeg": base64::engine::general_purpose::STANDARD.encode(&f.jpeg[..]), "width": f.width, "height": f.height})
             }
