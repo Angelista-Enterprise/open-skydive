@@ -79,6 +79,25 @@ pub fn start(shared: Arc<Shared>, agent: Sender<AgentCmd>) {
 #[cfg(not(unix))]
 pub fn start(_: Arc<Shared>, _: Sender<AgentCmd>) {}
 
+/// A task from another app may not start right after one was handed over:
+/// the agent sets `running` only once it picks the message up.
+const TASK_GAP: std::time::Duration = std::time::Duration::from_secs(2);
+static LAST_TASK: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+
+/// One agent acts at a time. Another app's task never joins a live call
+/// (it would reach the model as if the user had said it) or a task that is
+/// already running (two agents typing into the same screen).
+fn busy(shared: &Shared) -> Option<&'static str> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if shared.live.load(SeqCst) {
+        return Some("Open Skydive is in a live call with its user; it takes no tasks from other apps until the call ends");
+    }
+    if shared.running.load(SeqCst) || LAST_TASK.lock().is_some_and(|t| t.elapsed() < TASK_GAP) {
+        return Some("Open Skydive is already doing a task; poll skydive_status and try again when working is false");
+    }
+    None
+}
+
 fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
     if !shared.config.read().behavior.allow_other_apps {
         return json!({"error": "Open Skydive doesn't take requests from other apps. Turn on \"Let other apps use Open Skydive\" in its Settings."});
@@ -91,6 +110,11 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             if text.is_empty() {
                 return json!({"error": "give the task as text"});
             }
+            if let Some(why) = busy(shared) {
+                log::info!("bridge: run_task refused: {why}");
+                return json!({"error": why});
+            }
+            *LAST_TASK.lock() = Some(std::time::Instant::now());
             shared.push_feed(crate::shared::FeedKind::System, format!("From another app: {text}"));
             let _ = agent.send(AgentCmd::Message(text));
             json!({"ok": true, "note": "started; poll skydive_status"})
@@ -237,6 +261,34 @@ pub fn mcp_reply(msg: &Value, ask: &mut dyn FnMut(&Value) -> Value) -> Option<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_agent_acts_at_a_time() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut cfg = crate::config::Config::default();
+        cfg.behavior.allow_other_apps = true;
+        let shared = crate::shared::Shared::new(cfg);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let task = json!({"op": "run_task", "text": "open LinkedIn"});
+
+        shared.live.store(true, SeqCst);
+        let r = handle(&shared, &tx, &task);
+        assert!(r["error"].as_str().unwrap().contains("live call"), "{r}");
+        shared.live.store(false, SeqCst);
+        shared.running.store(true, SeqCst);
+        let r = handle(&shared, &tx, &task);
+        assert!(r["error"].as_str().unwrap().contains("already doing a task"), "{r}");
+        assert!(rx.try_recv().is_err(), "nothing reaches the agent while it is busy");
+
+        shared.running.store(false, SeqCst);
+        assert_eq!(handle(&shared, &tx, &task)["ok"], true);
+        assert!(matches!(rx.try_recv(), Ok(AgentCmd::Message(t)) if t == "open LinkedIn"));
+        // Handed over but not picked up yet: a second one waits.
+        assert!(handle(&shared, &tx, &task)["error"].is_string());
+        // Stop always goes through.
+        shared.live.store(true, SeqCst);
+        assert_eq!(handle(&shared, &tx, &json!({"op": "stop"}))["ok"], true);
+    }
 
     #[test]
     fn mcp_handshake_lists_the_tools() {

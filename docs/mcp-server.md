@@ -17,6 +17,14 @@ folder (`bridge.sock`, readable by your user only).
    claude mcp add open-skydive -- "/Applications/Open Skydive.app/Contents/MacOS/open-skydive" --mcp
    ```
 
+## One agent at a time
+
+`skydive_run_task` is refused while Open Skydive is in a live call with you,
+since the task would reach the model as if you had said it. It is also refused
+while another task is running, so two agents never type into the same screen.
+The answer says which case it is; poll `skydive_status` and try again when
+`working` is false. `skydive_stop` always goes through.
+
 ## Tools
 
 | Tool | What it does |
