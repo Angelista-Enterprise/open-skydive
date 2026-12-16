@@ -499,6 +499,39 @@ pub fn choose(
     d
 }
 
+/// Below this, a heard phrase is taken as not meant for the agent.
+pub const NOT_ADDRESSED: f64 = 0.2;
+
+/// The request asking whether a heard phrase is meant for the agent, as
+/// freefall's addressed_to_agent asks.
+pub fn addressed_body(model: &str, heard: &str) -> Value {
+    json!({
+        "model": model,
+        "state": {"heard": heard},
+        "questions": {
+            "addressed": {
+                "type": "noul",
+                "instructions": "The microphone of a computer assistant heard `heard`. Is it a request, \
+                                 question or instruction addressed to the assistant, as opposed to \
+                                 background talk, a phone call, a TV, or the user talking to someone else?",
+                "criteria": {
+                    "true": "It is meant for the assistant.",
+                    "false": "It is talk not meant for the assistant."
+                }
+            }
+        }
+    })
+}
+
+/// How likely `heard` is meant for the agent; None without a decider.
+pub fn addressed(cfg: &DeciderConfig, heard: &str) -> Option<f64> {
+    let t = Instant::now();
+    let v = ask(cfg, &addressed_body(&cfg.model, heard))?;
+    let p = v.get("answers")?.get("addressed")?.get("noul")?.as_f64()?;
+    log::info!("decider: addressed {heard:?}: {p:.2} in {:?}", t.elapsed());
+    Some(p)
+}
+
 /// The request asking whether the screenshot shows the task done.
 /// With `before` (the screen just before the agent's last action), the
 /// question compares the two: a small change (a line rewritten, a label
@@ -775,6 +808,16 @@ mod tests {
     }
 
     #[test]
+    fn heard_talk_is_asked_about_without_a_screen() {
+        let b = addressed_body("jev", "yeah I'll call you back");
+        assert_eq!(b["questions"]["addressed"]["type"], "noul");
+        assert_eq!(b["state"]["heard"], "yeah I'll call you back");
+        assert!(b.get("assets").is_none());
+        let cfg = DeciderConfig { api_key_env: "OPEN_SKYDIVE_TEST_NO_SUCH_KEY".into(), ..Default::default() };
+        assert_eq!(addressed(&cfg, "hi"), None);
+    }
+
+    #[test]
     fn done_is_passed_held_or_left_to_the_rules() {
         assert_eq!(done_call(Some(0.9)), DoneCall::Pass);
         assert_eq!(done_call(Some(0.1)), DoneCall::Hold);
@@ -869,6 +912,21 @@ mod tests {
             right += (got == Some(Decision::Pick(want.clone()))) as usize;
         }
         println!("jev_probe: {right}/{} right", cases.len());
+    }
+
+    /// Which heard phrases Jev takes as meant for the agent, with the key
+    /// from the user's config: PROBE_PHRASES="a|b|c"
+    /// `cargo test --release jev_addressed_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn jev_addressed_probe() {
+        let cfg = crate::config::Config::load().expect("config").decider.expect("[decider]");
+        let phrases = std::env::var("PROBE_PHRASES").expect("PROBE_PHRASES");
+        for p in phrases.split('|') {
+            let a = addressed(&cfg, p);
+            let keep = a.is_none_or(|v| v >= NOT_ADDRESSED);
+            println!("ADDRESSED {a:?} {} {p:?}", if keep { "kept " } else { "DROP " });
+        }
     }
 
     /// The done check on real screenshots, with and without the one before:
