@@ -161,6 +161,14 @@ frames_per_second = 1.0
 
 Then click the mic, or launch straight into a call with `--listen`. You can talk over it at any time; headphones make interrupting instant.
 
+What a call does on each step:
+- **Every click is checked:** each click names its target, and Accessibility checks the point before the mouse moves.
+- **Aim check:** on a screen with no names to check against (such as a chess board), the model's aim is checked once first.
+- **Advisor:** a stronger model is asked when the call is stuck.
+- **Lessons:** past mistakes go into the next call's prompt.
+
+It works in silence and says at most one line when it is done. The full guide is [docs/live-calls.md](docs/live-calls.md).
+
 ## Skills and MCP
 
 **Skills** are folders with a `SKILL.md` (the same format as Claude skills: `name` and `description` frontmatter, then Markdown instructions). Only names and descriptions go into the prompt; the agent loads a skill's full instructions when a task calls for it. Open Skydive ships 12 in [`skills/`](skills/): browser, calendar, email, files, forms, LinkedIn, macOS, messaging, research, shopping and booking, spreadsheets, and writing. They are copied to `<config dir>/skills/` on first start; add your own there.
@@ -180,7 +188,20 @@ url = "https://example.com/mcp"
 
 ## Benchmarks
 
-Measured on an Apple M5 MacBook (macOS 27), release build. Reproduce them with the commands below.
+Every number here can be reproduced. Each benchmark's method, the ideas that did not help, and the commands to run them are in **[docs/benchmarks.md](docs/benchmarks.md)**.
+
+**Click accuracy on an unlabelled chess board** ([`bench/chess.html?plain=1`](bench/chess.html), Gemini Live, 8 sessions × 8 squares, alternating runs). The page has no Accessibility names, like lichess, so only the model's aim decides where a click lands:
+
+| | Squares hit | Worst session |
+|---|---:|---:|
+| Model's aim alone | 32/64 (50%) | 0/8 |
+| **With the per-screen aim check** | **58/64 (91%)** | **6/8** |
+
+**Clicks on named controls:** the model named “Polish” correctly 6/6 times but aimed 240–440 pt away. With checked clicks, 6/6 landed on Polish (0/6 before).
+
+**Acting without narrating** (`live_probe`): it talked before acting in 0/15 runs (5/6 before), and said more than one line in 0/15 (6/6 before).
+
+The numbers below were measured on an Apple M5 MacBook (macOS 27), release build.
 
 **Reflex engine** on the built-in reaction test (a 16×16 grid, one square lights up at a time; 30 s run, counted by the test window itself):
 
@@ -287,10 +308,10 @@ Supported: **Gemini Live** (`BidiGenerateContent`, default model `gemini-4-live`
 Vision models name things well but point at them badly: in our probes Gemini Live named the right button every time and aimed 240–440 pt away from it. So the model gives each click a `target` (the label it means, such as “Polish” or “Send”), and macOS Accessibility checks the point before the mouse moves:
 
 - **On target:** the element under the point carries that label, so the click goes ahead.
-- **A little off:** the best-named element within 160 pt gets the click at its centre. If there is none nearby, the best match anywhere in the front window gets it. The model is told where the click really went.
+- **A little off:** the best-named element within 160 pt gets the click at its centre. The model is told where the click really went.
+- **Far off:** the click moves only to the one element in the front window whose name matches exactly. A control's name is its label up to the first comma.
 - **On something else:** the click is refused once and the model is told what is really there. Clicking the same spot again goes ahead.
-- **By name alone:** with just `target` and no point, the element is found in the front window.
-- **Unknown:** no Accessibility permission, or an unlabelled icon. The click goes where it was aimed and the result says it couldn't be confirmed.
+- **Unknown:** no Accessibility information (canvas, game, unlabelled icon). On a screen that hasn't been checked yet, the live call first runs an aim check: the model points at two named texts on that screen and is told where they really are. Otherwise the click goes where it was aimed, and the result says it couldn't be confirmed.
 
 After a click the live call waits up to 2.5 s for the screen to react. A text box taking focus counts as a reaction. If nothing changed, the model is told so, and its next `done` is held until it has looked again. `type_text` reads the focused field afterwards and reports whether the text landed, went missing, or had no field to go to.
 

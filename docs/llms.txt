@@ -14,3 +14,5 @@
 - [Website](https://rikinshah787.github.io/open-skydive/)
 - [Source code and README](https://github.com/Rikinshah787/open-skydive)
 - [Quick start](https://github.com/Rikinshah787/open-skydive#quick-start)
+- [Benchmarks: click accuracy, talking, reflex speed, live latency, and how to reproduce them](https://github.com/Rikinshah787/open-skydive/blob/main/docs/benchmarks.md)
+- [Live calls: checked clicks, the per-screen aim check, the advisor model, lessons](https://github.com/Rikinshah787/open-skydive/blob/main/docs/live-calls.md)
