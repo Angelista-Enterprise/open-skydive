@@ -337,6 +337,18 @@ pub fn role_hint(target: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// Same-named controls minus those covered by something else (an open
+/// dialog, sheet or menu over the page: "Send" in the dialog, not the one
+/// behind it), when at least one is on top; else all of them. From
+/// freefall's layers, which put what is on top first.
+pub fn uncovered(named: Vec<Element>, on_top: impl Fn(&Element) -> bool) -> Vec<Element> {
+    if named.len() < 2 {
+        return named;
+    }
+    let top: Vec<Element> = named.iter().filter(|e| on_top(e)).cloned().collect();
+    if top.is_empty() { named } else { top }
+}
+
 /// "second View job", "the 3rd Reply", "last Like": the position asked
 /// for (1-based, -1 for last) and the label without it. From freefall's
 /// live/resolve.py.
@@ -413,7 +425,7 @@ pub fn typed(focused: Option<(Element, Option<String>, bool)>, text: &str) -> Ty
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{board_labels, controls_near, element_at, focused, labelled_near, named_on_screen, press, screen_key, trusted};
+pub use mac::{board_labels, controls_near, element_at, focused, labelled_near, named_on_screen, on_top, press, screen_key, trusted};
 
 /// Two named things on screen to check the model's aim against: short,
 /// unique labels, on the display, not the target itself; the nearest to
@@ -532,6 +544,10 @@ pub fn press(e: &Element) -> Result<(), &'static str> {
         return Err("not a button or link");
     }
     Err("not supported on this platform")
+}
+#[cfg(not(target_os = "macos"))]
+pub fn on_top(_: &Element) -> bool {
+    true
 }
 #[cfg(not(target_os = "macos"))]
 pub fn named_on_screen() -> Vec<Element> {
@@ -809,6 +825,27 @@ mod mac {
         Err("the element wasn't found again")
     }
 
+    /// Whether `target` is what a click at its centre would reach, not
+    /// covered by an open dialog, menu or popover. True when nothing can be
+    /// read there (no reason to drop it).
+    pub fn on_top(target: &Element) -> bool {
+        let (cx, cy) = target.center();
+        let Some(h) = hit(cx, cy) else { return true };
+        let mut cur = retained(h.0);
+        for _ in 0..6 {
+            if attr_string(cur.0, "AXRole").as_deref() == Some(target.role.as_str())
+                && frame(cur.0).is_some_and(|f| super::same_frame(f, target.frame))
+            {
+                return true;
+            }
+            match attr(cur.0, "AXParent") {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        false
+    }
+
     /// The clickable thing at (x, y) in screen points: the button, link or
     /// field containing the deepest element there, or that element.
     pub fn element_at(x: f64, y: f64) -> Option<Element> {
@@ -1007,6 +1044,18 @@ mod tests {
         assert_eq!(best_named("Share tab", &page).1.len(), 2);
         assert_eq!(best_named("Share", &page).1.len(), 2);
         assert_eq!(role_hint("Inbox"), None);
+    }
+
+    #[test]
+    fn controls_under_a_dialog_give_way() {
+        let el = |y: f64| Element { role: "AXButton".into(), label: "Send".into(), frame: (100.0, y, 60.0, 20.0) };
+        let (behind, dialog) = (el(100.0), el(300.0));
+        let kept = uncovered(vec![behind.clone(), dialog.clone()], |e| e.frame.1 == 300.0);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0], dialog);
+        // Nothing can be told: keep them all.
+        assert_eq!(uncovered(vec![behind.clone(), dialog.clone()], |_| false).len(), 2);
+        assert_eq!(uncovered(vec![behind.clone()], |_| false), [behind]);
     }
 
     use super::*;

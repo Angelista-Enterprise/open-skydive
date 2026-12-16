@@ -1268,6 +1268,7 @@ impl Agent {
             return None;
         }
         let (_, named) = ax::best_named(&label, &on_screen(&label));
+        let named = ax::uncovered(named, ax::on_top);
         if named.is_empty() {
             return None;
         }
@@ -1296,7 +1297,13 @@ impl Agent {
         // one is meant, so don't pick one here.
         let (_, named) = ax::best_named(target, &here);
         if named.len() > 1 {
-            log::info!("find: {} controls named {target:?}; not picking one by name alone", named.len());
+            let n = named.len();
+            let mut top = ax::uncovered(named, ax::on_top);
+            if top.len() == 1 {
+                log::info!("find: {n} controls named {target:?}; one is on top (the rest are covered)");
+                return Ok(top.remove(0));
+            }
+            log::info!("find: {n} controls named {target:?}; not picking one by name alone");
             return Err(false);
         }
         match ax::decide(middle, target, None, &here) {
