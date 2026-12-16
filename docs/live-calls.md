@@ -103,6 +103,33 @@ click, the call waits up to 2.5 s for the screen to react. A text box taking
 focus counts as a reaction. If nothing changed, the model is told so, and its
 next `done` is held until it has looked again.
 
+## Finding things by name
+
+Before clicking anything with a label, the live model calls `find` with that
+label and clicks at the x, y it returns. Pointing is the weak part, so `find`
+reads the position from Accessibility instead of from the frame:
+
+- **One control with the label:** its exact centre.
+- **Several with the label** (“View job” on every job card, “Reply” under each
+  comment). The middle of the screen says nothing about which one is meant,
+  so `find` never picks by that. It goes:
+  - by **position**, if the target has one: “second View job” or “last Reply”
+    counts the same-named controls top to bottom, left to right. A label that
+    really says “First name” is not a position.
+  - by **kind**, if the target names one: “the Share button” or “the Search
+    field” keeps the button or the field when a link also says “Share”.
+  - by **aim**, if the model passed `x, y` with `find`: the one nearest that
+    point.
+  - by **the task**, with a decider configured: Jev picks one of exactly those
+    controls, given the request.
+  - otherwise it **lists** their positions, and the model calls `find` again
+    with the x, y of the one it means.
+- **No such control:** with a decider, Jev looks for it on the newest frame.
+  Otherwise the model is told to scroll, or to aim from the frame.
+
+Clicks by name without a point never guess among duplicates either: the
+model is asked for x and y.
+
 ## Optional: a decision model (Jev) for unsure clicks and done
 
 TypeSafe's [Jev](https://docs.typesafe.ai/introduction) is a decision model. It answers typed questions with probabilities in about a tenth of a second (a little more with a screenshot), so it can sit inside a live call. With a key set, the app asks it in three places. Its answer is used only when it is sure. Otherwise, after 1.5 s without an answer, or without a key, the rules above decide as before.
