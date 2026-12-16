@@ -665,7 +665,7 @@ impl HttpConn {
             if status.as_u16() == 401 || status.as_u16() == 403 {
                 bail!("the server needs authorisation ({status}); add an Authorization header");
             }
-            bail!("{status}: {body}");
+            bail!("{status}: {}", crate::redact::redact(&body));
         }
         Ok(resp)
     }

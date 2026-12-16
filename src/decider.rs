@@ -328,7 +328,7 @@ pub fn ping(cfg: &DeciderConfig) -> Result<Duration, String> {
     let v: Value = r.json().map_err(|e| format!("{status}: {e}"))?;
     if !status.is_success() {
         let msg = v.get("error").map(|e| e.to_string()).unwrap_or_else(|| v.to_string());
-        return Err(format!("{status}: {}", msg.chars().take(200).collect::<String>()));
+        return Err(format!("{status}: {}", crate::redact::redact(&msg.chars().take(200).collect::<String>())));
     }
     v.get("answers").and_then(|a| a.get("check")).ok_or_else(|| "no answer in the response".to_string())?;
     Ok(t.elapsed())
