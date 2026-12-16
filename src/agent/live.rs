@@ -1111,15 +1111,27 @@ impl super::Agent {
         if let Some(found) = self.same_named(target, request, aim, &say) {
             return found;
         }
-        match self.find_named(target) {
-            Ok(e) => return (say(&e, "read from the screen"), true),
-            Err(true) => {
+        // Right after a page opens its controls may not be there yet: look
+        // again for a moment before giving up (freefall's resolver does too).
+        let t = Instant::now();
+        let found = poll_until(FIND_WAIT, FIND_POLL, || match self.find_named(target) {
+            Err(false) => None,
+            r => Some(r),
+        });
+        match found {
+            Some(Ok(e)) => {
+                if t.elapsed() > FIND_POLL {
+                    log::info!("live: find {target:?} appeared after {} ms", t.elapsed().as_millis());
+                }
+                return (say(&e, "read from the screen"), true);
+            }
+            Some(Err(_)) => {
                 return (
                     format!("\u{201c}{target}\u{201d} is in a window on another display, which you can't reach. Ask the user to move it to the main display."),
                     false,
                 );
             }
-            Err(false) => {}
+            None => {}
         }
         let cfg = self.shared.config.read().decider.clone();
         let jpeg = self.feed.latest().map(|f| f.jpeg);
@@ -1227,6 +1239,24 @@ impl super::Agent {
             crate::ax::Check::Wrong { under } => format!("that point is on {}, not \u{201c}{target}\u{201d}.", under.describe()),
             crate::ax::Check::Unknown => "nothing named there could be found to check against.".into(),
         }
+    }
+}
+
+/// How long `find` keeps looking for a control that isn't there yet.
+const FIND_WAIT: Duration = Duration::from_millis(1200);
+const FIND_POLL: Duration = Duration::from_millis(250);
+
+/// `f` until it gives an answer or `budget` runs out, every `poll`.
+fn poll_until<T>(budget: Duration, poll: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    let until = Instant::now() + budget;
+    loop {
+        if let Some(v) = f() {
+            return Some(v);
+        }
+        if Instant::now() + poll > until {
+            return None;
+        }
+        std::thread::sleep(poll);
     }
 }
 
@@ -1483,6 +1513,21 @@ mod tests {
         assert!(specs.iter().any(|s| s.name == "think"));
         assert!(system.contains("call think first instead of guessing"));
         assert!(system.contains("ADVISOR"));
+    }
+
+    #[test]
+    fn find_looks_again_for_a_moment() {
+        use super::poll_until;
+        use std::time::{Duration, Instant};
+        let mut calls = 0;
+        let got = poll_until(Duration::from_millis(200), Duration::from_millis(10), || {
+            calls += 1;
+            (calls == 3).then_some("Send")
+        });
+        assert_eq!((got, calls), (Some("Send"), 3));
+        let t = Instant::now();
+        assert_eq!(poll_until(Duration::from_millis(60), Duration::from_millis(20), || None::<()>), None);
+        assert!(t.elapsed() < Duration::from_millis(200));
     }
 
     #[test]
