@@ -1075,6 +1075,27 @@ impl Agent {
         check
     }
 
+    /// Where the chess square `target` names is, from the board's file and
+    /// rank labels on screen (chess sites, which name no squares). None when
+    /// the target names no square or no board is on screen.
+    fn board_click(&self, target: Option<&str>) -> Option<(i32, i32)> {
+        let square = ax::square_in(target?)?;
+        if !ax::trusted() {
+            return None;
+        }
+        let t = std::time::Instant::now();
+        let mut labels = ax::board_labels();
+        if labels.len() < 16 {
+            // Chrome builds a page's tree when first asked: look once more.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            labels = ax::board_labels();
+        }
+        let (x, y) = ax::board_point(&labels, square)?;
+        let (w, h) = self.display();
+        log::info!("board: {} labels in {:?}", labels.len(), t.elapsed());
+        (x >= 0.0 && y >= 0.0 && x < w && y < h).then_some((x.round() as i32, y.round() as i32))
+    }
+
     /// The main display's size in points: all the model sees and acts on.
     fn display(&self) -> (f64, f64) {
         let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
@@ -1346,7 +1367,22 @@ impl Agent {
                         }
                     }
                 };
+                // A chess square named in target, where nothing confirms the
+                // point (unnamed squares, a piece): the board's file and rank
+                // labels say where it is, whichever side it is seen from.
+                let board = match &check {
+                    ax::Check::Unknown | ax::Check::Wrong { .. } => self.board_click(target.as_deref()),
+                    _ => None,
+                };
                 let said = match &check {
+                    _ if board.is_some() => {
+                        (sx, sy) = board.unwrap_or((sx, sy));
+                        let (mx, my) = self.screen_to_model(sx, sy);
+                        let square = target.as_deref().and_then(ax::square_in);
+                        let name = square.map(|(f, r)| format!("{}{}", (b'a' + f as u8) as char, r + 1)).unwrap_or_default();
+                        log::info!("click: square {name} placed from the board's labels at ({sx}, {sy})");
+                        format!("ok; clicked square {name} at ({mx:.0}, {my:.0}), placed from the board's file and rank labels")
+                    }
                     ax::Check::Hit(e) => format!("ok; clicked {}", e.describe()),
                     ax::Check::Moved { to, from } => {
                         let (cx, cy) = to.center();

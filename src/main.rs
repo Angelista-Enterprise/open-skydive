@@ -138,6 +138,17 @@ fn main() -> anyhow::Result<()> {
                         println!("refused");
                         return Ok(());
                     }
+                    ax::Check::Unknown => match ax::square_in(&target).and_then(|sq| {
+                        let labels = ax::board_labels();
+                        println!("board labels: {:?}", labels.iter().map(|e| (&e.label, e.center())).collect::<Vec<_>>());
+                        ax::board_point(&labels, sq)
+                    }) {
+                        Some(p) => {
+                            println!("board square at ({:.0}, {:.0})", p.0, p.1);
+                            p
+                        }
+                        None => (x, y),
+                    },
                     _ => (x, y),
                 };
                 let mut e = enigo::Enigo::new(&enigo::Settings::default()).map_err(|e| anyhow::anyhow!("{e}"))?;

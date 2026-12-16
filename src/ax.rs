@@ -270,7 +270,7 @@ pub fn typed(focused: Option<(Element, Option<String>, bool)>, text: &str) -> Ty
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{element_at, focused, labelled_near, named_on_screen, screen_key, trusted};
+pub use mac::{board_labels, element_at, focused, labelled_near, named_on_screen, screen_key, trusted};
 
 /// Two named things on screen to check the model's aim against: short,
 /// unique labels, on the display, not the target itself; the nearest to
@@ -300,6 +300,67 @@ pub fn pick_landmarks(found: &[Element], aim: (f64, f64), target: &str, display:
     std::iter::once(first).chain(second).cloned().collect()
 }
 
+/// The chess square a click target names ("c7", "Pawn at e7", "g8
+/// knight"): (file, rank), counted from 0.
+pub fn square_in(target: &str) -> Option<(usize, usize)> {
+    target.split(|c: char| !c.is_alphanumeric()).find_map(|w| {
+        let mut c = w.chars();
+        let file = "abcdefgh".find(c.next()?.to_ascii_lowercase())?;
+        let rank = c.next()?.to_digit(10)? as usize;
+        (c.next().is_none() && (1..=8).contains(&rank)).then_some((file, rank - 1))
+    })
+}
+
+/// Where a square is on a board whose edge labels (files a-h, ranks 1-8)
+/// are among `labels`: the file label's x and the rank label's y. Works
+/// whichever side the board is seen from. None unless all 16 labels are
+/// there, each edge in a line, evenly spaced, and spaced alike both ways.
+pub fn board_point(labels: &[Element], (file, rank): (usize, usize)) -> Option<(f64, f64)> {
+    let files = board_edge(labels, "abcdefgh", true)?;
+    let ranks = board_edge(labels, "12345678", false)?;
+    let (a, b) = (((files[7] - files[0]) / 7.0).abs(), ((ranks[7] - ranks[0]) / 7.0).abs());
+    if (a - b).abs() > 0.2 * a.max(b) {
+        return None;
+    }
+    Some((*files.get(file)?, *ranks.get(rank)?))
+}
+
+/// One edge's label centres in symbol order: positions along the edge (x
+/// for files, y for ranks), all on one line, evenly spaced.
+fn board_edge(labels: &[Element], symbols: &str, files: bool) -> Option<[f64; 8]> {
+    let syms: Vec<char> = symbols.chars().collect();
+    let of = |ch: char| {
+        labels.iter().filter(move |e| {
+            let mut l = e.label.trim().chars();
+            l.next().is_some_and(|c| c.to_ascii_lowercase() == ch) && l.next().is_none()
+        })
+    };
+    // (along the edge, across it)
+    let pos = |e: &Element| {
+        let (x, y) = e.center();
+        if files { (x, y) } else { (y, x) }
+    };
+    'first: for start in of(syms[0]) {
+        let line = pos(start).1;
+        let mut out = [0.0; 8];
+        for (i, &ch) in syms.iter().enumerate() {
+            let best = of(ch)
+                .map(pos)
+                .filter(|p| (p.1 - line).abs() <= 12.0)
+                .min_by(|p, q| (p.1 - line).abs().total_cmp(&(q.1 - line).abs()));
+            match best {
+                Some(p) => out[i] = p.0,
+                None => continue 'first,
+            }
+        }
+        let step = (out[7] - out[0]) / 7.0;
+        if step.abs() >= 12.0 && out.windows(2).all(|w| (w[1] - w[0] - step).abs() <= 0.2 * step.abs()) {
+            return Some(out);
+        }
+    }
+    None
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn element_at(_: f64, _: f64) -> Option<Element> {
     None
@@ -318,6 +379,10 @@ pub fn trusted() -> bool {
 }
 #[cfg(not(target_os = "macos"))]
 pub fn named_on_screen() -> Vec<Element> {
+    Vec::new()
+}
+#[cfg(not(target_os = "macos"))]
+pub fn board_labels() -> Vec<Element> {
     Vec::new()
 }
 #[cfg(not(target_os = "macos"))]
@@ -581,6 +646,20 @@ mod mac {
 
     /// Labelled texts and controls in the front window (for aim checks).
     pub fn named_on_screen() -> Vec<Element> {
+        scan(300, |_| true)
+    }
+
+    /// One-character texts (a-h, 1-8): a board's edge labels, if any.
+    pub fn board_labels() -> Vec<Element> {
+        scan(120, |l| {
+            let mut c = l.chars();
+            c.next().is_some_and(|c| "abcdefgh12345678".contains(c.to_ascii_lowercase())) && c.next().is_none()
+        })
+    }
+
+    /// Labelled controls and texts in the front window whose label passes
+    /// `keep`, at most `cap` of them, within 400 ms.
+    fn scan(cap: usize, keep: impl Fn(&str) -> bool) -> Vec<Element> {
         let Some(win) = front_window() else { return Vec::new() };
         let deadline = Instant::now() + Duration::from_millis(400);
         let mut out = Vec::new();
@@ -588,7 +667,7 @@ mod mac {
         let mut seen = 0;
         while let Some(e) = stack.pop() {
             seen += 1;
-            if seen > 6000 || Instant::now() > deadline || out.len() > 300 {
+            if seen > 6000 || Instant::now() > deadline || out.len() > cap {
                 break;
             }
             let role = attr_string(e.0, "AXRole").unwrap_or_default();
@@ -596,8 +675,9 @@ mod mac {
                 && let Some(frame) = frame(e.0)
             {
                 let l = label(e.0, &role);
-                if !l.trim().is_empty() {
-                    out.push(Element { role, label: l.trim().to_string(), frame });
+                let l = l.trim();
+                if !l.is_empty() && keep(l) {
+                    out.push(Element { role, label: l.to_string(), frame });
                 }
             }
             stack.extend(children(e.0));
@@ -771,6 +851,65 @@ mod tests {
         // Plain text with a long sentence still isn't a control.
         let para = el("AXStaticText", "see more, of the best rapid games played this week on the site", 0.0, 0.0, 400.0, 20.0);
         assert_eq!(label_score(&para.role, &para.label, &target_words("more")), 0);
+    }
+
+    /// Edge labels as chess.html draws them: files under the board, ranks
+    /// to its left, each label spanning its 72 px square.
+    fn chess_labels(black: bool) -> Vec<Element> {
+        let mut v = Vec::new();
+        for i in 0..8 {
+            let file = if black { 7 - i } else { i };
+            let rank = if black { i } else { 7 - i };
+            let col = 40.0 + 72.0 * i as f64;
+            let row = 80.0 + 72.0 * i as f64;
+            v.push(el("AXStaticText", &"abcdefgh"[file..file + 1], col, 660.0, 72.0, 18.0));
+            v.push(el("AXStaticText", &(rank + 1).to_string(), 16.0, row, 10.0, 72.0));
+        }
+        v
+    }
+
+    #[test]
+    fn board_squares_come_from_the_edge_labels() {
+        // In the probe, Gemini Live put 2 of 15 clicks on the right square of
+        // a board seen from black's side, and named the right square in all of
+        // them: the labels say where each square is, whichever way it faces.
+        assert_eq!(square_in("c7"), Some((2, 6)));
+        assert_eq!(square_in("Pawn at e7"), Some((4, 6)));
+        assert_eq!(square_in("g8 knight"), Some((6, 7)));
+        assert_eq!(square_in("Send"), None);
+        assert_eq!(square_in("e10"), None);
+        let white = chess_labels(false);
+        assert_eq!(board_point(&white, (4, 1)), Some((364.0, 548.0)), "e2 from white's side");
+        let black = chess_labels(true);
+        assert_eq!(board_point(&black, (2, 6)), Some((436.0, 548.0)), "c7 from black's side");
+        assert_eq!(board_point(&black, (0, 0)), Some((580.0, 116.0)), "a1 top right");
+        // Labels drawn inside the squares, in a corner (as lichess does):
+        // the point is still inside the right square.
+        let inside: Vec<Element> = white
+            .iter()
+            .map(|e| {
+                let mut e = e.clone();
+                if e.label.chars().all(|c| c.is_ascii_digit()) {
+                    e.frame = (600.0, e.frame.1 + 2.0, 12.0, 14.0);
+                } else {
+                    e.frame = (e.frame.0 + 58.0, 638.0, 10.0, 14.0);
+                }
+                e
+            })
+            .collect();
+        let (x, y) = board_point(&inside, (4, 1)).unwrap();
+        assert!((328.0..400.0).contains(&x) && (512.0..584.0).contains(&y), "inside e2: {x},{y}");
+        // Not a board: a few stray letters, or labels out of line.
+        let few: Vec<Element> = white.iter().filter(|e| !matches!(e.label.as_str(), "h" | "8")).cloned().collect();
+        assert_eq!(board_point(&few, (4, 1)), None);
+        let mut crooked = white.clone();
+        crooked.iter_mut().find(|e| e.label == "d").unwrap().frame.0 += 50.0;
+        assert_eq!(board_point(&crooked, (4, 1)), None);
+        // Extra single letters elsewhere on the page don't confuse it.
+        let mut noisy = black.clone();
+        noisy.push(el("AXStaticText", "c", 900.0, 300.0, 8.0, 14.0));
+        noisy.push(el("AXStaticText", "6", 700.0, 40.0, 8.0, 14.0));
+        assert_eq!(board_point(&noisy, (2, 5)), Some((436.0, 476.0)), "c6 from black's side");
     }
 
     #[test]
