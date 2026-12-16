@@ -615,6 +615,20 @@ fn transcriber(
                 // A text-only answer only for plain conversation: anything
                 // that asks for an action, mentions the screen, or follows a
                 // task that just ended goes to the computer agent.
+                // Hands-free, the microphone also hears talk that isn't for
+                // us (a call, a TV, someone in the room): with a decider,
+                // a phrase that isn't clearly a request is checked first.
+                let dcfg = shared.config.read().decider.clone();
+                if !shared.running.load(Ordering::SeqCst)
+                    && !crate::intent::wants_computer(&t)
+                    && !t.to_lowercase().contains("skydive")
+                    && let Some(dcfg) = dcfg
+                    && crate::decider::addressed(&dcfg, &t).is_some_and(|p| p < crate::decider::NOT_ADDRESSED)
+                {
+                    log::info!("voice: not taken as meant for me: {t:?}");
+                    shared.push_feed(crate::shared::FeedKind::System, format!("Heard \u{201c}{t}\u{201d}, not taken as meant for me."));
+                    continue;
+                }
                 let to_chat = shared.voice_to_chat.load(Ordering::SeqCst)
                     && !shared.running.load(Ordering::SeqCst)
                     && !crate::intent::wants_computer(&t)
