@@ -303,12 +303,38 @@ pub fn best_named(target: &str, elements: &[Element]) -> (bool, Vec<Element>) {
             kept.push(e.clone());
         }
     }
+    // "the Share button", "the Search field": among same-named controls,
+    // the kind the user named, if any is that kind.
+    if kept.len() > 1
+        && let Some(roles) = role_hint(target)
+    {
+        let only: Vec<Element> = kept.iter().filter(|e| roles.contains(&e.role.as_str())).cloned().collect();
+        if !only.is_empty() {
+            kept = only;
+        }
+    }
     // Reading order: rows (within 8 pt) top to bottom, then left to right.
     kept.sort_by(|a, b| {
         let row = |e: &Element| (e.frame.1 / 8.0).round() as i64;
         row(a).cmp(&row(b)).then(a.frame.0.total_cmp(&b.frame.0))
     });
     (best == EXACT, kept)
+}
+
+/// The kinds of control a target's own words name ("button", "link",
+/// "field", "tab"…), from freefall's ROLE_WORDS.
+pub fn role_hint(target: &str) -> Option<&'static [&'static str]> {
+    const TEXT: &[&str] = &["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"];
+    const BUTTON: &[&str] = &["AXButton", "AXMenuButton", "AXPopUpButton"];
+    target.split(|c: char| !c.is_alphanumeric()).find_map(|w| match w.to_lowercase().as_str() {
+        "field" | "box" | "input" | "textbox" | "searchbox" | "bar" => Some(TEXT),
+        "button" => Some(BUTTON),
+        "link" => Some(&["AXLink"][..]),
+        "checkbox" => Some(&["AXCheckBox"][..]),
+        "tab" => Some(&["AXTab", "AXRadioButton"][..]),
+        "menu" => Some(&["AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"][..]),
+        _ => None,
+    })
 }
 
 /// "second View job", "the 3rd Reply", "last Like": the position asked
@@ -966,6 +992,21 @@ mod tests {
         let (_, named) = best_named("Reply", &[el(300.0, 403.0), el(100.0, 400.0), el(100.0, 200.0)]);
         let xs: Vec<(f64, f64)> = named.iter().map(|e| (e.frame.0, e.frame.1)).collect();
         assert_eq!(xs, [(100.0, 200.0), (100.0, 400.0), (300.0, 403.0)]);
+    }
+
+    #[test]
+    fn role_words_tell_same_named_controls_apart() {
+        let el = |role: &str, y: f64| Element { role: role.into(), label: "Share".into(), frame: (100.0, y, 60.0, 20.0) };
+        let page = [el("AXLink", 100.0), el("AXButton", 300.0)];
+        let (_, named) = best_named("the Share button", &page);
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].role, "AXButton");
+        let (_, named) = best_named("Share link", &page);
+        assert_eq!(named[0].role, "AXLink");
+        // No control of the named kind: keep them all.
+        assert_eq!(best_named("Share tab", &page).1.len(), 2);
+        assert_eq!(best_named("Share", &page).1.len(), 2);
+        assert_eq!(role_hint("Inbox"), None);
     }
 
     use super::*;
