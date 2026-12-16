@@ -91,7 +91,9 @@ Reply with at most three short numbered steps, then stop. Name every element by 
 visible label in quotes (\"Send\", \"Search mail\"), and prefer keyboard shortcuts when they are \
 surer. If the task already looks finished on screen, reply only: Finished: <what shows it>. If \
 the wanted element isn't visible, say how to reveal it (scroll, open a menu, a shortcut). \
-Never invent labels you can't see. No preamble.";
+Never invent labels you can't see. Never give coordinates or numbers for positions (the \
+assistant uses a different scale): say where in words, e.g. \"the 'more' link at the end of the \
+first line of the post\". No preamble.";
 
 /// The prompt for one consultation.
 pub fn ask(request: &str, trouble: &Trouble, steps: &Steps) -> String {
@@ -113,9 +115,43 @@ pub fn ask(request: &str, trouble: &Trouble, steps: &Steps) -> String {
     s
 }
 
+/// Remove "(456, 401)"-style points: they are in the advisor's image
+/// pixels, which the live model would read as its own 0-1000 scale.
+fn without_points(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('(') {
+        let (before, from) = rest.split_at(i);
+        let close = from.find(')');
+        let inner = close.map(|c| &from[1..c]).unwrap_or("");
+        let nums: Vec<&str> = inner.split(',').map(str::trim).collect();
+        let point = nums.len() == 2 && nums.iter().all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.'));
+        out.push_str(before.trim_end_matches(|c: char| c == ' ' || c.is_alphabetic() && false));
+        match (point, close) {
+            (true, Some(c)) => {
+                // Also drop a dangling "at about" / "around" before it.
+                for tail in [" at about", " at around", " around", " at", " about"] {
+                    if out.ends_with(tail) {
+                        out.truncate(out.len() - tail.len());
+                        break;
+                    }
+                }
+                rest = &from[c + 1..];
+            }
+            _ => {
+                out.push('(');
+                rest = &from[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// What the live model gets: the advice, clearly marked, kept short.
 pub fn hand_over(advice: &str) -> String {
-    let a = advice.trim();
+    let a = without_points(advice);
+    let a = a.trim();
     if a.is_empty() {
         return String::new();
     }
@@ -269,6 +305,15 @@ mod tests {
         assert!(!b.take(&Trouble::Asked("and now?".into())));
         b.reset();
         assert!(b.take(&Trouble::Stuck));
+    }
+
+    #[test]
+    fn advice_carries_no_pixel_points() {
+        // From a real call: the live model clicked (456, 401) on its 0-1000 scale.
+        let h = hand_over("1. Click the \"more\" link at the end of the line — it sits at about (456, 401), not lower.\n2. Or around (455, 402).");
+        assert!(!h.contains("456") && !h.contains("402"), "{h}");
+        assert!(h.contains("at the end of the line — it sits, not lower."), "{h}");
+        assert!(hand_over("Press (cmd+enter) to send").contains("(cmd+enter)"));
     }
 
     #[test]

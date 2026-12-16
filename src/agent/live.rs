@@ -153,6 +153,7 @@ impl Agent {
         let mut hung_up = false;
         let mut last_error: Option<String> = None;
         let mut stuck = StuckClicks::default();
+        let mut reclick = Reclick::default();
         // An action in the model's current batch opened a new window or
         // page: the rest of that batch was planned blind, so it waits.
         let mut batch_jumped = false;
@@ -221,8 +222,9 @@ impl Agent {
                             // A new request: whatever Stop cut off is over.
                             halted = false;
                             wrapup.user();
-                            self.repeats.user_asked();
+                            self.repeats.user_asked(&user_text);
                             doubt.user();
+                            reclick = Reclick::default();
                             let t = std::mem::take(&mut user_text);
                             desk.user(&t);
                             self.shared.ui.lock().live_partial.clear();
@@ -348,6 +350,16 @@ impl Agent {
                                     | crate::tools::Action::QuitApp { .. }
                             )
                         );
+                        // The same click right after one that worked would undo
+                        // a toggle (lichess's game buttons, play/pause).
+                        if let Some(p) = click_at {
+                            let target = call.args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                            if let Some(output) = reclick.check(target, p, Instant::now()) {
+                                log::info!("live: held back a repeat click on {target:?}");
+                                let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
+                                continue 'session;
+                            }
+                        }
                         // Clicking again where clicks just did nothing: refuse.
                         if let Some(p) = click_at
                             && stuck.refuses(p)
@@ -375,8 +387,9 @@ impl Agent {
                         // is the user's new direction.
                         for t in std::mem::take(&mut self.pending) {
                             wrapup.user();
-                            self.repeats.user_asked();
+                            self.repeats.user_asked(&t);
                             doubt.user();
+                            reclick = Reclick::default();
                             desk.user(&t);
                             self.shared.push_feed(FeedKind::User, t.clone());
                             self.log("user", &t);
@@ -437,6 +450,8 @@ impl Agent {
                                 doubt.step(click_at.is_some(), changed);
                                 if let Some(p) = click_at {
                                     stuck.record(p, changed);
+                                    let target = call.args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                                    reclick.record(target, p, changed, Instant::now());
                                     if !changed {
                                         log::info!("live: click at ({:.0}, {:.0}) changed nothing", p.0, p.1);
                                         output.push_str(
@@ -520,8 +535,9 @@ impl Agent {
                     Ok(super::AgentCmd::Message(t)) | Ok(super::AgentCmd::Chat(t)) => {
                         halted = false;
                         wrapup.user();
-                        self.repeats.user_asked();
+                        self.repeats.user_asked(&t);
                         doubt.user();
+                        reclick = Reclick::default();
                         desk.user(&t);
                         self.shared.push_feed(FeedKind::User, t.clone());
                         self.log("user", &t);
@@ -625,6 +641,36 @@ fn batch_gate(acts: bool, is_done: bool, batch_jumped: bool, done_reported: bool
         );
     }
     None
+}
+
+/// The last click that changed the screen. Clicking the same element again
+/// right away, without the user asking, mostly undoes it: from a real call,
+/// "10+0 Rapid" on lichess clicked five times in five seconds, starting and
+/// cancelling the game search each time.
+#[derive(Default)]
+struct Reclick(Option<(String, (f64, f64), Instant)>);
+
+impl Reclick {
+    const SOON: Duration = Duration::from_millis(2500);
+
+    fn record(&mut self, target: &str, p: (f64, f64), changed: bool, now: Instant) {
+        self.0 = changed.then(|| (target.trim().to_lowercase(), p, now));
+    }
+
+    fn check(&mut self, target: &str, p: (f64, f64), now: Instant) -> Option<String> {
+        let (t, q, at) = self.0.as_ref()?;
+        let same = *t == target.trim().to_lowercase() && StuckClicks::near(*q, p);
+        if !same || now.duration_since(*at) > Self::SOON {
+            return None;
+        }
+        // Held once: if the model looks and still clicks, it goes ahead.
+        self.0 = None;
+        Some(format!(
+            "not clicked: you clicked \u{201c}{target}\u{201d} a moment ago and the screen changed, so it \
+             probably worked. Clicking it again may undo it (many buttons toggle). Look at the newest \
+             frame: if it worked, go on; if not, click it again."
+        ))
+    }
 }
 
 /// Clicks that left the screen unchanged, at about the same spot. Two such
@@ -973,6 +1019,26 @@ mod tests {
         assert_eq!(out, 7);
         let at = got.join().unwrap().expect("the audio reached the model");
         assert!(at < Duration::from_millis(250), "the voice waited for the step: arrived at {at:?}");
+    }
+
+    #[test]
+    fn a_click_that_worked_is_not_repeated_right_away() {
+        use super::Reclick;
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut r = Reclick::default();
+        r.record("10+0 Rapid", (341.0, 603.0), true, t0);
+        let ms = |m| t0 + Duration::from_millis(m);
+        assert!(r.check("10+0 Rapid", (341.0, 603.0), ms(1000)).is_some(), "the toggle would undo it");
+        assert!(r.check("10+0 Rapid", (341.0, 603.0), ms(1500)).is_none(), "held once; insisting goes ahead");
+        // A confirm a few seconds later (Resign, then its confirm) goes ahead.
+        r.record("Resign", (777.0, 521.0), true, t0);
+        assert!(r.check("Resign", (777.0, 521.0), ms(3000)).is_none());
+        // Another element, or a click that changed nothing, isn't held.
+        r.record("10+0 Rapid", (341.0, 603.0), true, t0);
+        assert!(r.check("5+0 Blitz", (520.0, 603.0), ms(800)).is_none());
+        r.record("10+0 Rapid", (341.0, 603.0), false, t0);
+        assert!(r.check("10+0 Rapid", (341.0, 603.0), ms(800)).is_none());
     }
 
     #[test]

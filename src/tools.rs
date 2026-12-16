@@ -201,10 +201,10 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "open_url",
-            description: "Open a web page. It opens in the browser named in app; if app is left out, in the browser in front, else the browser you last opened, else the default browser.",
+            description: "Open a web page in the browser the user is using (the one in front). Give app only when the user names a browser.",
             parameters: json!({"type": "object", "properties": {
                 "url": {"type": "string"},
-                "app": {"type": "string", "description": "Browser to use, e.g. \"Brave Browser\""}
+                "app": {"type": "string", "description": "Only if the user named a browser: its name as they said it"}
             }, "required": ["url"]}),
         },
         ToolSpec {

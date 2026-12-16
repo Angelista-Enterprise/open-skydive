@@ -118,6 +118,8 @@ struct Repeats {
     seen: std::collections::VecDeque<(String, Instant)>,
     /// What each open/compose was for and when, for the quick check.
     intents: Vec<(String, Instant)>,
+    /// The user's latest words, to tell whether they named an app.
+    said: String,
 }
 
 impl Repeats {
@@ -170,8 +172,9 @@ impl Repeats {
     }
 
     /// The user spoke: asking for the same thing again is theirs to do.
-    fn user_asked(&mut self) {
+    fn user_asked(&mut self, said: &str) {
         self.intents.clear();
+        self.said = said.to_string();
     }
 
     /// It failed: the quick check shouldn't block a retry.
@@ -253,7 +256,7 @@ impl Agent {
         while let Ok(cmd) = self.rx.recv() {
             match cmd {
                 AgentCmd::Message(t) => {
-                    self.repeats.user_asked();
+                    self.repeats.user_asked(&t);
                     self.pending.push(t);
                     // Let quick follow-up phrases arrive in the same turn.
                     while let Ok(AgentCmd::Message(more)) = self.rx.try_recv() {
@@ -903,6 +906,19 @@ impl Agent {
     }
 }
 
+/// Which browser a page opens in. The one in front wins unless the user
+/// named another: the model otherwise picks one itself (it switched a user
+/// from Chrome to Brave mid-task, copying the example in the tool spec).
+fn pick_browser(app: Option<&str>, front: Option<&str>, last: Option<&str>, said: &str) -> Option<String> {
+    let said = said.to_lowercase();
+    let named = app.filter(|a| {
+        a.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3 && !w.eq_ignore_ascii_case("browser"))
+            .any(|w| said.contains(&w.to_lowercase()))
+    });
+    named.or(front).or(app).or(last).map(String::from)
+}
+
 /// The base system prompt: how to see the screen, aim, and work.
 fn instructions(
     cfg: &Config,
@@ -1476,7 +1492,7 @@ impl Agent {
             Action::OpenUrl { url, app } => {
                 let url = if url.contains("://") { url.clone() } else { format!("https://{url}") };
                 let front = crate::apps::front().filter(|f| crate::apps::is_browser(f));
-                let browser = app.clone().or(front).or_else(|| self.browser.clone());
+                let browser = pick_browser(app.as_deref(), front.as_deref(), self.browser.as_deref(), &self.repeats.said);
                 match &browser {
                     Some(b) => {
                         open_url_in(&url, b)?;
@@ -2110,6 +2126,24 @@ mod mail_tests {
 }
 
 #[cfg(test)]
+mod browser_tests {
+    use super::pick_browser;
+
+    /// From a real call: in Chrome, "start a new opponent" opened lichess in Brave.
+    #[test]
+    fn pages_open_in_the_browser_in_front_unless_another_is_named() {
+        let chrome = Some("Google Chrome");
+        assert_eq!(pick_browser(Some("Brave Browser"), chrome, None, "Start a new opponent.").as_deref(), Some("Google Chrome"));
+        assert_eq!(pick_browser(Some("Brave Browser"), chrome, None, "open it in brave").as_deref(), Some("Brave Browser"));
+        assert_eq!(pick_browser(None, chrome, Some("Safari"), "go to lichess").as_deref(), Some("Google Chrome"));
+        // No browser in front: the one asked for, else the last one used.
+        assert_eq!(pick_browser(Some("Safari"), None, Some("Brave Browser"), "open lichess").as_deref(), Some("Safari"));
+        assert_eq!(pick_browser(None, None, Some("Brave Browser"), "open lichess").as_deref(), Some("Brave Browser"));
+        assert_eq!(pick_browser(None, None, None, "x"), None);
+    }
+}
+
+#[cfg(test)]
 mod repeat_tests {
     use super::Repeats;
     use std::time::{Duration, Instant};
@@ -2137,7 +2171,7 @@ mod repeat_tests {
         assert!(r.quick(&compose("riken@example.com", "x"), t + Duration::from_secs(4)));
         // After a while, or once the user asks again, it may run.
         assert!(r.quick(&a, t + Duration::from_secs(20)));
-        r.user_asked();
+        r.user_asked("");
         assert!(r.quick(&a, t + Duration::from_secs(21)));
         // Pages: the same address (scheme, www, trailing slash aside).
         let url = |u: &str| Action::OpenUrl { url: u.into(), app: None };
