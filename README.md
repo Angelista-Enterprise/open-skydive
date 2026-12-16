@@ -167,6 +167,7 @@ What a call does on each step:
 - **Advisor:** a stronger model is asked when the call is stuck.
 - **Decision model (optional):** with a [TypeSafe Jev](https://docs.typesafe.ai/introduction) key, unsure clicks are settled in about 0.1 s. Jev picks the element meant, or finds the target on the screenshot when nothing there can be read. It also checks the screen before an unconfirmed `done`.
 - **Private mode:** in Settings › Privacy. Models see only the app in front and the menu bar; other apps' windows are blacked out in every frame sent out.
+- **Keys stay out of errors:** when a provider echoes a request back in an error (a `?key=` query, an `Authorization` header, a raw key), the app shows and logs `[redacted]` in its place. This covers every key it loaded and common token shapes (`sk-…`, `AIza…`, `Bearer …`, `user:pass@` in URLs).
 - **MCP server:** other agents (Claude Code, Cursor) can give it tasks and see the screen with `open-skydive --mcp`, once turned on in Settings. See [docs/mcp-server.md](docs/mcp-server.md).
 - **Guide mode:** turn it on in Settings › Behavior to learn a task. Each step is circled on screen and said in one line, and you do it; nothing is clicked, typed or opened.
 - **Keeps your mouse:** a button or link that the click check confirms is pressed through Accessibility, so the pointer doesn't move (about 2 ms). Anything else, such as a text field, a canvas, a double or right click, or a second click on the same element, uses the pointer. Turn it off in Settings › Behavior.

@@ -25,6 +25,7 @@ mod links;
 mod llm;
 mod mcp;
 mod realtime;
+mod redact;
 mod reflex;
 mod shared;
 mod skills;
