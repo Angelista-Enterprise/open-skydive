@@ -132,6 +132,10 @@ fn image_ref() -> String {
     format!("screen-{n:x}")
 }
 
+/// TypeSafe refuses image questions (400 "Images are experimental")
+/// without this header.
+pub const IMAGES_HEADER: &str = "TypeSafe-Danger-Zone-Images";
+
 fn asset(jpeg: &[u8]) -> Value {
     json!({"type": "image", "format": "jpg", "data_base64": base64::engine::general_purpose::STANDARD.encode(jpeg)})
 }
@@ -281,10 +285,14 @@ fn ask(cfg: &DeciderConfig, body: &Value) -> Option<Value> {
     let key = cfg.api_key()?;
     let t = Instant::now();
     let url = format!("{}{}", cfg.base_url.trim_end_matches('/'), cfg.path);
-    let res = client(Duration::from_millis(cfg.timeout_ms))
+    let mut req = client(Duration::from_millis(cfg.timeout_ms))
         .post(url)
         .timeout(Duration::from_millis(cfg.timeout_ms))
-        .bearer_auth(key)
+        .bearer_auth(key);
+    if body.get("assets").is_some() {
+        req = req.header(IMAGES_HEADER, "true");
+    }
+    let res = req
         .json(body)
         .send()
         .and_then(|r| r.error_for_status())
@@ -377,6 +385,63 @@ pub fn settle(
     decided
 }
 
+/// Side of the zoomed-in look at a found box (pixels of the screenshot;
+/// TypeSafe wants 256 or more).
+pub const ZOOM: u32 = 320;
+
+/// The square to zoom into around a box's centre: (x, y, side) in pixels,
+/// kept inside the image.
+pub fn zoom_rect(b: (f64, f64, f64, f64), w: u32, h: u32) -> (u32, u32, u32) {
+    let side = ZOOM.min(w).min(h);
+    let (cx, cy) = ((b.0 + b.2) / 2.0 * w as f64, (b.1 + b.3) / 2.0 * h as f64);
+    let x = (cx - side as f64 / 2.0).round().clamp(0.0, (w - side) as f64) as u32;
+    let y = (cy - side as f64 / 2.0).round().clamp(0.0, (h - side) as f64) as u32;
+    (x, y, side)
+}
+
+/// A box in the zoomed square back to fractions of the whole image.
+pub fn unzoom(b: (f64, f64, f64, f64), (x, y, side): (u32, u32, u32), w: u32, h: u32) -> (f64, f64, f64, f64) {
+    let fx = |v: f64| (x as f64 + v * side as f64) / w as f64;
+    let fy = |v: f64| (y as f64 + v * side as f64) / h as f64;
+    (fx(b.0), fy(b.1), fx(b.2), fy(b.3))
+}
+
+/// Boxes come in steps of a hundredth of the image (15 pt on a laptop):
+/// a small icon's box can miss it. Look again at a 320 px square around the
+/// first box and take the finer one when Jev is sure of it.
+fn refine(cfg: &DeciderConfig, target: &str, first: (f64, f64, f64, f64), jpeg: &[u8]) -> Option<(f64, f64, f64, f64)> {
+    let img = image::load_from_memory(jpeg).ok()?.to_rgb8();
+    let (w, h) = img.dimensions();
+    let r = zoom_rect(first, w, h);
+    let crop = image::imageops::crop_imm(&img, r.0, r.1, r.2, r.2).to_image();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90).encode_image(&crop).ok()?;
+    let id = image_ref();
+    let v = ask(cfg, &body(&cfg.model, "", target, (0.0, 0.0), None, &[], Some((id.as_str(), &out))))?;
+    let a = parse(&v, 0);
+    // The whole square may be the icon now: allow a big box, not the page.
+    let (Some(seen), Some(((l, t, rr, b), c))) = (a.visible, a.found) else { return None };
+    let shape = 0.0 <= l && l < rr && rr <= 1.0 && 0.0 <= t && t < b && b <= 1.0 && rr - l <= 0.9;
+    let fine = unzoom((l, t, rr, b), r, w, h);
+    let sane = seen >= SEEN && shape && zoom_agrees(first, fine, c, w, h);
+    log::info!("decider: zoomed look at {target:?}: {a:?}{}", if sane { "" } else { ": not used" });
+    sane.then_some(fine)
+}
+
+/// Jev is less sure of boxes on a zoomed square (0.38-0.48 on the
+/// bookmark icon, all within 3 px). A zoomed box is used when sure, or
+/// fairly sure and near the first look's box (it only sharpens it).
+pub fn zoom_agrees(first: (f64, f64, f64, f64), fine: (f64, f64, f64, f64), conf: f64, w: u32, h: u32) -> bool {
+    let c = |b: (f64, f64, f64, f64)| ((b.0 + b.2) / 2.0 * w as f64, (b.1 + b.3) / 2.0 * h as f64);
+    let (a, z) = (c(first), c(fine));
+    conf >= BOX_SURE || (conf >= ZOOM_SURE && (a.0 - z.0).hypot(a.1 - z.1) <= ZOOM_AGREE_PX)
+}
+
+/// How sure a zoomed box must be when it agrees with the first look.
+pub const ZOOM_SURE: f64 = 0.3;
+/// How near (screenshot pixels) it must be to agree.
+pub const ZOOM_AGREE_PX: f64 = 48.0;
+
 /// Ask where a click goes. `screen`: the newest screenshot, sent only
 /// when nothing at the point could be read. None when the decider isn't
 /// set up, fails, is slow, or isn't sure: the caller keeps its answer.
@@ -396,7 +461,12 @@ pub fn choose(
     let r = image_ref();
     let v = ask(cfg, &body(&cfg.model, request, target, aim, under, options, screen.map(|j| (r.as_str(), j))))?;
     let a = parse(&v, options.len());
-    let d = combine(&a, cfg.min_confidence);
+    let mut d = combine(&a, cfg.min_confidence);
+    if let (Some(Decision::Found(first)), Some(jpeg)) = (&d, screen)
+        && let Some(fine) = refine(cfg, target, *first, jpeg)
+    {
+        d = Some(Decision::Found(fine));
+    }
     log::info!("decider: {target:?}: {a:?} -> {d:?} in {:?}", t.elapsed());
     d
 }
@@ -598,6 +668,34 @@ mod tests {
     }
 
     #[test]
+    fn a_fairly_sure_zoomed_box_near_the_first_is_used() {
+        let first = (0.11, 0.38, 0.14, 0.42);
+        // The bookmark's zoomed box, unzoomed: 32 px from the first, 0.47 sure.
+        let fine = unzoom((0.56, 0.49, 0.65, 0.54), zoom_rect(first, 1280, 832), 1280, 832);
+        assert!(zoom_agrees(first, fine, 0.47, 1280, 832));
+        assert!(!zoom_agrees(first, fine, 0.2, 1280, 832), "too unsure");
+        // Far from the first look: only when sure.
+        let far = (0.5, 0.5, 0.52, 0.52);
+        assert!(!zoom_agrees(first, far, 0.47, 1280, 832));
+        assert!(zoom_agrees(first, far, 0.6, 1280, 832));
+    }
+
+    #[test]
+    fn a_zoomed_box_maps_back_to_the_whole_screen() {
+        // The bookmark's first box on the 1280x832 frame.
+        let r = zoom_rect((0.11, 0.38, 0.14, 0.41), 1280, 832);
+        assert_eq!(r.2, ZOOM);
+        assert!(r.0 <= 160 && r.0 + r.2 >= 180 && r.1 <= 316 && r.1 + r.2 >= 341, "{r:?}");
+        // A box in the middle of the square is where the square is.
+        let b = unzoom((0.45, 0.45, 0.55, 0.55), r, 1280, 832);
+        let c = ((b.0 + b.2) / 2.0 * 1280.0, (b.1 + b.3) / 2.0 * 832.0);
+        assert!((c.0 - (r.0 + r.2 / 2) as f64).abs() < 1.0 && (c.1 - (r.1 + r.2 / 2) as f64).abs() < 1.0, "{c:?}");
+        // Near an edge the square stays inside the image.
+        let e = zoom_rect((0.98, 0.97, 1.0, 1.0), 1280, 832);
+        assert_eq!((e.0 + e.2, e.1 + e.2), (1280, 832));
+    }
+
+    #[test]
     fn done_is_passed_held_or_left_to_the_rules() {
         assert_eq!(done_call(Some(0.9)), DoneCall::Pass);
         assert_eq!(done_call(Some(0.1)), DoneCall::Hold);
@@ -694,17 +792,23 @@ mod tests {
     #[ignore]
     fn jev_box_probe() {
         let cfg = DeciderConfig { min_confidence: 0.0, ..Default::default() };
+        let _ = env_logger::builder().is_test(true).filter_module("open_skydive", log::LevelFilter::Info).try_init();
         let jpeg = std::fs::read(std::env::var("PROBE_FRAME").expect("PROBE_FRAME")).expect("frame");
         let target = std::env::var("PROBE_TARGET").unwrap_or_else(|_| "Like".into());
         let t = Instant::now();
-        let r = image_ref();
-        let v = ask(&cfg, &body(&cfg.model, "", &target, (0.0, 0.0), None, &[], Some((r.as_str(), &jpeg)))).expect("answer");
-        let a = parse(&v, 0);
-        println!("{target:?}: {a:?} in {:?}", t.elapsed());
-        if let (Ok(spot), Some(((l, tp, rt, b), _))) = (std::env::var("PROBE_SPOT"), a.found) {
+        // The agent's path: first box, then the zoomed look.
+        let d = choose(&cfg, "", &target, (0.0, 0.0), None, &[], Some(&jpeg));
+        println!("{target:?}: {d:?} in {:?}", t.elapsed());
+        if let (Ok(spot), Some(Decision::Found((l, tp, rt, b)))) = (std::env::var("PROBE_SPOT"), d) {
             let mut it = spot.split(',').map(|s| s.trim().parse::<f64>().unwrap());
             let (x, y) = (it.next().unwrap(), it.next().unwrap());
-            println!("spot {} the box", if (l..=rt).contains(&x) && (tp..=b).contains(&y) { "inside" } else { "outside" });
+            let (cx, cy) = ((l + rt) / 2.0, (tp + b) / 2.0);
+            println!(
+                "spot {} the box; centre {:.0} px from it",
+                if (l..=rt).contains(&x) && (tp..=b).contains(&y) { "inside" } else { "outside" },
+                ((cx - x) * 1280.0).hypot((cy - y) * 832.0)
+            );
         }
     }
+
 }
