@@ -286,3 +286,17 @@ Other options:
 To play it in a real live call, open `bench/chess.html?plain=1` in your
 browser and say “play e2 to e4”. The page counts clicks, moves and wasted
 clicks.
+
+## Timings from real use
+
+Every action the agent runs (typed tasks and live calls) appends one line to
+`timings.jsonl` in the data folder (`~/Library/Application Support/open-skydive/`
+on macOS): the tool, its target, how long it took, how it ended, and for clicks
+whether it was an Accessibility press or a pointer click. Live `find` calls are
+logged too. To see p50, p90 and max per tool:
+
+```sh
+"/Applications/Open Skydive.app/Contents/MacOS/open-skydive" --timings
+```
+
+The file starts over past 5 MB; the previous one is kept as `timings.jsonl.1`.

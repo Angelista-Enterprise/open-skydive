@@ -316,8 +316,17 @@ impl Agent {
                         if call.name == "find" {
                             let target = call.args.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let t = Instant::now();
-                            let (output, _) = self.find_result(&target, desk.request());
+                            let (output, found) = self.find_result(&target, desk.request());
                             log::info!("live: find {target:?} -> {output} in {} ms", t.elapsed().as_millis());
+                            crate::timings::record(&crate::timings::Entry {
+                                at: crate::timings::now(),
+                                live: true,
+                                tool: "find".into(),
+                                target: target.clone(),
+                                ms: t.elapsed().as_millis() as u64,
+                                outcome: if found { "found" } else { "not found" }.into(),
+                                via: None,
+                            });
                             let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
                             continue 'session;
                         }
