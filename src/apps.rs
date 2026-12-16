@@ -16,6 +16,49 @@ pub fn is_browser(name: &str) -> bool {
         .any(|w| BROWSER_WORDS.contains(&w.to_lowercase().as_str()))
 }
 
+/// The installed app `wanted` names, picked from `names` (app names
+/// without ".app"): the same name, else the only one whose last words
+/// are it ("chrome" → "Google Chrome", "code" → "Visual Studio Code"),
+/// else the only one whose first words are it.
+pub fn pick_app(names: &[String], wanted: &str) -> Option<String> {
+    let w = wanted.trim().trim_end_matches(".app").to_lowercase();
+    let w = ["the ", "my "].iter().fold(w, |w, a| w.strip_prefix(a).map(str::to_string).unwrap_or(w));
+    if w.is_empty() {
+        return None;
+    }
+    if let Some(n) = names.iter().find(|n| n.to_lowercase() == w) {
+        return Some(n.clone());
+    }
+    let only = |m: Vec<&String>| (m.len() == 1).then(|| m[0].clone());
+    only(names.iter().filter(|n| n.to_lowercase().ends_with(&format!(" {w}"))).collect())
+        .or_else(|| only(names.iter().filter(|n| n.to_lowercase().starts_with(&format!("{w} "))).collect()))
+}
+
+/// Names of the apps in the usual Applications folders.
+pub fn installed() -> Vec<String> {
+    let mut dirs = vec![
+        std::path::PathBuf::from("/Applications"),
+        std::path::PathBuf::from("/Applications/Utilities"),
+        std::path::PathBuf::from("/System/Applications"),
+        std::path::PathBuf::from("/System/Applications/Utilities"),
+    ];
+    if let Some(h) = dirs::home_dir() {
+        dirs.push(h.join("Applications"));
+    }
+    let mut out = Vec::new();
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(d) else { continue };
+        for e in rd.flatten() {
+            if let Some(n) = e.file_name().to_str().and_then(|n| n.strip_suffix(".app")) {
+                out.push(n.to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Whether the app called `front` is the one asked for as `wanted`
 /// ("Brave" matches "Brave Browser"; "Safari.app" matches "Safari").
 pub fn same_app(front: &str, wanted: &str) -> bool {
@@ -92,6 +135,23 @@ pub fn quit(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apps_are_picked_by_their_name_or_its_last_or_first_words() {
+        let names: Vec<String> = ["Google Chrome", "Safari", "Visual Studio Code", "System Settings", "Mail", "Notes", "Microsoft Word", "Microsoft Excel"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(pick_app(&names, "chrome").as_deref(), Some("Google Chrome"));
+        assert_eq!(pick_app(&names, "Safari").as_deref(), Some("Safari"));
+        assert_eq!(pick_app(&names, "code").as_deref(), Some("Visual Studio Code"));
+        assert_eq!(pick_app(&names, "the settings").as_deref(), Some("System Settings"));
+        assert_eq!(pick_app(&names, "word").as_deref(), Some("Microsoft Word"));
+        // Two apps start with "microsoft": not instant, the model decides.
+        assert_eq!(pick_app(&names, "microsoft"), None);
+        assert_eq!(pick_app(&names, "photoshop"), None);
+        assert_eq!(pick_app(&names, ""), None);
+    }
 
     #[test]
     fn browsers_by_name() {

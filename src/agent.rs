@@ -297,7 +297,14 @@ impl Agent {
         }
         let front = crate::apps::front();
         let last = self.last_instant.as_ref().map(|(at, c)| (*at, c));
-        let Some(cmd) = crate::instant::parse(text, front.as_deref(), last) else { return false };
+        let Some(mut cmd) = crate::instant::parse(text, front.as_deref(), last) else { return false };
+        if let crate::instant::Cmd::Open(name) = &cmd {
+            // Only an app we can name for sure; anything else is for the model.
+            match crate::apps::pick_app(&crate::apps::installed(), name) {
+                Some(app) => cmd = crate::instant::Cmd::Open(app),
+                None => return false,
+            }
+        }
         if self.ctl.is_none() {
             match Controller::new(self.shared.clone()) {
                 Ok(c) => self.ctl = Some(c),
@@ -325,6 +332,14 @@ impl Agent {
                 self.ctl_mut().and_then(|c| c.scroll(x, y, 0, *lines))
             }
             crate::instant::Cmd::Key(k) => self.ctl_mut().and_then(|c| c.key_combo(k)),
+            crate::instant::Cmd::Press(k) => self.ctl_mut().and_then(|c| c.key_combo(k)),
+            crate::instant::Cmd::Open(app) => {
+                let r = open_app(app);
+                if r.is_ok() {
+                    crate::apps::wait_front(app, Duration::from_secs(3));
+                }
+                r
+            }
         };
         match done {
             Ok(()) => {
