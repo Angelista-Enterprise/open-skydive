@@ -353,6 +353,9 @@ pub struct BehaviorConfig {
     /// moving the pointer, so the user keeps the mouse. Falls back to a
     /// pointer click when the element can't be pressed.
     pub background_clicks: bool,
+    /// Guide mode: show each step on screen (circle it, say it) and let
+    /// the user do it; nothing is clicked, typed or opened.
+    pub guide_mode: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -367,6 +370,7 @@ impl Default for BehaviorConfig {
             compact: true,
             stay_awake: true,
             background_clicks: true,
+            guide_mode: false,
         }
     }
 }
