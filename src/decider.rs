@@ -326,6 +326,57 @@ pub fn ping(cfg: &DeciderConfig) -> Result<Duration, String> {
     Ok(t.elapsed())
 }
 
+/// A decision that would move a close, delete or leave click further than
+/// a slip from where it was aimed. Such buttons come many to a name (every
+/// tab has a "Close"), and from the 19:21 call's replay Jev picks the
+/// nearest one 60 pt away. The rules don't move these, and neither may the
+/// decider.
+pub fn too_far_for(target: &str, check: &Check, aim: (f64, f64)) -> bool {
+    let Check::Moved { to, .. } = check else { return false };
+    if !crate::ax::risky(&crate::ax::target_words(target)) || to.contains(aim) {
+        return false;
+    }
+    let (cx, cy) = to.center();
+    (cx - aim.0).hypot(cy - aim.1) > crate::ax::RISKY_SNAP
+}
+
+/// The whole step for one unsure click: offer the elements (and the
+/// screenshot when nothing at the point could be read), and turn a sure
+/// answer into the check. `check` stands when there's no decider, it
+/// isn't sure, or its answer would move a risky click far.
+#[allow(clippy::too_many_arguments)]
+pub fn settle(
+    cfg: Option<&DeciderConfig>,
+    request: &str,
+    target: &str,
+    aim: (f64, f64),
+    under: Option<Element>,
+    nearby: Vec<Element>,
+    check: Check,
+    display: (f64, f64),
+    screen: impl FnOnce() -> Option<std::sync::Arc<Vec<u8>>>,
+) -> Check {
+    let Some(cfg) = cfg else { return check };
+    if crate::ax::target_words(target).is_empty() || !unsure(&check, aim) {
+        return check;
+    }
+    let options = options(nearby, aim, target, display);
+    // Nothing at the point could be read: let it look at the screen too.
+    let shot = if matches!(check, Check::Unknown) { screen() } else { None };
+    if options.is_empty() && shot.is_none() {
+        return check;
+    }
+    let Some(d) = choose(cfg, request, target, aim, under.as_ref(), &options, shot.as_deref().map(|j| j.as_slice())) else {
+        return check;
+    };
+    let decided = as_check(&d, &options, aim, under, target, display);
+    if too_far_for(target, &decided, aim) {
+        log::info!("decider: not moving {target:?} that far: keeping the rules' answer");
+        return check;
+    }
+    decided
+}
+
 /// Ask where a click goes. `screen`: the newest screenshot, sent only
 /// when nothing at the point could be read. None when the decider isn't
 /// set up, fails, is slow, or isn't sure: the caller keeps its answer.
@@ -530,6 +581,20 @@ mod tests {
         }
         // The aim already inside the box: a hit.
         assert!(matches!(as_check(&found, &[], (0.33 * 1470.0, 0.52 * 956.0), None, "Like", d), Check::Hit(_)));
+    }
+
+    /// The one replayed miss Jev got wrong: "Close" aimed 60 pt from a tab's
+    /// close button, and it picked that button. Not taken.
+    #[test]
+    fn a_risky_click_is_not_moved_far_even_by_the_decider() {
+        let close = el("AXButton", "Close", 1354.0, 39.0, 26.0, 26.0);
+        let moved = Check::Moved { to: close.clone(), from: None };
+        assert!(too_far_for("Close", &moved, (1427.0, 72.0)));
+        assert!(!too_far_for("Close", &moved, (1384.0, 56.0)), "a slip is fine");
+        assert!(!too_far_for("Polish", &Check::Moved { to: close.clone(), from: None }, (1427.0, 72.0)));
+        assert!(!too_far_for("Close", &Check::Hit(close), (1360.0, 50.0)));
+        // Without a decider, settle keeps the rules' answer.
+        assert_eq!(settle(None, "", "Close", (1427.0, 72.0), None, vec![], Check::Unknown, (1470.0, 956.0), || None), Check::Unknown);
     }
 
     #[test]
