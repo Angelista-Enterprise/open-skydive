@@ -389,6 +389,33 @@ impl Agent {
                             let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output: output.into() });
                             continue 'session;
                         }
+                        // A decider model looks at the screen before a doubtful
+                        // done: it lets it through, holds it, or leaves it
+                        // to the rule below.
+                        let dcfg = if is_done && doubt.wants_look() { self.shared.config.read().decider.clone() } else { None };
+                        if let Some(dcfg) = dcfg
+                            && let Some(f) = self.feed.latest()
+                        {
+                            let summary = call.args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+                            let p = crate::decider::finished(&dcfg, desk.request(), summary, &f.jpeg);
+                            match crate::decider::done_call(p) {
+                                crate::decider::DoneCall::Pass => {
+                                    log::info!("live: done let through: the screen shows it");
+                                    doubt.looked();
+                                }
+                                crate::decider::DoneCall::Hold => {
+                                    log::info!("live: held back done: the screen doesn't show it");
+                                    doubt.looked();
+                                    crate::lessons::note(crate::lessons::Mistake::EarlyDone);
+                                    let output = "not finished: the newest frame doesn't show it done (checked by \
+                                                  looking at the screen). Look at it: finish or fix the task, \
+                                                  then call done again. If it really is done, call done again.";
+                                    let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output: output.into() });
+                                    continue 'session;
+                                }
+                                crate::decider::DoneCall::Rules => {}
+                            }
+                        }
                         if is_done
                             && let Some(why) = doubt.hold_done()
                         {
@@ -529,6 +556,9 @@ impl Agent {
                                 last_frame_sent = Instant::now();
                                 let _ = tx.send(Input::Frame(f.jpeg.to_vec()));
                                 doubt.step(click_at.is_some(), changed);
+                                if click_at.is_some() {
+                                    doubt.confirmed(!output.contains("couldn't be confirmed"));
+                                }
                                 if let Some(p) = click_at {
                                     stuck.record(p, changed);
                                     let target = call.args.get("target").and_then(|v| v.as_str()).unwrap_or("");
@@ -921,10 +951,29 @@ impl Wrapup {
 
 /// Why the last step may not have worked. While set, the model's next
 /// `done` is turned back once so it looks before it says it finished.
+/// The second field: the last click went where nothing could be read,
+/// so it may have missed even though the screen changed (only asked about
+/// when a decider model can look).
 #[derive(Default)]
-struct Doubt(Option<&'static str>);
+struct Doubt(Option<&'static str>, bool);
 
 impl Doubt {
+    /// The last click was or wasn't confirmed by what is at its point.
+    fn confirmed(&mut self, yes: bool) {
+        self.1 = !yes;
+    }
+
+    /// Whether the next `done` is worth a look at the screen.
+    fn wants_look(&self) -> bool {
+        self.0.is_some() || self.1
+    }
+
+    /// The screen was looked at for this `done`: nothing left to doubt.
+    fn looked(&mut self) {
+        self.0 = None;
+        self.1 = false;
+    }
+
     /// An action whose effect on the screen was measured.
     fn step(&mut self, click: bool, changed: bool) {
         if click && !changed {
@@ -941,6 +990,7 @@ impl Doubt {
     /// The user spoke or typed: what comes next is about their new words.
     fn user(&mut self) {
         self.0 = None;
+        self.1 = false;
     }
 
     /// The reason to hold this `done`, if any (only once).
@@ -1315,6 +1365,29 @@ mod tests {
         d.step(true, false);
         d.step(false, false);
         assert!(d.hold_done().is_some());
+    }
+
+    /// From the 19:22 call: "Like" clicked where nothing could be read, the
+    /// screen changed, and "Liked the post" went through unchecked. Now
+    /// that done is worth a look (when a decider can look), once.
+    #[test]
+    fn an_unconfirmed_click_makes_done_worth_a_look() {
+        use super::Doubt;
+        let mut d = Doubt::default();
+        d.step(true, true);
+        d.confirmed(false);
+        assert!(d.wants_look());
+        // Without a decider the old rule alone: no hold for a changed screen.
+        assert!(d.hold_done().is_none());
+        d.looked();
+        assert!(!d.wants_look(), "looked once: the next done goes through");
+        // A confirmed click afterwards clears it; so does the user speaking.
+        d.confirmed(false);
+        d.confirmed(true);
+        assert!(!d.wants_look());
+        d.confirmed(false);
+        d.user();
+        assert!(!d.wants_look());
     }
 
     #[test]

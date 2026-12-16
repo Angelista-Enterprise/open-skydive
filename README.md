@@ -165,6 +165,8 @@ What a call does on each step:
 - **Every click is checked:** each click names its target, and Accessibility checks the point before the mouse moves.
 - **Aim check:** on a screen with no names to check against (such as a chess board), the model's aim is checked once first.
 - **Advisor:** a stronger model is asked when the call is stuck.
+- **Decision model (optional):** with a [TypeSafe Jev](https://docs.typesafe.ai/introduction) key, unsure clicks are settled in about 0.1 s. Jev picks the element meant, or finds the target on the screenshot when nothing there can be read. It also checks the screen before an unconfirmed `done`.
+- **Stays awake:** the Mac doesn't sleep while it works. An opt-in switch keeps it working with the lid closed.
 - **Lessons:** past mistakes go into the next call's prompt.
 
 It works in silence and says at most one line when it is done. The full guide is [docs/live-calls.md](docs/live-calls.md).
