@@ -261,6 +261,7 @@ pub fn http_error(resp: reqwest::blocking::Response) -> anyhow::Error {
                 })
         })
         .unwrap_or_else(|| body.chars().take(400).collect());
+    let msg = crate::redact::redact(&msg);
     if status.as_u16() == 401 || status.as_u16() == 403 {
         return anyhow::anyhow!(
             "the model server rejected the API key ({status}: {msg}). Set api_key_file (or \

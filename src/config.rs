@@ -86,6 +86,15 @@ impl Default for ModelConfig {
 /// The API key: given directly, else from the environment variable, else
 /// from the key file.
 fn key_from(explicit: &Option<String>, env: &str, file: &Option<String>) -> Option<String> {
+    let key = load_key(explicit, env, file);
+    // Every key the app holds is scrubbed from errors it shows or logs.
+    if let Some(k) = &key {
+        crate::redact::remember(k);
+    }
+    key
+}
+
+fn load_key(explicit: &Option<String>, env: &str, file: &Option<String>) -> Option<String> {
     if let Some(k) = explicit
         && !k.is_empty() {
             return Some(k.clone());

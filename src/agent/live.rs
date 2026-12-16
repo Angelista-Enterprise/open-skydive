@@ -661,6 +661,7 @@ impl Agent {
                         }
                     }
                     Ok(Output::Error(e)) => {
+                        let e = crate::redact::redact(&e);
                         log::warn!("live: error {e}");
                         last_error = Some(e.clone());
                         self.shared.push_feed(FeedKind::Error, format!("Live session: {e}"));
