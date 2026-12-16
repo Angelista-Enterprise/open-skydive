@@ -1176,6 +1176,86 @@ mod live_probe {
         }
     }
 
+    /// How far the model's clicks land on a chess board screenshot
+    /// (bench/chess.html: board at (40, 80), 72 px squares, frame 1280x832).
+    /// PROBE_SQUARES="e2 g1 b8"; PROBE_ASK="Click the square {t}." One
+    /// session asks for each square in turn, like a game, waiting for each
+    /// turn to end. A click is scored against the square its target names.
+    #[test]
+    #[ignore = "talks to the live model; needs the realtime key"]
+    fn aim_probe() {
+        let cfg = crate::config::Config::load().expect("config");
+        let jpeg = std::fs::read(std::env::var("PROBE_FRAME").expect("PROBE_FRAME")).expect("frame");
+        let ask = std::env::var("PROBE_ASK").unwrap_or_else(|_| "Click the square {t}.".into());
+        let squares: Vec<String> = std::env::var("PROBE_SQUARES").expect("PROBE_SQUARES").split_whitespace().map(String::from).collect();
+        let centre = |sq: &str| -> Option<(f64, f64)> {
+            let mut c = sq.trim().chars();
+            let f = "abcdefgh".find(c.next()?.to_ascii_lowercase())? as f64;
+            let r = c.next()?.to_digit(10)? as f64;
+            (c.next().is_none() && (1.0..=8.0).contains(&r)).then_some((40.0 + 72.0 * f + 36.0, 80.0 + 72.0 * (8.0 - r) + 36.0))
+        };
+        let frame = (1280.0, 832.0);
+        let image = std::env::var("PROBE_SPACE").is_ok_and(|v| v == "image");
+        let space = if image { CoordinateSpace::Image } else { CoordinateSpace::Normalized1000 };
+        let scale = if image { (1.0, 1.0) } else { (frame.0 / 1000.0, frame.1 / 1000.0) };
+        let (system, specs) = setup(&cfg, (1470, 956), (1280, 832), space);
+        let (tx, rx) = realtime::connect(&cfg.realtime, &system, &specs).expect("connect");
+        let _ = tx.send(Input::Frame(jpeg.clone()));
+        let (mut hits, mut clicks, mut wrong_square, mut nopoint) = (0, 0, 0, 0);
+        let mut errs = Vec::new();
+        for sq in &squares {
+            let _ = tx.send(Input::Text(ask.replace("{t}", sq)));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut seen = Vec::new();
+            while Instant::now() < deadline {
+                let Ok(out) = rx.recv_timeout(Duration::from_millis(200)) else { continue };
+                match out {
+                    Output::ToolCall(call) => {
+                        if call.name == "click" {
+                            seen.push(call.args.clone());
+                        }
+                        let _ = tx.send(Input::ToolResult { call_id: call.id, name: call.name, output: "ok".into() });
+                    }
+                    Output::TurnComplete if !seen.is_empty() => break,
+                    _ => {}
+                }
+            }
+            if seen.is_empty() {
+                println!("AIM {sq:3} no click");
+            }
+            for a in seen {
+                clicks += 1;
+                let target = a.get("target").and_then(|t| t.as_str()).unwrap_or("").to_string();
+                let named = target.split(|c: char| !c.is_alphanumeric()).find_map(|w| centre(w).map(|c| (w.to_lowercase(), c)));
+                if named.as_ref().is_none_or(|(w, _)| w != &sq.to_lowercase()) {
+                    wrong_square += 1;
+                }
+                let truth = named.map(|n| n.1).or_else(|| centre(sq)).unwrap();
+                match (a.get("x").and_then(|v| v.as_f64()), a.get("y").and_then(|v| v.as_f64())) {
+                    (Some(x), Some(y)) => {
+                        let (fx, fy) = (x * scale.0, y * scale.1);
+                        let (dx, dy) = (fx - truth.0, fy - truth.1);
+                        let hit = dx.abs() <= 36.0 && dy.abs() <= 36.0;
+                        hits += hit as u32;
+                        errs.push(dx.hypot(dy));
+                        println!("AIM {sq:3} {} at ({fx:.0},{fy:.0}) off ({dx:+.0},{dy:+.0}) target={target:?}", if hit { "HIT " } else { "MISS" });
+                    }
+                    _ => {
+                        nopoint += 1;
+                        println!("AIM {sq:3} no point, target={target:?}");
+                    }
+                }
+            }
+        }
+        let _ = tx.send(Input::Close);
+        errs.sort_by(|a, b| a.total_cmp(b));
+        let median = errs.get(errs.len() / 2).copied().unwrap_or(f64::NAN);
+        println!(
+            "AIM SUMMARY asked {} clicks {clicks} hits {hits} no-point {nopoint} wrong-square {wrong_square} median error {median:.0}px",
+            squares.len()
+        );
+    }
+
     #[test]
     #[ignore = "talks to the live model; needs the realtime key"]
     fn live_probe() {

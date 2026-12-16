@@ -385,6 +385,14 @@ PROBE_FRAME=shot.jpg PROBE_ASK="Click the Polish button." \
 
 Set `PROBE_TRACE=1` to print every round of `live_probe`, not just the failures.
 
+`bench/chess.html` is a board for measuring click accuracy: you play white against a simple computer, by clicking a piece and then its square. `?plain=1` gives the squares no Accessibility names, like most chess sites, so only the model's aim decides where a click lands. `aim_probe` renders nothing itself: take a 1280×832 screenshot of the board (for example `chrome --headless --window-size=1280,832 --screenshot`) and run
+
+```sh
+PROBE_FRAME=chess.jpg PROBE_SQUARES="e2 e4 g1 f3" cargo test --release aim_probe -- --ignored --nocapture
+```
+
+It prints how far each click landed from the square it named, and the hit rate.
+
 </details>
 
 ## License

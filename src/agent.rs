@@ -967,8 +967,8 @@ fn instructions(
              - Be fast. When confident, do several actions in one turn (e.g. click a field, \
                type, press enter) instead of one per turn. Prefer keyboard shortcuts, open_app \
                and open_url over hunting with the mouse.\n\
-             {narrate}- When you click, put the element's label as it appears on screen in target \
-               (\"Polish\", \"Compose\"). The result says what was really clicked: believe it \
+             {narrate}- When you click, give x and y at the middle of the element and put its \
+               label as it appears on screen in target (\"Polish\", \"Compose\", \"e4\"). The result says what was really clicked: believe it \
                over what you expected, and never say something worked that the result or the \
                screen doesn't show.\n\
              - The user's newest message always takes priority over earlier instructions.\n\

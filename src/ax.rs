@@ -642,6 +642,18 @@ mod tests {
     }
 
     #[test]
+    fn board_squares_are_found_by_their_name() {
+        // bench/chess.html: 72 pt squares named "e2 white pawn", "e4".
+        let sq = |name: &str, f: f64, r: f64| el("AXButton", name, 40.0 + 72.0 * f, 80.0 + 72.0 * (8.0 - r), 72.0, 72.0);
+        let squares = vec![sq("e1 white king", 4.0, 1.0), sq("e2 white pawn", 4.0, 2.0), sq("e3", 4.0, 3.0), sq("e4", 4.0, 4.0), sq("d2 white pawn", 3.0, 2.0)];
+        // Aim two squares off: the named square still wins over the one under the point.
+        let under = Some(squares[3].clone());
+        assert_eq!(decide((364.0, 404.0), "e2", under.clone(), &squares), Check::Moved { to: squares[1].clone(), from: under });
+        assert_eq!(decide((364.0, 404.0), "e4", Some(squares[3].clone()), &squares), Check::Hit(squares[3].clone()));
+        assert_eq!(decide((300.0, 300.0), "white pawn on e2", None, &squares), Check::Moved { to: squares[1].clone(), from: None });
+    }
+
+    #[test]
     fn off_screen_copies_are_ignored() {
         let hidden = el("AXButton", "Polish", -9999.0, -9999.0, 53.0, 30.0);
         assert_eq!(decide((300.0, 300.0), "Polish", None, &[hidden]), Check::Unknown);
