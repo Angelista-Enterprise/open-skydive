@@ -9,6 +9,7 @@ mod advisor;
 mod agent;
 mod apps;
 mod awake;
+mod bridge;
 mod ax;
 mod bench;
 mod capture;
@@ -64,6 +65,12 @@ OPTIONS:
                       Test aid: check a click at (X, Y) meant for TARGET the way the
                       agent does, then click (moved or refused as the check says)
     --ax-type <TEXT>  Test aid: type TEXT where the focus is and report where it went
+    --ax-press <X> <Y>
+                      Test aid: press the button or link at (X, Y) through Accessibility
+                      (the pointer stays put)
+    --timings         Print p50/p90 per tool from the actions logged in timings.jsonl
+    --mcp             Run an MCP server on stdin/stdout that gives tasks to the running
+                      app (turn on \"Let other apps use Open Skydive\" in Settings)
     -h, --help        Show this help
     -V, --version     Show the version
 
@@ -217,6 +224,10 @@ fn main() -> anyhow::Result<()> {
                 println!("press {} -> {r:?} in {:?}; pointer {before:?} -> {:?}", e.describe(), t.elapsed(), pointer());
                 return Ok(());
             }
+            "--mcp" => {
+                // An MCP server on stdin/stdout that drives the running app.
+                return bridge::serve_stdio();
+            }
             "--timings" => {
                 // p50/p90 per tool from the actions logged so far.
                 let p = timings::path();
@@ -268,6 +279,7 @@ fn main() -> anyhow::Result<()> {
     watch::start(shared.clone());
     awake::start(shared.clone());
     let agent = agent::spawn(shared.clone(), feed.clone(), usage.clone());
+    bridge::start(shared.clone(), agent.clone());
     if let Some(t) = task {
         let _ = agent.send(agent::AgentCmd::Message(t));
     }
