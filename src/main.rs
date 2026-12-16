@@ -202,6 +202,20 @@ fn main() -> anyhow::Result<()> {
                 println!("typed={:?}", ax::typed(ax::focused(), &text));
                 return Ok(());
             }
+            "--ax-press" => {
+                // Test aid: press the element at X Y (as the click check
+                // reads it) through Accessibility; the pointer stays put.
+                use enigo::Mouse;
+                let x: f64 = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("--ax-press X Y"))?;
+                let y: f64 = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("--ax-press X Y"))?;
+                let pointer = || enigo::Enigo::new(&enigo::Settings::default()).ok().and_then(|e| e.location().ok());
+                let before = pointer();
+                let e = ax::element_at(x, y).ok_or_else(|| anyhow::anyhow!("nothing readable at ({x}, {y}); trusted={}", ax::trusted()))?;
+                let t = std::time::Instant::now();
+                let r = ax::press(&e);
+                println!("press {} -> {r:?} in {:?}; pointer {before:?} -> {:?}", e.describe(), t.elapsed(), pointer());
+                return Ok(());
+            }
             "--ax-at" => {
                 let x: f64 = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("--ax-at X Y"))?;
                 let y: f64 = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("--ax-at X Y"))?;
