@@ -441,7 +441,10 @@ pub fn trusted() -> bool {
     false
 }
 #[cfg(not(target_os = "macos"))]
-pub fn press(_: &Element) -> Result<(), &'static str> {
+pub fn press(e: &Element) -> Result<(), &'static str> {
+    if !pressable(&e.role) {
+        return Err("not a button or link");
+    }
     Err("not supported on this platform")
 }
 #[cfg(not(target_os = "macos"))]
