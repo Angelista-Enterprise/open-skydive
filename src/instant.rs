@@ -72,29 +72,35 @@ pub fn parse(text: &str, front: Option<&str>, last: Option<(Instant, &Cmd)>) -> 
     let key = match t.as_str() {
         "next tab" | "go to the next tab" | "switch to the next tab" => "ctrl+tab",
         "previous tab" | "prev tab" | "go to the previous tab" | "switch to the previous tab" => "ctrl+shift+tab",
-        "zoom in" => "cmd+=",
-        "zoom out" => "cmd+-",
-        "reset zoom" | "actual size" => "cmd+0",
-        "undo" | "undo that" | "undo it" => "cmd+z",
+        "zoom in" => os("cmd+=", "ctrl+="),
+        "zoom out" => os("cmd+-", "ctrl+-"),
+        "reset zoom" | "actual size" => os("cmd+0", "ctrl+0"),
+        "undo" | "undo that" | "undo it" => os("cmd+z", "ctrl+z"),
         _ => return browser_key(&t, front).map(Cmd::Key),
     };
     Some(Cmd::Key(key))
 }
 
+/// The chord for this OS: macOS uses cmd, Linux and Windows ctrl (alt+arrows
+/// for back and forward).
+const fn os(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") { mac } else { other }
+}
+
 /// Page shortcuts, only when a browser is in front.
 fn browser_key(t: &str, front: Option<&str>) -> Option<&'static str> {
     let key = match t {
-        "back" | "go back" | "go back a page" | "previous page" => "cmd+[",
-        "go forward" | "forward a page" => "cmd+]",
+        "back" | "go back" | "go back a page" | "previous page" => os("cmd+[", "alt+left"),
+        "go forward" | "forward a page" => os("cmd+]", "alt+right"),
         "reload" | "refresh" | "reload the page" | "refresh the page" | "reload this page" | "refresh this page" => {
-            "cmd+r"
+            os("cmd+r", "ctrl+r")
         }
-        "new tab" | "open a new tab" | "open new tab" => "cmd+t",
+        "new tab" | "open a new tab" | "open new tab" => os("cmd+t", "ctrl+t"),
         "find" | "find on page" | "find on this page" | "open find" | "search this page" | "search the page" => {
-            "cmd+f"
+            os("cmd+f", "ctrl+f")
         }
-        "scroll to the top" | "go to the top" | "top of the page" | "back to the top" => "cmd+up",
-        "scroll to the bottom" | "go to the bottom" | "bottom of the page" => "cmd+down",
+        "scroll to the top" | "go to the top" | "top of the page" | "back to the top" => os("cmd+up", "ctrl+home"),
+        "scroll to the bottom" | "go to the bottom" | "bottom of the page" => os("cmd+down", "ctrl+end"),
         _ => return None,
     };
     front.is_some_and(crate::apps::is_browser).then_some(key)
@@ -193,12 +199,12 @@ mod tests {
     fn keys() {
         assert_eq!(p("next tab"), Some(Cmd::Key("ctrl+tab")));
         assert_eq!(p("previous tab"), Some(Cmd::Key("ctrl+shift+tab")));
-        assert_eq!(p("Zoom in"), Some(Cmd::Key("cmd+=")));
-        assert_eq!(p("zoom out"), Some(Cmd::Key("cmd+-")));
-        assert_eq!(p("go back"), Some(Cmd::Key("cmd+[")));
-        assert_eq!(p("refresh the page"), Some(Cmd::Key("cmd+r")));
-        assert_eq!(p("scroll to the top"), Some(Cmd::Key("cmd+up")));
-        assert_eq!(p("undo"), Some(Cmd::Key("cmd+z")));
+        assert_eq!(p("Zoom in"), Some(Cmd::Key(os("cmd+=", "ctrl+="))));
+        assert_eq!(p("zoom out"), Some(Cmd::Key(os("cmd+-", "ctrl+-"))));
+        assert_eq!(p("go back"), Some(Cmd::Key(os("cmd+[", "alt+left"))));
+        assert_eq!(p("refresh the page"), Some(Cmd::Key(os("cmd+r", "ctrl+r"))));
+        assert_eq!(p("scroll to the top"), Some(Cmd::Key(os("cmd+up", "ctrl+home"))));
+        assert_eq!(p("undo"), Some(Cmd::Key(os("cmd+z", "ctrl+z"))));
     }
 
     #[test]
@@ -219,7 +225,7 @@ mod tests {
         assert_eq!(parse("reload", Some("Xcode"), None), None);
         assert_eq!(parse("find", None, None), None);
         // Global ones work anywhere.
-        assert_eq!(parse("undo", Some("Notes"), None), Some(Cmd::Key("cmd+z")));
+        assert_eq!(parse("undo", Some("Notes"), None), Some(Cmd::Key(os("cmd+z", "ctrl+z"))));
         assert_eq!(parse("scroll down", Some("Notes"), None), Some(Cmd::Scroll(STEP)));
     }
 
