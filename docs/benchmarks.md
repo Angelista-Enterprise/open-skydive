@@ -137,6 +137,21 @@ Measured on 2026-12-16 with a TypeSafe key (`jev-latest`, Jev 1.14).
 
 Jev's boxes come in hundredths of the image, which is 13 px on the frame and 15 pt on the screen: too coarse for a 24 px icon. The zoomed second look fixes that. Jev is less sure of boxes on the zoomed square (0.38–0.48 for the bookmark, each within 3 px), so a zoomed box near the first look counts from 0.3.
 
+**End to end** (the real app, `--ax-click` on `bench/clicks.html` in Chrome, every click aimed off target on purpose, the page's own log as the judge):
+
+| Click | Without Jev | With Jev | Time |
+|---|---|---|---|
+| Like (unnamed heart icon), 46 pt off | empty space | heart ✓ | 434 ms |
+| Save (unnamed bookmark icon) | empty space | bookmark ✓ | 357 ms |
+| Comment (unnamed bubble icon) | empty space | bubble ✓ | 397 ms |
+| Search, on the search box | search box ✓ (rules) | search box ✓ (rules, Jev not asked) | – |
+| Polish, aimed at the text box beside it | Polish ✓ (rules) | Polish ✓ (Jev agrees, 0.72) | 176 ms |
+| Close, 60 pt from a tab's × | – | no tab closed ✓ (guard) | 427 ms |
+
+**Is it done?** (the `done` check on a real screenshot of the page after those clicks): 3/4. *save Ada's post* passed (0.86); *close the Feed tab* (0.18) and *search for data analyst jobs* (0.06), neither done, were held. *click the Polish button* was done but held (0.23), because the page shows Polish only as a small log line. Each `done` is checked once, so a wrong hold costs one more turn. 0.16–0.2 s each.
+
+The run also found that "click where it aimed" from Jev could let a click through that the rules had refused (#44): it can't any more.
+
 Image questions need the `TypeSafe-Danger-Zone-Images: true` header. Without it, every request with a screenshot failed with 400.
 
 ## Acting without narrating
