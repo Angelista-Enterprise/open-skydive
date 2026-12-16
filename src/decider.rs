@@ -382,7 +382,20 @@ pub fn settle(
         log::info!("decider: not moving {target:?} that far: keeping the rules' answer");
         return check;
     }
+    if overrides_refusal(&check, &decided) {
+        log::info!("decider: \"where it aimed\" can't undo a refusal: keeping it");
+        return check;
+    }
     decided
+}
+
+/// The rules refused the click (the point is on another named control),
+/// and the decider would click there anyway. From the end-to-end run: the
+/// point was on Gmail's "More labels", the rules refused, Jev said "click
+/// where it aimed", and "More labels" was clicked. A decider may move a
+/// refused click onto the right element, never let it through as aimed.
+pub fn overrides_refusal(rules: &Check, decided: &Check) -> bool {
+    matches!(rules, Check::Wrong { .. }) && matches!(decided, Check::Unknown)
 }
 
 /// Side of the zoomed-in look at a found box (pixels of the screenshot;
@@ -693,6 +706,18 @@ mod tests {
         // Near an edge the square stays inside the image.
         let e = zoom_rect((0.98, 0.97, 1.0, 1.0), 1280, 832);
         assert_eq!((e.0 + e.2, e.1 + e.2), (1280, 832));
+    }
+
+    #[test]
+    fn where_it_aimed_never_undoes_a_refusal() {
+        let labels = el("AXButton", "More labels", 100.0, 390.0, 60.0, 24.0);
+        let heart = el("AXFound", "Like", 60.0, 370.0, 30.0, 30.0);
+        let wrong = Check::Wrong { under: labels };
+        assert!(overrides_refusal(&wrong, &Check::Unknown));
+        // Moving it onto the right thing is fine.
+        assert!(!overrides_refusal(&wrong, &Check::Moved { to: heart, from: None }));
+        // An unknown spot clicked as aimed is fine too.
+        assert!(!overrides_refusal(&Check::Unknown, &Check::Unknown));
     }
 
     #[test]
