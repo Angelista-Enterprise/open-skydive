@@ -1244,6 +1244,9 @@ mod live_probe {
 
     /// How far the model's clicks land on a chess board screenshot
     /// (bench/chess.html: board at (40, 80), 72 px squares, frame 1280x832).
+    /// PROBE_LANDMARKS="Moves@689,178;…" first asks for named texts at known
+    /// frame points (on PROBE_LANDMARK_FRAME if set, else the board) and
+    /// prints how far off each was.
     /// PROBE_SQUARES="e2 g1 b8"; PROBE_ASK="Click the square {t}." One
     /// session asks for each square in turn, like a game, waiting for each
     /// turn to end. A click is scored against the square its target names.
@@ -1266,7 +1269,44 @@ mod live_probe {
         let scale = if image { (1.0, 1.0) } else { (frame.0 / 1000.0, frame.1 / 1000.0) };
         let (system, specs) = setup(&cfg, (1470, 956), (1280, 832), space);
         let (tx, rx) = realtime::connect(&cfg.realtime, &system, &specs).expect("connect");
-        let _ = tx.send(Input::Frame(jpeg.clone()));
+        let landmark_frame = std::env::var("PROBE_LANDMARK_FRAME").ok().map(|p| std::fs::read(p).expect("landmark frame"));
+        let _ = tx.send(Input::Frame(landmark_frame.clone().unwrap_or_else(|| jpeg.clone())));
+        // Landmarks: named things on the page with known centres, asked
+        // first, to see whether the aim error on them matches the board's.
+        let landmarks: Vec<(String, f64, f64)> = std::env::var("PROBE_LANDMARKS")
+            .unwrap_or_default()
+            .split(';')
+            .filter_map(|t| {
+                let (name, rest) = t.split_once('@')?;
+                let (x, y) = rest.split_once(',')?;
+                Some((name.trim().to_string(), x.trim().parse().ok()?, y.trim().parse().ok()?))
+            })
+            .collect();
+        for (name, lx, ly) in &landmarks {
+            let _ = tx.send(Input::Text(format!("Click the text \u{201c}{name}\u{201d}.")));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut got = None;
+            while Instant::now() < deadline {
+                let Ok(out) = rx.recv_timeout(Duration::from_millis(200)) else { continue };
+                match out {
+                    Output::ToolCall(call) => {
+                        if call.name == "click" && got.is_none() {
+                            got = Some(call.args.clone());
+                        }
+                        let _ = tx.send(Input::ToolResult { call_id: call.id, name: call.name, output: "ok".into() });
+                    }
+                    Output::TurnComplete if got.is_some() => break,
+                    _ => {}
+                }
+            }
+            match got.and_then(|a| Some((a.get("x")?.as_f64()?, a.get("y")?.as_f64()?))) {
+                Some((x, y)) => println!("LANDMARK {name:?} off ({:+.0},{:+.0})", x * scale.0 - lx, y * scale.1 - ly),
+                None => println!("LANDMARK {name:?} no point"),
+            }
+        }
+        if landmark_frame.is_some() {
+            let _ = tx.send(Input::Frame(jpeg.clone()));
+        }
         let (mut hits, mut clicks, mut wrong_square, mut nopoint) = (0, 0, 0, 0);
         let mut errs = Vec::new();
         for sq in &squares {
