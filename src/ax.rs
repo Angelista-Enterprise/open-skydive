@@ -91,6 +91,21 @@ pub fn target_words(target: &str) -> Vec<String> {
     words(target).into_iter().filter(|w| !FILLER.contains(&w.as_str())).collect()
 }
 
+/// How well an element's label names the target. A control's label is
+/// often a short name and then a description ("see more, visually reveals
+/// content which is already detected by screen readers"): its name is the
+/// part before the first comma or semicolon.
+pub fn label_score(role: &str, label: &str, target: &[String]) -> u32 {
+    let s = score(label, target);
+    if s > 0 || !actionable(role) {
+        return s;
+    }
+    match label.split([',', ';', '(']).next() {
+        Some(name) if name.len() < label.len() => score(name, target),
+        _ => 0,
+    }
+}
+
 /// How well a label names the target: 0 = not at all, higher is better.
 pub fn score(label: &str, target: &[String]) -> u32 {
     if target.is_empty() {
@@ -119,8 +134,11 @@ pub fn score(label: &str, target: &[String]) -> u32 {
     if extra > 4 {
         return 0;
     }
-    10 - extra
+    EXACT - extra
 }
+
+/// The score of a label that is exactly the target's words.
+const EXACT: u32 = 10;
 
 /// What to do about a click aimed at `p` and meant for `target`, given the
 /// element under `p` and labelled elements near it.
@@ -151,7 +169,7 @@ pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Ele
     }
     if let Some(e) = &under
         && clickable(e)
-        && score(&e.label, &tw) > 0
+        && label_score(&e.role, &e.label, &tw) > 0
     {
         return Check::Hit(e.clone());
     }
@@ -167,7 +185,7 @@ pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Ele
         .filter(|e| clickable(e) && e.frame.2 >= 4.0 && e.frame.3 >= 4.0)
         // Hidden copies sit off screen (negative or far-out positions).
         .filter(|e| e.frame.0 + e.frame.2 > 0.0 && e.frame.1 + e.frame.3 > 0.0 && e.frame.0 < 20000.0 && e.frame.1 < 20000.0)
-        .map(|e| (score(&e.label, &tw), dist(e), e))
+        .map(|e| (label_score(&e.role, &e.label, &tw), dist(e), e))
         .filter(|(s, _, _)| *s > 0)
         .collect();
     // Close to the aim: the model was a little off. Best name, then nearest.
@@ -175,9 +193,16 @@ pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Ele
         .iter()
         .filter(|(_, d, _)| *d <= SNAP)
         .max_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
-    // Anywhere in the window: the model's pointing is often hundreds of
-    // points off while the name it gives is right.
-    let anywhere = || scored.iter().max_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    // Anywhere in the window: the model's pointing can be hundreds of
+    // points off while the name it gives is right. Only to the one element
+    // named exactly that: "Show more" far from an aim at "more" is another.
+    let anywhere = || {
+        let mut exact = scored.iter().filter(|(s, _, _)| *s == EXACT);
+        match (exact.next(), exact.next()) {
+            (Some(e), None) => Some(e),
+            _ => None,
+        }
+    };
     if let Some((_, _, e)) = near.or_else(anywhere) {
         return Check::Moved { to: (*e).clone(), from: under };
     }
@@ -266,7 +291,7 @@ pub fn trusted() -> bool {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use super::{Element, actionable, score, target_words};
+    use super::{Element, actionable, label_score, target_words};
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::time::{Duration, Instant};
 
@@ -557,7 +582,7 @@ mod mac {
                 && let Some(frame) = fr
             {
                 let l = label(e.0, &role);
-                if score(&l, tw) > 0 {
+                if label_score(&role, &l, tw) > 0 {
                     out.push(Element { role, label: l, frame });
                 }
             }
@@ -651,6 +676,28 @@ mod tests {
         assert_eq!(decide((364.0, 404.0), "e2", under.clone(), &squares), Check::Moved { to: squares[1].clone(), from: under });
         assert_eq!(decide((364.0, 404.0), "e4", Some(squares[3].clone()), &squares), Check::Hit(squares[3].clone()));
         assert_eq!(decide((300.0, 300.0), "white pawn on e2", None, &squares), Check::Moved { to: squares[1].clone(), from: None });
+    }
+
+    #[test]
+    fn a_common_word_far_away_is_another_element() {
+        // LinkedIn: aim on the post's "…more"; other "more" buttons far below.
+        let text = el("AXStaticText", "Staff Engineer, Payments, Core", 400.0, 560.0, 300.0, 20.0);
+        let show = el("AXButton", "Show more", 1000.0, 745.0, 110.0, 28.0);
+        let comments = el("AXButton", "See 4 more comments", 450.0, 805.0, 130.0, 24.0);
+        let c = decide((561.0, 579.0), "more", Some(text.clone()), &[show.clone(), comments]);
+        assert_eq!(c, Check::Unknown, "two far elements named like it: click where aimed, not 500 pt away");
+        // One unique name far away is still found (the model's aim can be far off).
+        assert_eq!(decide((561.0, 579.0), "Show more", Some(text.clone()), std::slice::from_ref(&show)), Check::Moved { to: show, from: Some(text) });
+    }
+
+    #[test]
+    fn a_control_is_named_by_the_start_of_a_long_label() {
+        let more = el("AXButton", "see more, visually reveals content which is already detected by screen readers", 690.0, 568.0, 40.0, 20.0);
+        let text = el("AXStaticText", "Staff Engineer, Payments, Core", 400.0, 560.0, 285.0, 20.0);
+        assert_eq!(decide((680.0, 579.0), "more", Some(text.clone()), std::slice::from_ref(&more)), Check::Moved { to: more, from: Some(text) });
+        // Plain text with a long sentence still isn't a control.
+        let para = el("AXStaticText", "see more, of the best rapid games played this week on the site", 0.0, 0.0, 400.0, 20.0);
+        assert_eq!(label_score(&para.role, &para.label, &target_words("more")), 0);
     }
 
     #[test]
