@@ -172,9 +172,10 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "scroll",
-            description: "Scroll at (x, y). dy > 0 scrolls up / back, dy < 0 scrolls down. Units are wheel notches (3-10 is typical).",
+            description: "Scroll at (x, y). dy > 0 scrolls up / back, dy < 0 scrolls down. Units are wheel notches (3-10 is typical). In a voice call, keep: true keeps scrolling by itself (dy notches every 0.1 s: 1 slow, 2-4 normal, 6+ fast) until the user speaks or you act again: use it for \"keep scrolling\", \"scroll till I say stop\".",
             parameters: json!({"type": "object", "properties": {
-                "x": xy(), "y": xy(), "dx": {"type": "integer"}, "dy": {"type": "integer"}}, "required": ["x", "y", "dy"]}),
+                "x": xy(), "y": xy(), "dx": {"type": "integer"}, "dy": {"type": "integer"},
+                "keep": {"type": "boolean", "description": "Voice call only: keep scrolling until the user speaks"}}, "required": ["x", "y", "dy"]}),
         },
         ToolSpec {
             name: "type_text",
