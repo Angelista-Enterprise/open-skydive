@@ -113,6 +113,32 @@ to the one element whose name matches the target exactly, so a second “more”
 500 pt away doesn't count. A control's name is its label up to the first comma
 (LinkedIn's “see more, visually reveals content…” is “see more”).
 
+## The decision model (Jev)
+
+Measured on 2026-12-16 with a TypeSafe key (`jev-latest`, Jev 1.14).
+
+**Replaying real misses** (`jev_probe`: four clicks that went wrong in real calls, as the element lists Accessibility gave):
+
+| Click | Jev's pick | Right? | Time |
+|---|---|---|---|
+| "Search" aimed at the search box, next to a hidden *Skip to search* link | the search box | ✓ | 138 ms |
+| "Polish" aimed at the *Describe your changes* box beside it | Polish | ✓ | 57 ms |
+| A LinkedIn tab, next to its hover card | the tab | ✓ | 66 ms |
+| "Close" aimed 60 pt from a Chrome tab's close button | that close button | ✗ | 63 ms |
+
+3/4. Jev picks the nearest same-named button, as the old rule did, so a Close, Delete or Leave click is never moved more than 24 pt on Jev's say-so either (#42).
+
+**Finding icons nothing names** (`bench/clicks.html`, three icon buttons with no accessible name; the box from a screenshot of the real screen, 1280×832):
+
+| Look | Right icon, centre inside the box | Off by | Time |
+|---|---|---|---|
+| One look | 2/3 (the bookmark box was 30 px off) | 4–30 px | 140–220 ms |
+| One look + zoomed look (320 px around the first box) | **6/6** (3 icons × 2 runs) | 2–5 px | 250–390 ms |
+
+Jev's boxes come in hundredths of the image, which is 13 px on the frame and 15 pt on the screen: too coarse for a 24 px icon. The zoomed second look fixes that. Jev is less sure of boxes on the zoomed square (0.38–0.48 for the bookmark, each within 3 px), so a zoomed box near the first look counts from 0.3.
+
+Image questions need the `TypeSafe-Danger-Zone-Images: true` header. Without it, every request with a screenshot failed with 400.
+
 ## Acting without narrating
 
 `live_probe` sends real requests (open Calculator, write an email, open
@@ -181,6 +207,14 @@ Each was measured on the plain chess board with `aim_probe`:
 | **Point at landmarks in turns of their own, on the same screen** | **91%** | **shipped in #32** |
 
 ## Running the benchmarks
+
+`bench/clicks.html` is a test page with the clicks that went wrong in real calls: unnamed icon buttons, a search box with a hidden skip link, Polish beside a text box, and tabs that each have a Close. Every click is logged on the page and in the tab title. Open it in Chrome and click through the app with the decider on:
+
+```sh
+AX_REQUEST="like the post" open -n -g -W -a "target/Open Skydive.app" --stdout out.txt --stderr out.txt \
+  --env AX_REQUEST --args --ax-click 126 402 "Like (heart icon)"
+```
+
 
 The model probes need the realtime key (`~/.config/open-skydive/gemini.key`)
 and run one at a time.
