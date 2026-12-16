@@ -177,6 +177,15 @@ There is also a bundled skill, [`recovering`](../skills/recovering/SKILL.md).
 It tells the model what to do when an action didn't work: look again, try
 another way, and don't repeat what failed.
 
+## Away from the Mac: staying awake, lid closed
+
+While a task or a live call runs, the app keeps the Mac from sleeping (`caffeinate`, tied to the app so it can't outlive it). It lets go a minute after the work ends. Settings → Behavior → *Keep the Mac awake while it works* turns this off.
+
+A closed lid puts a Mac to sleep whatever an app holds. **Settings → Behavior → Keep working with the lid closed** turns system sleep off (`pmset -a disablesleep 1`). macOS asks for your admin password; the app never changes this by itself. While it is on:
+
+- the Mac doesn't sleep at all, even closed in a bag, until you switch it off: keep it on power;
+- if the Mac locks when the display turns off (System Settings → Lock Screen), the agent can't get past the lock screen.
+
 ## What to expect
 
 - Named controls in browsers and Mac apps (buttons, links, menus) are found by

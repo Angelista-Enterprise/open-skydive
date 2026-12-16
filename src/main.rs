@@ -8,6 +8,7 @@
 mod advisor;
 mod agent;
 mod apps;
+mod awake;
 mod ax;
 mod bench;
 mod capture;
@@ -221,6 +222,7 @@ fn main() -> anyhow::Result<()> {
     }
     let feed = capture::LiveFeed::start(shared.clone());
     watch::start(shared.clone());
+    awake::start(shared.clone());
     let agent = agent::spawn(shared.clone(), feed.clone(), usage.clone());
     if let Some(t) = task {
         let _ = agent.send(agent::AgentCmd::Message(t));
