@@ -897,7 +897,9 @@ impl Agent {
     fn system_prompt(&self, cfg: &Config, m: &ModelConfig, text_only: bool) -> String {
         let _ = m;
         let screen = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
-        instructions(cfg, screen, self.frame_size, self.coord_space, text_only, false)
+        let mut s = instructions(cfg, screen, self.frame_size, self.coord_space, text_only, false);
+        s.push_str(&crate::lessons::prompt());
+        s
     }
 }
 
@@ -1344,6 +1346,9 @@ impl Agent {
                         });
                         if !again {
                             log::info!("click: refused, {} is at ({sx}, {sy}), not {:?}", under.describe(), target);
+                            if let Some(t) = target {
+                                crate::lessons::note(crate::lessons::Mistake::Misaimed { target: t.clone() });
+                            }
                             self.refused_click = Some(key);
                             return ok(&format!(
                                 "not clicked: at that point is {}, not “{}”, and nothing named that \

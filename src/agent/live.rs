@@ -323,6 +323,7 @@ impl Agent {
                             && let Some(why) = doubt.hold_done()
                         {
                             log::info!("live: held back done ({why})");
+                            crate::lessons::note(crate::lessons::Mistake::EarlyDone);
                             let jpeg = self.feed.latest().map(|f| f.jpeg);
                             let advice = desk.consult(crate::advisor::Trouble::Unsure(why.into()), jpeg.as_ref().map(|j| j.as_slice()));
                             let output = format!(
@@ -352,6 +353,9 @@ impl Agent {
                             && stuck.refuses(p)
                         {
                             log::info!("live: refused a third click on a spot that did nothing ({:.0}, {:.0})", p.0, p.1);
+                            if let Some(t) = call.args.get("target").and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()) {
+                                crate::lessons::note(crate::lessons::Mistake::DeadClick { target: t.to_string() });
+                            }
                             let jpeg = self.feed.latest().map(|f| f.jpeg);
                             let advice = desk.consult(crate::advisor::Trouble::Stuck, jpeg.as_ref().map(|j| j.as_slice()));
                             let output = format!(
@@ -784,6 +788,7 @@ fn setup(
     system.push_str(LIVE_PROMPT);
     let active_skills = crate::skills::active(&cfg.skills);
     system.push_str(&super::extensions_prompt(&active_skills, false));
+    system.push_str(&crate::lessons::prompt());
     let mut specs = crate::tools::specs();
     specs.extend(super::extension_specs(&active_skills));
     if crate::advisor::model_config(cfg).is_some() {
