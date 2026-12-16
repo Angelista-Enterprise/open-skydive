@@ -590,6 +590,11 @@ impl SettingsPage {
                     .on_hover_text("Holds off sleep during a task or live call, and for a minute after.");
             });
             row(ui, pal, "", |ui| {
+                ui.checkbox(&mut b.guide_mode, "Guide mode: show each step, don't do it").on_hover_text(
+                    "Circles where to click and says what to do; you do it. Nothing is clicked, typed or opened.",
+                );
+            });
+            row(ui, pal, "", |ui| {
                 ui.checkbox(&mut b.background_clicks, "Click without moving the mouse").on_hover_text(
                     "Presses a confirmed button or link through Accessibility, so your pointer stays put. \
                      Anything else is still clicked with the pointer.",

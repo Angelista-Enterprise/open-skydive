@@ -1008,6 +1008,7 @@ fn instructions(
     text_only: bool,
     live: bool,
 ) -> String {
+    let guide = if cfg.behavior.guide_mode && !text_only { GUIDE_PROMPT } else { "" };
     {
         let os = std::env::consts::OS;
         let os_name = match os {
@@ -1087,7 +1088,7 @@ fn instructions(
                waiting for a button to appear and then clicking it) use reflex: it watches the \
                screen locally and reacts in milliseconds, far faster than turns. Give the \
                target's hex colour from the frames and a tight region.\n\
-             Mouse speed setting: {:?}. Today is {}.",
+             Mouse speed setting: {:?}. Today is {}.{guide}",
             cfg.behavior.mouse_speed,
             chrono::Local::now().format("%A %Y-%m-%d"),
         )
@@ -1407,6 +1408,13 @@ impl Agent {
                 ),
                 After::Continue,
             );
+        }
+
+        if self.shared.config.read().behavior.guide_mode && guided(&planned.action) {
+            let shown = self.show_step(&planned.action);
+            log::info!("guide: showed {desc} instead of doing it{}", shown.as_deref().map(|w| format!(" ({w})")).unwrap_or_default());
+            self.shared.push_feed(FeedKind::Action, format!("Guide: {desc}"));
+            return (guide_line(&planned.action, shown.as_deref()), After::Continue);
         }
 
         if planned.action.is_input() {
@@ -1815,6 +1823,32 @@ impl Agent {
         self.shared.ui.lock().ripples.push(Ripple { x: x as f32, y: y as f32, created: Instant::now() });
     }
 
+    /// Guide mode: circle where a click would go (on the real element when
+    /// the click check finds it). Returns what was circled.
+    fn show_step(&mut self, action: &Action) -> Option<String> {
+        let Action::Click { at, target, .. } = action else { return None };
+        let point = match at {
+            Some((x, y)) => {
+                let (sx, sy) = self.to_screen(*x, *y);
+                match self.check_click((sx, sy), target.as_deref()) {
+                    ax::Check::Hit(e) | ax::Check::Moved { to: e, .. } => {
+                        let (cx, cy) = e.center();
+                        Some((self.screen_to_model(cx.round() as i32, cy.round() as i32), e.describe()))
+                    }
+                    _ => Some(((*x, *y), "where it is".to_string())),
+                }
+            }
+            None => self.find_named(target.as_deref().unwrap_or("")).ok().map(|e| {
+                let (cx, cy) = e.center();
+                (self.screen_to_model(cx.round() as i32, cy.round() as i32), e.describe())
+            }),
+        };
+        let ((mx, my), what) = point?;
+        self.annotate(&crate::tools::AnnotateKind::Circle, &[(mx, my)], None, target.clone(), Some(8.0));
+        self.shared.repaint();
+        Some(what)
+    }
+
     fn annotate(
         &self,
         kind: &AnnotateKind,
@@ -2031,6 +2065,52 @@ impl Agent {
             }
         }
     }
+}
+
+/// Added to the instructions in guide mode.
+const GUIDE_PROMPT: &str = "\n\nGUIDE MODE is on: the user does every step themselves. Plan the \
+next step and call the tool for it as usual (click with x, y and target, type_text, key…): it \
+is not done, it is shown to the user (a circle on the element) and you get back what to tell \
+them. Tell them in one short line, then wait for the next frame to show they did it before the \
+next step. Never tell them you did it.";
+
+/// What guide mode tells the model for an action it showed instead of doing.
+fn guide_line(action: &Action, shown_at: Option<&str>) -> String {
+    let step = match action {
+        Action::Click { target, clicks, button, .. } => {
+            let what = target.as_deref().map(|t| format!("\u{201c}{t}\u{201d}")).unwrap_or_else(|| "the circled spot".into());
+            let how = match (button.as_str(), clicks) {
+                ("right", _) => "right-click",
+                (_, 2) => "double-click",
+                _ => "click",
+            };
+            format!("{how} {what}")
+        }
+        Action::Type { text } => format!("type \u{201c}{}\u{201d}", crate::tools::ellipsize(text, 60)),
+        Action::Key { combo } => format!("press {combo}"),
+        Action::Scroll { dy, .. } => if *dy > 0 { "scroll up".into() } else { "scroll down".into() },
+        other => other.describe().to_lowercase(),
+    };
+    let at = shown_at.map(|w| format!(" (circled {w})")).unwrap_or_default();
+    format!("shown, not done (guide mode): tell the user to {step}{at}, in one short line, then wait for them to do it.")
+}
+
+/// Whether guide mode shows `action` instead of doing it.
+fn guided(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Click { .. }
+            | Action::Move { .. }
+            | Action::Drag { .. }
+            | Action::Scroll { .. }
+            | Action::Type { .. }
+            | Action::Key { .. }
+            | Action::OpenApp { .. }
+            | Action::OpenUrl { .. }
+            | Action::QuitApp { .. }
+            | Action::ComposeEmail { .. }
+            | Action::Reflex(_)
+    )
 }
 
 fn coordinate_rules(space: CoordinateSpace, w: u32, h: u32) -> String {
@@ -2446,5 +2526,34 @@ mod extension_tests {
         let mut t = tool("x", false);
         t.schema = json!({"properties": {"reason": {"type": "string"}}});
         assert_eq!(mcp_args(&t, &json!({"reason": "keep"})), json!({"reason": "keep"}));
+    }
+}
+
+#[cfg(test)]
+mod guide_tests {
+    use super::*;
+
+    #[test]
+    fn guide_mode_shows_steps_instead_of_doing_them() {
+        let click = Action::Click { at: Some((1.0, 2.0)), button: "left".into(), clicks: 1, target: Some("View job".into()) };
+        assert!(guided(&click));
+        assert!(guided(&Action::Type { text: "hi".into() }));
+        assert!(guided(&Action::OpenUrl { url: "https://example.com".into(), app: None }));
+        // Talking, pointing and finishing still happen.
+        assert!(!guided(&Action::Say { text: "hi".into() }));
+        assert!(!guided(&Action::Done { summary: "ok".into() }));
+        assert!(!guided(&Action::Wait { seconds: 1.0 }));
+        let line = guide_line(&click, Some("link “View job”"));
+        assert!(line.starts_with("shown, not done") && line.contains("click “View job”") && line.contains("circled"), "{line}");
+        let dbl = Action::Click { at: None, button: "left".into(), clicks: 2, target: Some("Report.pdf".into()) };
+        assert!(guide_line(&dbl, None).contains("double-click"));
+        assert!(guide_line(&Action::Key { combo: "cmd+s".into() }, None).contains("press cmd+s"));
+
+        let mut cfg = Config::default();
+        let plain = instructions(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Normalized1000, false, true);
+        assert!(!plain.contains("GUIDE MODE"));
+        cfg.behavior.guide_mode = true;
+        let guide = instructions(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Normalized1000, false, true);
+        assert!(guide.contains("GUIDE MODE is on"));
     }
 }
