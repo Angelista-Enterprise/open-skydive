@@ -313,6 +313,14 @@ impl Agent {
                             self.shared.agent_cursor_visible.store(true, Ordering::SeqCst);
                             cursor_used_at = Some(Instant::now());
                         }
+                        if call.name == "find" {
+                            let target = call.args.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let t = Instant::now();
+                            let (output, _) = self.find_result(&target, desk.request());
+                            log::info!("live: find {target:?} -> {output} in {} ms", t.elapsed().as_millis());
+                            let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
+                            continue 'session;
+                        }
                         if call.name == "point" || (aim.active() && call.name == "click") {
                             let at = match (call.args.get("x").and_then(|v| v.as_f64()), call.args.get("y").and_then(|v| v.as_f64())) {
                                 (Some(x), Some(y)) => Some((x, y)),
@@ -1058,6 +1066,52 @@ impl super::Agent {
         Some((key, marks))
     }
 
+    /// The `find` tool: where the element named `target` is, in the model's
+    /// coordinates. Accessibility first (the front window), then the
+    /// decider looking at the newest frame. The bool is whether it was
+    /// found. As in freefall, the model clicks at a point the screen gave
+    /// it instead of one it guessed.
+    fn find_result(&self, target: &str, request: &str) -> (String, bool) {
+        if crate::ax::target_words(target).is_empty() {
+            return ("give the target's label as on screen.".into(), false);
+        }
+        let say = |e: &crate::ax::Element, how: &str| {
+            let (cx, cy) = e.center();
+            let (mx, my) = self.screen_to_model(cx.round() as i32, cy.round() as i32);
+            format!(
+                "\u{201c}{target}\u{201d} is {} at x={mx:.0}, y={my:.0} ({how}). Click there with target \u{201c}{target}\u{201d}.",
+                e.describe()
+            )
+        };
+        match self.find_named(target) {
+            Ok(e) => return (say(&e, "read from the screen"), true),
+            Err(true) => {
+                return (
+                    format!("\u{201c}{target}\u{201d} is in a window on another display, which you can't reach. Ask the user to move it to the main display."),
+                    false,
+                );
+            }
+            Err(false) => {}
+        }
+        let cfg = self.shared.config.read().decider.clone();
+        let jpeg = self.feed.latest().map(|f| f.jpeg);
+        if let (Some(cfg), Some(jpeg)) = (cfg, jpeg) {
+            let display = self.display();
+            let middle = (display.0 / 2.0, display.1 / 2.0);
+            if let Some(d @ crate::decider::Decision::Found(_)) =
+                crate::decider::choose(&cfg, request, target, middle, None, &[], Some(jpeg.as_slice()))
+                && let crate::ax::Check::Moved { to, .. } | crate::ax::Check::Hit(to) =
+                    crate::decider::as_check(&d, &[], middle, None, target, display)
+            {
+                return (say(&to, "seen on the newest frame"), true);
+            }
+        }
+        (
+            format!("nothing named \u{201c}{target}\u{201d} was found. Look at the newest frame: if it isn't there, scroll or open the page it is on; if it has no label, aim at it from the frame."),
+            false,
+        )
+    }
+
     /// `point` outside an aim check: where the named element really is.
     fn point_result(&self, at: Option<(f64, f64)>, target: &str) -> String {
         let Some(p) = at else { return "give x, y and target.".into() };
@@ -1088,6 +1142,7 @@ fn setup(
     system.push_str(&crate::lessons::prompt());
     let mut specs = crate::tools::specs();
     specs.extend(super::extension_specs(&active_skills));
+    specs.push(find_spec());
     specs.push(point_spec());
     if crate::advisor::model_config(cfg).is_some() {
         system.push_str(THINK_PROMPT);
@@ -1110,6 +1165,16 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 /// The `point` tool: aim without clicking, to line up on a new screen.
+fn find_spec() -> crate::llm::ToolSpec {
+    crate::llm::ToolSpec {
+        name: "find",
+        description: "Find a control by its label and get its exact x, y, read from the screen. Use it before clicking anything with a label (a button, link, tab, field), then click at that x, y with the same target.",
+        parameters: serde_json::json!({"type": "object", "properties": {
+            "target": {"type": "string", "description": "The label as on screen, e.g. 'View job', 'Search', 'Send'"}
+        }, "required": ["target"]}),
+    }
+}
+
 fn point_spec() -> crate::llm::ToolSpec {
     crate::llm::ToolSpec {
         name: "point",
@@ -1246,7 +1311,10 @@ when you truly cannot go on. If the user interrupts, stop and listen. After each
 the new screen: check it worked before building on it (open the compose window, see it open, \
 then type). If a result says the screen didn't change, the click missed: look again and pick a \
 different spot, don't repeat it. To write an email use compose_email, which fills in the fields \
-for you. The call stays open after a task. Speak English unless the user clearly speaks to you \
+for you. To click anything with a label, call find with the label first and click at the x, y \
+it gives (with the same target): don't guess a point for something find can locate. Aim from the \
+frame yourself only for things without a label, or when find says it found nothing. The call \
+stays open after a task. Speak English unless the user clearly speaks to you \
 in another language.";
 
 #[cfg(test)]
@@ -1311,6 +1379,15 @@ mod tests {
         assert!(specs.iter().any(|s| s.name == "think"));
         assert!(system.contains("call think first instead of guessing"));
         assert!(system.contains("ADVISOR"));
+    }
+
+    #[test]
+    fn a_call_finds_labelled_things_instead_of_guessing() {
+        use crate::config::{Config, CoordinateSpace};
+        let (system, specs) = super::setup(&Config::default(), (1470, 956), (1280, 832), CoordinateSpace::Normalized1000);
+        let find = specs.iter().find(|s| s.name == "find").expect("find tool");
+        assert_eq!(find.parameters["required"][0], "target");
+        assert!(system.contains("call find with the label first"));
     }
 
     #[test]
