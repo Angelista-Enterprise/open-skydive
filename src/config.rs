@@ -356,6 +356,9 @@ pub struct BehaviorConfig {
     /// Guide mode: show each step on screen (circle it, say it) and let
     /// the user do it; nothing is clicked, typed or opened.
     pub guide_mode: bool,
+    /// Take tasks from other apps on this Mac through `open-skydive --mcp`
+    /// (a local socket only this user can open).
+    pub allow_other_apps: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -371,6 +374,7 @@ impl Default for BehaviorConfig {
             stay_awake: true,
             background_clicks: true,
             guide_mode: false,
+            allow_other_apps: false,
         }
     }
 }
