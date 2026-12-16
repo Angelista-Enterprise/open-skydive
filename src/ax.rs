@@ -174,7 +174,7 @@ pub fn hidden_helper(label: &str) -> bool {
 }
 
 /// Target words that close, delete or leave something.
-fn risky(tw: &[String]) -> bool {
+pub fn risky(tw: &[String]) -> bool {
     const RISKY: &[&str] =
         &["close", "delete", "remove", "discard", "trash", "quit", "unfollow", "unsubscribe", "leave", "logout", "signout"];
     tw.iter().any(|w| RISKY.contains(&w.as_str())) || (tw.iter().any(|w| w == "sign") && tw.iter().any(|w| w == "out"))

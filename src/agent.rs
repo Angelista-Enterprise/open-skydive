@@ -1086,17 +1086,10 @@ impl Agent {
         }
         let mut all = ax::controls_near(pf, 120.0);
         all.extend(near);
-        let options = crate::decider::options(all, pf, target, self.display());
-        // Nothing at the point could be read: let it look at the screen too.
-        let screen = matches!(check, ax::Check::Unknown).then(|| self.feed.latest()).flatten().map(|f| f.jpeg);
-        if options.is_empty() && screen.is_none() {
-            return check;
-        }
         let request = self.shared.request.lock().clone();
-        match crate::decider::choose(&cfg, &request, target, pf, under.as_ref(), &options, screen.as_deref().map(|j| j.as_slice())) {
-            Some(d) => crate::decider::as_check(&d, &options, pf, under, target, self.display()),
-            None => check,
-        }
+        crate::decider::settle(Some(&cfg), &request, target, pf, under, all, check, self.display(), || {
+            self.feed.latest().map(|f| f.jpeg)
+        })
     }
 
     /// Where the chess square `target` names is, from the board's file and

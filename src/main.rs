@@ -132,8 +132,29 @@ fn main() -> anyhow::Result<()> {
                 };
                 let on = matches!(ax::decide((x, y), &target, under.clone(), &[]), ax::Check::Hit(_));
                 let near = if on { Vec::new() } else { ax::labelled_near((x, y), ax::SNAP, &target) };
-                let check = ax::decide((x, y), &target, under, &near);
+                let check = ax::decide((x, y), &target, under.clone(), &near);
                 println!("check={check:?}");
+                // The decider, like the agent: AX_REQUEST is the user's words.
+                let cfg = config::Config::load().ok().and_then(|c| c.decider);
+                let check = if cfg.is_some() && decider::unsure(&check, (x, y)) {
+                    let mut all = ax::controls_near((x, y), 120.0);
+                    all.extend(near);
+                    let display = enigo::Enigo::new(&enigo::Settings::default())
+                        .ok()
+                        .and_then(|e| e.main_display().ok())
+                        .map(|(w, h)| (w as f64, h as f64))
+                        .unwrap_or((1440.0, 900.0));
+                    let request = std::env::var("AX_REQUEST").unwrap_or_default();
+                    let t = std::time::Instant::now();
+                    let c = decider::settle(cfg.as_ref(), &request, &target, (x, y), under, all, check, display, || {
+                        let img = capture::LiveFeed::primary_monitor().ok()?.capture_image().ok()?;
+                        Some(capture::encode_frame(&img, 1280, 80).jpeg)
+                    });
+                    println!("decider check={c:?} in {:?}", t.elapsed());
+                    c
+                } else {
+                    check
+                };
                 let at = match &check {
                     ax::Check::Moved { to, .. } => to.center(),
                     ax::Check::Wrong { .. } => {
