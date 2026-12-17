@@ -1582,7 +1582,11 @@ impl Agent {
         // long URLs (or emails to one person) are not a repeat.
         let repeat_key = matches!(
             planned.action,
-            Action::OpenApp { .. } | Action::OpenUrl { .. } | Action::QuitApp { .. } | Action::ComposeEmail { .. }
+            Action::OpenApp { .. }
+                | Action::OpenUrl { .. }
+                | Action::QuitApp { .. }
+                | Action::ComposeEmail { .. }
+                | Action::BlenderScript { .. }
         )
         .then(|| format!("{:?}", planned.action));
         if !self.repeats.quick(&planned.action, Instant::now()) {
@@ -1928,6 +1932,13 @@ impl Agent {
                         ok("ok; opened in the default browser")
                     }
                 }
+            }
+            Action::BlenderScript { code, title } => {
+                let r = crate::blender::run(code, title.as_deref());
+                if r.starts_with("error") {
+                    return Ok((r, After::Continue));
+                }
+                ok(&r)
             }
             Action::ComposeEmail { to, subject, body, client } => {
                 if client.as_deref().is_some_and(|c| c.trim().eq_ignore_ascii_case("mail")) {

@@ -40,6 +40,7 @@ const BUNDLED: &[(&str, &str)] = &[
     ("shopping-and-booking", include_str!("../skills/shopping-and-booking/SKILL.md")),
     ("macos", include_str!("../skills/macos/SKILL.md")),
     ("linkedin", include_str!("../skills/linkedin/SKILL.md")),
+    ("blender", include_str!("../skills/blender/SKILL.md")),
 ];
 
 #[derive(Debug, Clone, PartialEq)]

@@ -468,6 +468,7 @@ impl Agent {
                                 crate::tools::Action::OpenApp { .. }
                                     | crate::tools::Action::OpenUrl { .. }
                                     | crate::tools::Action::ComposeEmail { .. }
+                                    | crate::tools::Action::BlenderScript { .. }
                                     | crate::tools::Action::QuitApp { .. }
                             )
                         );
@@ -519,7 +520,7 @@ impl Agent {
                         let before = self.feed.latest();
                         if matches!(
                             call.name.as_str(),
-                            "click" | "type_text" | "key" | "scroll" | "drag" | "move_mouse" | "compose_email" | "open_url" | "open_app"
+                            "click" | "type_text" | "key" | "scroll" | "drag" | "move_mouse" | "compose_email" | "open_url" | "open_app" | "blender_script"
                         ) {
                             before_last = before.as_ref().map(|f| f.jpeg.clone());
                         }
@@ -1542,7 +1543,9 @@ when you truly cannot go on. If the user interrupts, stop and listen. After each
 the new screen: check it worked before building on it (open the compose window, see it open, \
 then type). If a result says the screen didn't change, the click missed: look again and pick a \
 different spot, don't repeat it. To write an email use compose_email, which fills in the fields \
-for you. To click anything with a label, call find with the label first and click at the x, y \
+for you. To make or change anything in Blender (a character, an object, a scene), use \
+blender_script with one complete script; never model with Blender shortcuts or clicks, and don't \
+say it's done until the model is on screen. To click anything with a label, call find with the label first and click at the x, y \
 it gives (with the same target): don't guess a point for something find can locate. Aim from the \
 frame yourself only for things without a label, or when find says it found nothing. The call \
 stays open after a task. Speak English unless the user clearly speaks to you \
