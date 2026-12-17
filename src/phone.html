@@ -232,8 +232,11 @@ function note(t) {
   clearTimeout(note.t); if (t) note.t = setTimeout(() => note(""), 6000);
 }
 
-function connect() {
-  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws" + location.search);
+// take: this page means to be the one (just opened, or "Use here" tapped);
+// the page it replaces stops. Reconnecting after a dropped line doesn't take.
+function connect(take) {
+  const q = location.search + (take ? (location.search ? "&" : "?") + "take=1" : "");
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws" + q);
   ws.binaryType = "arraybuffer";
   ws.onopen = () => { setStatus("Connected", "ok"); if (soundOn) send({ t: "sound", on: true }); };
   ws.onclose = ev => {
@@ -241,7 +244,7 @@ function connect() {
     // Another page took over: wait for a tap, or the two pages would keep
     // pushing each other off.
     if (ev.code === 4000) { setStatus("Open elsewhere", ""); $("away").style.display = "block"; return; }
-    setStatus("Reconnecting…", ""); setTimeout(connect, 1500);
+    setStatus("Reconnecting…", ""); setTimeout(() => connect(false), 1500);
   };
   ws.onmessage = ev => {
     if (typeof ev.data === "string") return onText(JSON.parse(ev.data));
@@ -529,8 +532,8 @@ function frame() {
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
-$("usehere").onclick = () => { $("away").style.display = "none"; setStatus("Connecting…", ""); connect(); };
-connect();
+$("usehere").onclick = () => { $("away").style.display = "none"; setStatus("Connecting…", ""); connect(true); };
+connect(true);
 </script>
 </body>
 </html>
