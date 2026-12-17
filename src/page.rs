@@ -199,6 +199,7 @@ pub fn find(app: &str, target: &str) -> Option<Element> {
 
 /// Ways the same page is written: with and without the trailing slash and
 /// "www.". A fragment-only difference is the same page too.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn same_page(url: &str) -> Vec<String> {
     let base = url.split('#').next().unwrap_or(url).trim();
     let mut out = Vec::new();
@@ -222,6 +223,7 @@ pub fn same_page(url: &str) -> Vec<String> {
 /// another one: a call that opens the same page again and again otherwise
 /// leaves dozens of tabs, and a browser with hundreds of tabs slows the
 /// whole Mac. False when there is none (or the browser can't say).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn show_open_tab(browser: &str, url: &str) -> bool {
     let Some(fam) = family(browser) else { return false };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -385,6 +387,7 @@ mod mac {
         anyhow::bail!("pages are read only on macOS")
     }
 
+    #[allow(dead_code)]
     pub fn show_tab(_: &str, _: Family, _: &[String]) -> anyhow::Result<bool> {
         Ok(false)
     }
