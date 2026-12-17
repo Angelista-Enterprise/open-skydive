@@ -80,7 +80,8 @@
   .m { max-width: 84%; padding: 9px 13px; border-radius: 18px; background: var(--card); white-space: pre-wrap; word-wrap: break-word; font-size: 15.5px; }
   .m.user { align-self: flex-end; background: linear-gradient(135deg, var(--sky), var(--sky2)); color: #fff; border-bottom-right-radius: 6px; }
   .m.assistant { border-bottom-left-radius: 6px; }
-  .m.thought, .m.action, .m.system { background: none; padding: 0 4px; color: var(--faint); font-size: 13px; }
+  .m.thought, .m.action { background: none; padding: 0 4px; color: var(--faint); font-size: 13px; }
+  .m.system { align-self: center; background: none; padding: 2px 0; color: var(--faint); font-size: 12.5px; }
   .m.error { background: none; padding: 0 4px; color: var(--red); font-size: 13px; }
   .welcome { margin: auto; text-align: center; color: var(--faint); font-size: 14px; padding: 20px; }
   .welcome b { display: block; color: var(--text); font-size: 20px; font-weight: 600; margin-bottom: 6px; }
@@ -230,7 +231,9 @@ function onText(m) {
 function renderChat(feed) {
   if (!feed.length) return;
   const c = $("chat"), atEnd = c.scrollTop + c.clientHeight >= c.scrollHeight - 40;
-  c.replaceChildren(...feed.map(i => { const d = document.createElement("div"); d.className = "m " + i.k; d.textContent = i.x; return d; }));
+  // The talk, plus only the newest status line: "connected" and "session ended" notes would bury it.
+  const items = feed.filter((i, n) => i.k !== "system" || n === feed.length - 1);
+  c.replaceChildren(...items.map(i => { const d = document.createElement("div"); d.className = "m " + i.k; d.textContent = i.x; return d; }));
   if (atEnd) c.scrollTop = c.scrollHeight;
 }
 function renderCaption(feed) {

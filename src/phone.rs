@@ -21,6 +21,7 @@
 //! and taps, scrolls and typing are your input, so the agent pauses for them
 //! as it does when you move the real mouse.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -61,6 +62,9 @@ static AUDIO: Mutex<Option<Sender<Out>>> = Mutex::new(None);
 static PLAY_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 /// What Settings shows.
 static STATUS: Mutex<String> = Mutex::new(String::new());
+/// Microphone audio from before the call was ready (up to `EARLY_MAX`).
+static EARLY_MIC: Mutex<VecDeque<Vec<f32>>> = Mutex::new(VecDeque::new());
+const EARLY_MAX: usize = MIC_RATE as usize * 5;
 /// Call audio counters: microphone chunks in, voice chunks out.
 static MIC_IN: AtomicU64 = AtomicU64::new(0);
 static VOICE_OUT: AtomicU64 = AtomicU64::new(0);
@@ -412,11 +416,22 @@ fn mic(b: &[u8], shared: &Shared) {
     }
     let samples: Vec<f32> = b[1..].as_chunks::<2>().0.iter().map(|s| i16::from_le_bytes(*s) as f32 / 32768.0).collect();
     MIC_IN.fetch_add(1, SeqCst);
+    let mut early = EARLY_MIC.lock();
     match shared.mic_tap.lock().clone() {
         Some(tap) => {
+            // What was said while the call was coming up goes first.
+            for held in early.drain(..) {
+                let _ = tap.try_send((held, MIC_RATE));
+            }
             let _ = tap.try_send((samples, MIC_RATE));
         }
-        None => log::info!("phone: microphone audio but no call to take it"),
+        None => {
+            // The call takes a moment to start: keep the first words.
+            early.push_back(samples);
+            while early.iter().map(Vec::len).sum::<usize>() > EARLY_MAX {
+                early.pop_front();
+            }
+        }
     }
 }
 
@@ -505,6 +520,7 @@ fn command(v: &Value, shared: &Shared, agent: &Sender<AgentCmd>, feed: &LiveFeed
                 *CALL_SINCE.lock() = Some(Instant::now());
                 *PLAY_UNTIL.lock() = None;
                 MIC_IN.store(0, SeqCst);
+                EARLY_MIC.lock().clear();
                 VOICE_OUT.store(0, SeqCst);
                 PHONE_CALL.store(true, SeqCst);
                 let _ = agent.send(AgentCmd::Live(true));
