@@ -132,14 +132,13 @@ pub fn viewport(r: &Reply, web_area: Option<(f64, f64, f64, f64)>) -> Option<(f6
     Some((r.sx + side / 2.0, r.sy + chrome, 1.0))
 }
 
-/// The hits as on-screen elements. Covered ones are dropped when any hit
-/// is on top.
+/// The hits as on-screen elements. Covered ones (under a dialog or a
+/// banner) are dropped: a click there would land on what covers them.
 pub fn elements(r: &Reply, origin: (f64, f64, f64)) -> Vec<Element> {
     let (ox, oy, s) = origin;
-    let any_top = r.hits.iter().any(|h| h.top);
     r.hits
         .iter()
-        .filter(|h| h.top || !any_top)
+        .filter(|h| h.top)
         .map(|h| Element {
             role: role_for(&h.tag, &h.role).to_string(),
             label: h.name.clone(),
@@ -351,6 +350,9 @@ mod tests {
         assert_eq!(els[0].role, "AXButton");
         assert_eq!(els[0].frame, (20.0, 140.0, 200.0, 60.0));
         assert_eq!(els[0].center(), (120.0, 170.0));
+        // Seen in headless Chrome: "Save" under a modal is the only match.
+        let r = reply(vec![hit("Save", "button", 600.0, 300.0, false)]);
+        assert!(elements(&r, (0.0, 0.0, 1.0)).is_empty());
     }
 
     #[test]

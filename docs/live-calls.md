@@ -130,6 +130,29 @@ reads the position from Accessibility instead of from the frame:
 Clicks by name without a point never guess among duplicates either: the
 model is asked for x and y.
 
+### Reading the page (optional, faster in browsers)
+
+With **Settings → Find buttons on web pages by reading the page** on, `find`
+first asks the browser itself. A short script runs in the visible tab: it
+only reads the page and changes nothing. It returns the boxes of the visible
+controls that have every word of the label and aren't covered by a dialog.
+This takes tens of milliseconds and gives exact positions where the
+Accessibility tree is slow or thin. The page is placed on screen through its
+Accessibility web area, so zoomed pages land right too.
+
+It is used only when it gives one clear answer: the one control labelled
+exactly so, or the only control with those words. Duplicates, no match, or a
+browser that can't run page scripts all fall back to the steps above.
+
+- Works in Chrome, Brave, Edge, Vivaldi and Safari, not Firefox or Arc.
+- The browser must allow it: **Chrome → View → Developer → Allow JavaScript
+  from Apple Events**; in **Safari**, the same item in the Develop menu.
+- The first time, macOS asks whether Open Skydive may control the browser
+  (System Settings → Privacy & Security → Automation).
+- The log says what happened, for example `page: "Apply" is "Apply" at
+  (512,340) in Google Chrome, read from the page in 41 ms`, or why it fell
+  back.
+
 ## Optional: a decision model (Jev) for unsure clicks and done
 
 TypeSafe's [Jev](https://docs.typesafe.ai/introduction) is a decision model. It answers typed questions with probabilities in about a tenth of a second (a little more with a screenshot), so it can sit inside a live call. With a key set, the app asks it in three places. Its answer is used only when it is sure. Otherwise, after 1.5 s without an answer, or without a key, the rules above decide as before.

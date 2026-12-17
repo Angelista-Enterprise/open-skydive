@@ -1299,8 +1299,10 @@ impl Agent {
         // A web page can say exactly where its control is, faster than
         // Accessibility.
         if self.shared.config.read().behavior.read_pages
-            && let Some(app) = apps::front()
-            && let Some(e) = page::find(&app, target)
+            && let Some(app) = crate::apps::front()
+                .filter(|a| !crate::apps::same_app(a, "Open Skydive"))
+                .or_else(crate::apps::behind_us)
+            && let Some(e) = crate::page::find(&app, target)
             && ax::on_display(&e, (w, h))
         {
             return Ok(e);
