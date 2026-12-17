@@ -4,8 +4,20 @@
 //! The app serves one page and a WebSocket on 127.0.0.1 (and on the local
 //! network if that is turned on). From anywhere, `tailscale serve` puts it
 //! behind HTTPS on your tailnet; that HTTPS is what lets the phone's browser
-//! use its microphone. Every request needs the token in the link shown in
-//! Settings; anything else gets a 403.
+//! use its microphone.
+//!
+//! Who gets in (Settings › Phone, `[phone] access`):
+//! - `sign_in` (default): a phone signed in to the same Tailscale account as
+//!   this Mac opens the plain link, no key. `tailscale serve` names the
+//!   visitor in `Tailscale-User-Login` and drops any copy the visitor sent;
+//!   the header is believed only on connections from this Mac itself (where
+//!   `serve` connects from), never from the local network. Anyone else needs
+//!   the secret key in the link (`?k=`), shown in Settings as a QR code.
+//! - `sign_in_and_key`: the key always, and when Tailscale names the visitor,
+//!   it must be this Mac's account.
+//! - `key`: the key only.
+//!
+//! Anything else gets a 403 page that says what to do.
 //!
 //! On the socket:
 //! - to the phone: binary `01` + JPEG (a screen frame); binary `02` + rate
@@ -37,6 +49,7 @@ use tungstenite::{Message, WebSocket};
 
 use crate::agent::AgentCmd;
 use crate::capture::LiveFeed;
+use crate::config::PhoneAccess;
 use crate::shared::{FeedKind, Shared, Status};
 
 const PAGE: &str = include_str!("phone.html");
@@ -170,6 +183,9 @@ pub fn new_token() -> String {
 
 /// This Mac's name on the tailnet, as last looked up (see `watch_tailnet`).
 static TAILNET: Mutex<Option<String>> = Mutex::new(None);
+/// The Tailscale account this Mac is signed in to ("you@example.com"), as
+/// last looked up. A phone signed in to the same one opens the page.
+static OWNER: Mutex<Option<String>> = Mutex::new(None);
 
 /// This Mac's name on the tailnet, for the phone link; None until Tailscale
 /// answers. Cheap: Settings asks every frame.
@@ -182,29 +198,49 @@ pub fn tailnet() -> Option<String> {
 /// the local address for good.
 fn watch_tailnet() {
     let _ = std::thread::Builder::new().name("tailnet".into()).spawn(|| loop {
-        let now = tailscale_name();
+        let (name, owner) = tailscale_status().unwrap_or_default();
         let mut cur = TAILNET.lock();
-        if *cur != now {
-            match &now {
+        if *cur != name {
+            match &name {
                 Some(n) => log::info!("phone: Tailscale name {n}"),
                 None => log::info!("phone: Tailscale isn't answering; the link is local only"),
             }
-            *cur = now;
+            *cur = name;
         }
+        drop(cur);
+        let mut cur = OWNER.lock();
+        if cur.is_some() != owner.is_some() {
+            log::info!(
+                "phone: {}",
+                if owner.is_some() { "a phone on the same Tailscale account opens the page" } else { "no Tailscale account known" }
+            );
+        }
+        *cur = owner;
         drop(cur);
         std::thread::sleep(Duration::from_secs(15));
     });
 }
 
-/// This Mac's name on the tailnet ("mac.tail1234.ts.net"), if Tailscale runs.
-pub fn tailscale_name() -> Option<String> {
+/// This Mac's name on the tailnet ("mac.tail1234.ts.net") and the account it
+/// is signed in to, if Tailscale runs.
+fn tailscale_status() -> Option<(Option<String>, Option<String>)> {
     let cli = ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
         .into_iter()
         .find(|p| std::path::Path::new(p).exists())?;
     let out = std::process::Command::new(cli).args(["status", "--json"]).output().ok()?;
     let v: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let name = v["Self"]["DNSName"].as_str()?.trim_end_matches('.');
-    (!name.is_empty()).then(|| name.to_string())
+    Some(read_status(&v))
+}
+
+/// The name and the account out of `tailscale status --json`.
+fn read_status(v: &Value) -> (Option<String>, Option<String>) {
+    let name = v["Self"]["DNSName"].as_str().map(|n| n.trim_end_matches('.')).filter(|n| !n.is_empty()).map(String::from);
+    let owner = v["Self"]["UserID"]
+        .as_u64()
+        .and_then(|id| v["User"][id.to_string()]["LoginName"].as_str())
+        .filter(|l| !l.is_empty())
+        .map(String::from);
+    (name, owner)
 }
 
 fn set_status(s: impl Into<String>) {
@@ -283,6 +319,9 @@ struct Request {
     path: String,
     query: String,
     websocket: bool,
+    /// `Tailscale-User-Login`, as it arrived. Only `tailscale serve` on this
+    /// Mac can be believed about it (see `serve`).
+    login: Option<String>,
     /// Bytes of the request head (to read off before answering by hand).
     head_len: usize,
 }
@@ -294,11 +333,76 @@ fn parse_head(head: &str) -> Option<Request> {
     let method = first.next()?.to_string();
     let target = first.next()?;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let websocket = lines.any(|l| {
-        let l = l.to_ascii_lowercase();
-        l.starts_with("upgrade:") && l.contains("websocket")
-    });
-    Some(Request { method, path: path.to_string(), query: query.to_string(), websocket, head_len: end + 4 })
+    let (mut websocket, mut login) = (false, None);
+    for l in lines {
+        let Some((name, value)) = l.split_once(':') else { continue };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("upgrade") && value.to_ascii_lowercase().contains("websocket") {
+            websocket = true;
+        } else if name.eq_ignore_ascii_case("tailscale-user-login") && !value.is_empty() {
+            login = Some(value.to_string());
+        }
+    }
+    Some(Request { method, path: path.to_string(), query: query.to_string(), websocket, login, head_len: end + 4 })
+}
+
+/// Why a request was turned away; each gets its own page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// Not signed in to Tailscale (or not through it), and no key.
+    SignIn,
+    /// Signed in to Tailscale, but not with this Mac's account.
+    OtherAccount,
+    /// The key is needed and missing or wrong.
+    Key,
+}
+
+/// Who may open the page. `key_ok`: the link's key matched. `who`: the
+/// account `tailscale serve` named, from a connection it made on this Mac.
+/// `owner`: this Mac's own account, if known.
+fn admit(access: PhoneAccess, key_ok: bool, who: Option<&str>, owner: Option<&str>) -> Result<(), Refused> {
+    let mine = who.zip(owner).is_some_and(|(w, o)| w.eq_ignore_ascii_case(o));
+    // Named by Tailscale, but not this Mac's account (or the Mac's own
+    // account isn't known yet, so it can't be checked).
+    let stranger = who.is_some() && !mine;
+    let not_mine = if owner.is_some() { Refused::OtherAccount } else { Refused::SignIn };
+    match access {
+        PhoneAccess::SignIn if mine || key_ok => Ok(()),
+        PhoneAccess::SignIn if stranger => Err(not_mine),
+        PhoneAccess::SignIn => Err(Refused::SignIn),
+        PhoneAccess::SignInAndKey if stranger => Err(not_mine),
+        PhoneAccess::SignInAndKey | PhoneAccess::Key if key_ok => Ok(()),
+        PhoneAccess::SignInAndKey | PhoneAccess::Key => Err(Refused::Key),
+    }
+}
+
+/// The page a refused phone sees. Says nothing about whose Mac this is.
+fn refused_page(why: Refused) -> String {
+    let (title, text) = match why {
+        Refused::SignIn => (
+            "Sign in to Tailscale on this phone",
+            "This page opens for the Tailscale account this Mac uses. Open the Tailscale app on this phone, \
+             sign in with the same account and turn it on, then reload. Or scan the QR code in \
+             Open Skydive → Settings → Phone.",
+        ),
+        Refused::OtherAccount => (
+            "This phone uses another Tailscale account",
+            "This page opens for the Tailscale account this Mac uses. Sign in to that account in the \
+             Tailscale app on this phone, then reload. Or scan the QR code in Open Skydive → Settings → Phone.",
+        ),
+        Refused::Key => (
+            "This link needs its key",
+            "Scan the QR code in Open Skydive → Settings → Phone, or open the link copied from there.",
+        ),
+    };
+    format!(
+        "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
+         <title>Open Skydive</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;\
+         background:#0b0d12;color:#e8eaf0;font:16px/1.5 -apple-system,system-ui,sans-serif}}main{{max-width:22rem;\
+         padding:2rem}}h1{{font-size:1.25rem;margin:0 0 .75rem}}p{{color:#a4aab8;margin:0 0 1.5rem}}button{{font:inherit;\
+         padding:.7rem 1.4rem;border:0;border-radius:999px;background:#3b82f6;color:#fff}}</style></head><body><main>\
+         <h1>{title}</h1><p>{text}</p><button onclick=\"location.reload()\">Reload</button></main></body></html>"
+    )
 }
 
 fn respond(mut stream: TcpStream, code: &str, kind: &str, body: &str) -> Result<()> {
@@ -330,13 +434,21 @@ fn serve(stream: TcpStream, shared: &Shared, agent: &Sender<AgentCmd>, feed: &Li
         std::thread::sleep(Duration::from_millis(10));
     }
     let Some(req) = req else { return respond(stream, "400 Bad Request", "text/plain", "bad request") };
-    let token = shared.config.read().phone.token.clone().unwrap_or_default();
-    let allowed = !token.is_empty() && query_param(&req.query, "k").is_some_and(|k| same(k, &token));
-    if !allowed {
-        log::info!("phone: refused a request without the right link");
+    let (token, access) = {
+        let c = shared.config.read();
+        (c.phone.token.clone().unwrap_or_default(), c.phone.access)
+    };
+    let key_ok = !token.is_empty() && query_param(&req.query, "k").is_some_and(|k| same(k, &token));
+    // `tailscale serve` connects from this Mac; a request from the local
+    // network could carry any header it likes.
+    let from_this_mac = stream.peer_addr().is_ok_and(|a| a.ip().is_loopback());
+    let who = req.login.as_deref().filter(|_| from_this_mac);
+    let owner = OWNER.lock().clone();
+    if let Err(why) = admit(access, key_ok, who, owner.as_deref()) {
+        log::info!("phone: refused a request ({why:?})");
         let mut s = stream;
         let _ = s.read(&mut vec![0; req.head_len]);
-        return respond(s, "403 Forbidden", "text/plain; charset=utf-8", "Open the link from Open Skydive → Settings → Phone.");
+        return respond(s, "403 Forbidden", "text/html; charset=utf-8", &refused_page(why));
     }
     if req.websocket && req.path == "/ws" {
         let ws = tungstenite::accept(stream).map_err(|e| anyhow::anyhow!("handshake: {e}"))?;
@@ -727,6 +839,60 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_tailscale_login() {
+        let r = parse_head("GET / HTTP/1.1\r\nHost: m\r\ntailscale-user-login:  you@example.com \r\n\r\n").unwrap();
+        assert_eq!(r.login.as_deref(), Some("you@example.com"));
+        let r = parse_head("GET / HTTP/1.1\r\nTailscale-User-Login:\r\nTailscale-User-Name: You\r\n\r\n").unwrap();
+        assert_eq!(r.login, None, "empty, and the display name isn't the login");
+    }
+
+    #[test]
+    fn reads_the_account_from_tailscale_status() {
+        let v: Value = serde_json::from_str(
+            r#"{"Self":{"DNSName":"mac.tail1.ts.net.","UserID":42},
+                "User":{"42":{"ID":42,"LoginName":"you@example.com"},"7":{"ID":7,"LoginName":"other@example.com"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(read_status(&v), (Some("mac.tail1.ts.net".into()), Some("you@example.com".into())));
+        let v: Value = serde_json::from_str(r#"{"Self":{"DNSName":""}}"#).unwrap();
+        assert_eq!(read_status(&v), (None, None));
+    }
+
+    #[test]
+    fn who_gets_in() {
+        use PhoneAccess::*;
+        let me = Some("you@example.com");
+        let other = Some("friend@example.com");
+        // Signed in to the same account: no key needed (any letter case).
+        assert_eq!(admit(SignIn, false, Some("You@Example.com"), me), Ok(()));
+        // Not through Tailscale, or another account: the key still works.
+        assert_eq!(admit(SignIn, true, None, me), Ok(()));
+        assert_eq!(admit(SignIn, true, other, me), Ok(()));
+        assert_eq!(admit(SignIn, false, None, me), Err(Refused::SignIn));
+        assert_eq!(admit(SignIn, false, other, me), Err(Refused::OtherAccount));
+        // The Mac's own account isn't known yet: nobody gets in by sign-in.
+        assert_eq!(admit(SignIn, false, me, None), Err(Refused::SignIn));
+        // Both: the key, and not someone else's account even with it.
+        assert_eq!(admit(SignInAndKey, true, me, me), Ok(()));
+        assert_eq!(admit(SignInAndKey, true, None, me), Ok(()));
+        assert_eq!(admit(SignInAndKey, false, me, me), Err(Refused::Key));
+        assert_eq!(admit(SignInAndKey, true, other, me), Err(Refused::OtherAccount));
+        assert_eq!(admit(SignInAndKey, true, other, None), Err(Refused::SignIn));
+        // Key only: sign-in counts for nothing.
+        assert_eq!(admit(Key, false, me, me), Err(Refused::Key));
+        assert_eq!(admit(Key, true, other, me), Ok(()));
+    }
+
+    #[test]
+    fn refused_pages_say_what_to_do_and_not_whose_mac() {
+        for why in [Refused::SignIn, Refused::OtherAccount, Refused::Key] {
+            let page = refused_page(why);
+            assert!(page.starts_with("<!doctype html>") && page.contains("Settings → Phone"));
+        }
+        assert!(refused_page(Refused::SignIn).contains("Sign in to Tailscale"));
+    }
+
+    #[test]
     fn token_must_match_exactly() {
         assert!(same("abc", "abc"));
         assert!(!same("abc", "abd"));
@@ -771,6 +937,26 @@ mod tests {
         assert!(get("/?k=wrong").starts_with("HTTP/1.1 403"));
         let page = get("/?k=secret123");
         assert!(page.starts_with("HTTP/1.1 200") && page.contains("<title>Open Skydive</title>"));
+
+        // Through `tailscale serve`: the Mac's own account needs no key.
+        *OWNER.lock() = Some("you@example.com".into());
+        let get_as = |path: &str, who: &str| {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\nTailscale-User-Login: {who}\r\n\r\n").unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        assert!(get_as("/", "you@example.com").starts_with("HTTP/1.1 200"));
+        let other = get_as("/", "friend@example.com");
+        assert!(other.starts_with("HTTP/1.1 403") && other.contains("another Tailscale account"));
+        {
+            use tungstenite::client::IntoClientRequest;
+            let mut r = format!("ws://127.0.0.1:{port}/ws").into_client_request().unwrap();
+            r.headers_mut().insert("Tailscale-User-Login", "you@example.com".parse().unwrap());
+            let (mut ws, _) = tungstenite::connect(r).expect("signed in: the socket opens without the key");
+            ws.close(None).unwrap();
+        }
 
         assert!(tungstenite::connect(format!("ws://127.0.0.1:{port}/ws?k=nope")).is_err());
         let (mut ws, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}/ws?k=secret123")).unwrap();

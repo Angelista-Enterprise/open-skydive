@@ -101,7 +101,7 @@
           {
             "@type": "Question",
             "name": "Is the phone link safe?",
-            "acceptedAnswer": { "@type": "Answer", "text": "By default the page is served only on your Mac's loopback address and reached through your own Tailscale network with a secret link, so no port is opened to the internet and there is no relay server in between. One phone at a time, and you can make a new link in Settings." }
+            "acceptedAnswer": { "@type": "Answer", "text": "By default the page is served only on your Mac's loopback address and reached through your own Tailscale network, so no port is opened to the internet and there is no relay server in between. It opens for a phone signed in to your own Tailscale account, and otherwise only with a secret key link; Settings can require both. One phone at a time." }
           },
           {
             "@type": "Question",
@@ -388,7 +388,7 @@ cp -R "target/Open Skydive.app" /Applications/</code></pre>
         <h2>A safety net on every action</h2>
         <ul>
           <li><b>Your OK before it posts.</b> Sending, posting, paying and permanent deletes wait until you approve, judged from the button the click really lands on. Pressing Return in a message box counts too. Turn it off in Settings › Behavior for a countdown instead. Destructive commands are blocked.</li>
-          <li><b>What leaves your Mac.</b> With a local model, your screen stays on your Mac. With a hosted model, screenshots go to that provider, and live calls also send microphone audio. The phone page is off by default; when on, it is reached only through your own Tailscale network with a secret link.</li>
+          <li><b>What leaves your Mac.</b> With a local model, your screen stays on your Mac. With a hosted model, screenshots go to that provider, and live calls also send microphone audio. The phone page is off by default; when on, it is reached only through your own Tailscale network, and opens for your own Tailscale account or with a secret key link.</li>
           <li><b>What is saved.</b> Your settings, text transcripts and weekly active time, all on your Mac. Turn transcripts off in <b>Settings → Usage &amp; privacy</b>.</li>
         </ul>
         <p>These checks are a safety net, not a guarantee. Watch what it does, especially at first.</p>
@@ -669,8 +669,9 @@ cargo test --release live_gemini -- --ignored --nocapture   # needs a Gemini key
         <h3>Is the phone link safe?</h3>
         <p>
           By default the page is served only on your Mac’s loopback address and reached through your own
-          Tailscale network with a secret link: no port is opened to the internet and there is no
-          relay server in between. One phone at a time, and you can make a new link in Settings.
+          Tailscale network: no port is opened to the internet and there is no relay server in
+          between. It opens for a phone signed in to your own Tailscale account, and otherwise only
+          with a secret key link; Settings can require both. One phone at a time.
         </p>
         <h3>What is the decision model?</h3>
         <p>

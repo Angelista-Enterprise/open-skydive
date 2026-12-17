@@ -24,7 +24,21 @@ It is one web page and needs no app: add it to your Home Screen and it opens lik
    This makes the page reachable at `https://<your-mac>.<tailnet>.ts.net`, for your own devices only. It stays on across restarts.
 4. **Scan the QR code in Settings › Phone** with the phone's camera, then **Share › Add to Home Screen** in Safari.
 
-The link contains a secret. Anyone who has the link and is on your tailnet can see your screen and click on it, so keep it to yourself. **New link** in Settings makes a fresh secret, and the old link stops working.
+### Who can open it
+
+Settings › Phone › *Who can open it* has three choices:
+
+| Choice | The link | Who gets in |
+|---|---|---|
+| **Tailscale sign-in** (default) | `https://<your-mac>.<tailnet>.ts.net/`, no key | A phone signed in to Tailscale with the **same account as the Mac**. Anyone else needs the key link (**Copy key link**). |
+| **Sign-in and key** | `…ts.net/?k=<key>` | The key link, always; and through Tailscale it must also be the Mac's own account. Someone else's account is turned away even with the key. |
+| **Key only** | `…ts.net/?k=<key>` | Anyone with the key link (how it worked before). |
+
+With sign-in, the QR code and the home-screen icon keep working with no key in them. A phone that isn't signed in, or uses a different account, gets a page that asks it to sign in to Tailscale and reload.
+
+How it knows: `tailscale serve` tells the app which Tailscale account each visitor is signed in to (the `Tailscale-User-Login` header) and removes any copy of that header a visitor sends. The app believes it only on connections from the Mac itself, which is where `serve` connects from, and compares it with the account `tailscale status` reports for this Mac. Devices with a tag, people you shared the Mac with, and Funnel visitors don't match, so they need the key.
+
+The key is a secret: anyone who has the key link and can reach the Mac can see your screen and click on it, so keep it to yourself. **New key** in Settings makes a fresh one, and links with the old key stop working.
 
 **Without Tailscale:** *Also on this Wi-Fi without Tailscale* serves the page on your local network as plain HTTP. The screen, chat and control work, but phones won't allow the microphone without HTTPS, so there are no calls. Anyone on the same Wi-Fi can read the traffic.
 
@@ -78,7 +92,7 @@ Tap 🔊 on the screen card. The Mac's sound (any app) is captured with ScreenCa
 
 - **Off by default.** Nothing listens until you turn the page on in Settings.
 - **Only on this Mac.** The page listens on `127.0.0.1`. `tailscale serve` passes it to devices signed in to your Tailscale account and to no one else; it is not on the public internet.
-- **A secret in the link.** A request without the right secret gets a 403 and is logged. **New link** revokes the old one.
+- **Your Tailscale account, or a secret key.** By default the page opens for a phone signed in to the Mac's own Tailscale account, and otherwise only with the secret key in the link (see [Who can open it](#who-can-open-it)). Anything else gets a 403 and is logged. **New key** revokes the old one.
 - **What travels:** screen pictures, your microphone and the agent's voice between the Mac and the phone, end-to-end encrypted by Tailscale. During a call, the microphone audio and screen frames also go to the realtime model's provider, as in any live call.
 - **Private mode** (Settings › Privacy) applies to the phone too: other apps' windows are blacked out.
 
@@ -90,7 +104,9 @@ To send tasks through a chat app instead of the page, turn on *Take tasks from m
 
 | You see | What to do |
 |---|---|
-| "Open the link from Open Skydive → Settings → Phone" (403) | The link's secret is wrong or old. Click **Save** in Settings, then scan the QR code again. |
+| "Sign in to Tailscale on this phone" | Open the Tailscale app on the phone, sign in with the Mac's account and turn it on, then tap **Reload**. Or use the key link (**Copy key link** in Settings). |
+| "This phone uses another Tailscale account" | Switch the Tailscale app on the phone to the Mac's account, or use the key link. |
+| "This link needs its key" | The key is missing, wrong or old. Click **Save** in Settings, then scan the QR code again. |
 | "Server can't be found" | The phone isn't on your tailnet: open Tailscale on the phone and turn it on. |
 | 502 Bad Gateway | The phone page is off in Settings, or Open Skydive isn't running. |
 | The link in Settings starts with `http://127.0.0.1` | Tailscale isn't answering. Start it; the link switches to the Tailscale one within 15 s. |
@@ -131,7 +147,7 @@ Two test aids help with displays:
 | `src/capture.rs` | The live feed, which follows the main display; the phone's sharp copy. |
 | `src/telegram.rs` | The Telegram bot. |
 
-The page and the Mac talk over one WebSocket (`/ws?k=<secret>`):
+The page and the Mac talk over one WebSocket (`/ws`, with `?k=<key>` when the link has one):
 
 - **To the phone:**
   - binary `01` + JPEG: a screen picture, at most 6 a second and only when the screen changed;
