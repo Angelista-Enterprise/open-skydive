@@ -374,6 +374,9 @@ fn parse_reflex(a: &Value) -> Result<ReflexSpec> {
 pub const MAX_NOTCHES: i32 = 50;
 /// Roughly what a notch moves in a browser, for amounts given in pixels.
 const PX_PER_NOTCH: f64 = 40.0;
+/// Pixel amounts go at most this far in one call (about a screenful): the
+/// model sends 800-1500 "pixels" at a time and overshoots what it looks for.
+const MAX_PIXEL_NOTCHES: i32 = 12;
 
 /// A scroll amount in wheel notches. The tool asks for notches (3-10), but
 /// models sometimes send pixels: from a live call, dy -500 and -800 (500
@@ -381,7 +384,7 @@ const PX_PER_NOTCH: f64 = 40.0;
 /// amount is read as pixels, and capped either way.
 pub fn notches(v: f64) -> i32 {
     let n = if v.abs() > MAX_NOTCHES as f64 {
-        let n = (v / PX_PER_NOTCH).round();
+        let n = (v / PX_PER_NOTCH).round().clamp(-MAX_PIXEL_NOTCHES as f64, MAX_PIXEL_NOTCHES as f64);
         log::info!("scroll: {v} read as pixels: {n} notches");
         n
     } else {
@@ -534,11 +537,12 @@ mod tests {
         assert_eq!(notches(10.0), 10);
         assert_eq!(notches(50.0), 50);
         // From a live call: pixels, not notches.
-        assert_eq!(notches(-500.0), -13);
-        assert_eq!(notches(-800.0), -20);
-        assert_eq!(notches(-10000.0), -MAX_NOTCHES);
+        assert_eq!(notches(-500.0), -12);
+        assert_eq!(notches(-800.0), -12);
+        assert_eq!(notches(-200.0), -5);
+        assert_eq!(notches(-10000.0), -MAX_PIXEL_NOTCHES);
         let p = parse(&call("scroll", json!({"x": 500, "y": 500, "dy": -800}))).unwrap();
-        assert!(matches!(p.action, Action::Scroll { dy: -20, .. }), "{:?}", p.action);
+        assert!(matches!(p.action, Action::Scroll { dy: -12, .. }), "{:?}", p.action);
     }
 
     fn call(name: &str, args: Value) -> ToolCall {

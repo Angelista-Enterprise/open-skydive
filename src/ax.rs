@@ -349,6 +349,12 @@ pub fn uncovered(named: Vec<Element>, on_top: impl Fn(&Element) -> bool) -> Vec<
     if top.is_empty() { named } else { top }
 }
 
+/// Whether `e`'s label has every word of `target` ("APPLY FOR THIS ROLE"
+/// for "Apply"), not just some of them.
+pub fn names_all(e: &Element, target: &str) -> bool {
+    label_score(&e.role, &e.label, &target_words(target)) > 1
+}
+
 /// Whether `label` itself carries the ordinal word in `target` ("Last name
 /// (optional)" for "Last name"): then that control is meant, not a position.
 pub fn label_says_ordinal(label: &str, target: &str) -> bool {
@@ -437,6 +443,7 @@ pub use mac::{
     board_labels, controls_near, element_at, focused, labelled_near, named_on_screen, on_top, press, screen_key, trusted,
     web_area,
 };
+
 
 /// Two named things on screen to check the model's aim against: short,
 /// unique labels, on the display, not the target itself; the nearest to
@@ -561,7 +568,7 @@ pub fn on_top(_: &Element) -> bool {
     true
 }
 #[cfg(not(target_os = "macos"))]
-pub fn named_on_screen() -> Vec<Element> {
+pub fn named_on_screen(_: Option<(f64, f64)>) -> Vec<Element> {
     Vec::new()
 }
 #[cfg(not(target_os = "macos"))]
@@ -569,7 +576,7 @@ pub fn board_labels() -> Vec<Element> {
     Vec::new()
 }
 #[cfg(not(target_os = "macos"))]
-pub fn screen_key() -> Option<String> {
+pub fn screen_key(_: Option<(f64, f64)>) -> Option<String> {
     None
 }
 #[cfg(not(target_os = "macos"))]
@@ -907,13 +914,13 @@ mod mac {
     }
 
     /// Labelled texts and controls in the front window (for aim checks).
-    pub fn named_on_screen() -> Vec<Element> {
-        scan(300, |_| true)
+    pub fn named_on_screen(at: Option<(f64, f64)>) -> Vec<Element> {
+        scan(window_at(at), 300, |_| true)
     }
 
     /// One-character texts (a-h, 1-8): a board's edge labels, if any.
     pub fn board_labels() -> Vec<Element> {
-        scan(120, |l| {
+        scan(front_window(), 120, |l| {
             let mut c = l.chars();
             c.next().is_some_and(|c| "abcdefgh12345678".contains(c.to_ascii_lowercase())) && c.next().is_none()
         })
@@ -921,8 +928,8 @@ mod mac {
 
     /// Labelled controls and texts in the front window whose label passes
     /// `keep`, at most `cap` of them, within 400 ms.
-    fn scan(cap: usize, keep: impl Fn(&str) -> bool) -> Vec<Element> {
-        let Some(win) = front_window() else { return Vec::new() };
+    fn scan(win: Option<Owned>, cap: usize, keep: impl Fn(&str) -> bool) -> Vec<Element> {
+        let Some(win) = win else { return Vec::new() };
         let deadline = Instant::now() + Duration::from_millis(400);
         let mut out = Vec::new();
         let mut stack = vec![retained(win.0)];
@@ -949,7 +956,26 @@ mod mac {
 
     /// Which screen this is: the front app and its window's title. The
     /// model's aim, once checked, holds until this changes.
-    pub fn screen_key() -> Option<String> {
+    /// The window under `at` (screen points), or the front app's.
+    fn window_at(at: Option<(f64, f64)>) -> Option<Owned> {
+        if let Some(p) = at
+            && let Some(w) = hit(p.0, p.1).and_then(|h| attr(h.0, "AXWindow").or_else(|| attr(h.0, "AXTopLevelUIElement")))
+        {
+            return Some(w);
+        }
+        front_window()
+    }
+
+    /// "App | window title" of the window under `at` (a click's point), else
+    /// the front app's: what was in front (VS Code) is not always what is
+    /// being clicked (Chrome beside it).
+    pub fn screen_key(at: Option<(f64, f64)>) -> Option<String> {
+        if let Some(w) = at.and_then(|p| window_at(Some(p))) {
+            let app = attr(w.0, "AXParent");
+            let name = app.and_then(|a| attr_string(a.0, "AXTitle")).unwrap_or_default();
+            let title = attr_string(w.0, "AXTitle").unwrap_or_default();
+            return Some(format!("{name} | {title}"));
+        }
         let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
         let app = attr(sys.0, "AXFocusedApplication")?;
         let name = attr_string(app.0, "AXTitle").unwrap_or_default();
@@ -1088,6 +1114,9 @@ mod tests {
 
     #[test]
     fn controls_under_a_dialog_give_way() {
+        let apply = Element { role: "AXButton".into(), label: "APPLY FOR THIS ROLE".into(), frame: (0.0, 0.0, 9.0, 9.0) };
+        assert!(names_all(&apply, "Apply"));
+        assert!(!names_all(&apply, "Apply now please"));
         let el = |y: f64| Element { role: "AXButton".into(), label: "Send".into(), frame: (100.0, y, 60.0, 20.0) };
         let (behind, dialog) = (el(100.0), el(300.0));
         let kept = uncovered(vec![behind.clone(), dialog.clone()], |e| e.frame.1 == 300.0);

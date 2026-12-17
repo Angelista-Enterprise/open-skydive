@@ -154,6 +154,7 @@ impl Agent {
         let mut last_error: Option<String> = None;
         let mut stuck = StuckClicks::default();
         let mut reclick = Reclick::default();
+        let mut scrolls = ScrollRun::default();
         let mut aim = AimCheck::default();
         let mut glide = Glide::default();
         // An action in the model's current batch opened a new window or
@@ -468,6 +469,11 @@ impl Agent {
                                     | crate::tools::Action::QuitApp { .. }
                             )
                         );
+                        if let Some(output) = scrolls.check(&call.name, Instant::now()) {
+                            log::info!("live: held a scroll: {} in a row", ScrollRun::MAX + 1);
+                            let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
+                            continue 'session;
+                        }
                         // The same click right after one that worked would undo
                         // a toggle (lichess's game buttons, play/pause).
                         if let Some(p) = click_at {
@@ -860,6 +866,36 @@ fn glide_step(dx: i32, dy: i32) -> (i32, i32) {
     if dx == 0 && dy == 0 { (0, -3) } else { (dx, dy) }
 }
 
+/// Scrolls in a row without anything else: the third within a few seconds
+/// is held so the model looks first (live call 00:25: 20 scrolls of up to
+/// 38 notches in a minute, down and up, past what it was looking for).
+#[derive(Default)]
+struct ScrollRun(Vec<Instant>);
+
+impl ScrollRun {
+    const WINDOW: Duration = Duration::from_secs(8);
+    const MAX: usize = 3;
+
+    fn check(&mut self, tool: &str, now: Instant) -> Option<String> {
+        if tool != "scroll" {
+            self.0.clear();
+            return None;
+        }
+        self.0.retain(|t| now.duration_since(*t) < Self::WINDOW);
+        if self.0.len() >= Self::MAX {
+            self.0.clear();
+            return Some(
+                "held: you scrolled several times in a row without looking. Look at the newest frame first. \
+                 If you are looking for something with a label, call find with that label: it searches the \
+                 whole page, not just what is on screen."
+                    .into(),
+            );
+        }
+        self.0.push(now);
+        None
+    }
+}
+
 #[derive(Default)]
 struct Reclick(Option<(String, (f64, f64), Instant)>);
 
@@ -1064,11 +1100,12 @@ impl super::Agent {
         if !crate::ax::trusted() {
             return None;
         }
-        let key = crate::ax::screen_key()?;
+        let (sx, sy) = self.to_screen(p.0, p.1);
+        let at = Some((sx as f64, sy as f64));
+        let key = crate::ax::screen_key(at)?;
         if checked == Some(key.as_str()) {
             return None;
         }
-        let (sx, sy) = self.to_screen(p.0, p.1);
         if !matches!(self.check_click((sx, sy), Some(target)), crate::ax::Check::Unknown) {
             return None;
         }
@@ -1077,7 +1114,7 @@ impl super::Agent {
             return None;
         }
         let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
-        let found = crate::ax::named_on_screen();
+        let found = crate::ax::named_on_screen(at);
         let marks = crate::ax::pick_landmarks(&found, (sx as f64, sy as f64), target, (w as f64, h as f64))
             .into_iter()
             .map(|e| {
@@ -1516,6 +1553,25 @@ mod tests {
         assert!(specs.iter().any(|s| s.name == "think"));
         assert!(system.contains("call think first instead of guessing"));
         assert!(system.contains("ADVISOR"));
+    }
+
+    #[test]
+    fn a_fourth_scroll_in_a_row_waits_for_a_look() {
+        use super::ScrollRun;
+        use std::time::{Duration, Instant};
+        let mut run = ScrollRun::default();
+        let t = Instant::now();
+        assert!(run.check("scroll", t).is_none());
+        assert!(run.check("scroll", t + Duration::from_secs(1)).is_none());
+        assert!(run.check("scroll", t + Duration::from_secs(2)).is_none());
+        assert!(run.check("scroll", t + Duration::from_secs(3)).is_some());
+        // Anything else in between starts over; so does a pause.
+        assert!(run.check("scroll", t + Duration::from_secs(4)).is_none());
+        assert!(run.check("find", t + Duration::from_secs(5)).is_none());
+        for i in 6..9 {
+            assert!(run.check("scroll", t + Duration::from_secs(i)).is_none());
+        }
+        assert!(run.check("scroll", t + Duration::from_secs(30)).is_none());
     }
 
     #[test]
