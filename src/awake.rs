@@ -149,7 +149,10 @@ pub fn start(shared: Arc<Shared>) {
             let mut hold = Hold(None);
             let mut idle_since: Option<Instant> = None;
             loop {
-                let working = shared.running.load(Ordering::Relaxed) || shared.live.load(Ordering::Relaxed);
+                // A phone watching the screen counts as work: the Mac mustn't sleep under it.
+                let working = shared.running.load(Ordering::Relaxed)
+                    || shared.live.load(Ordering::Relaxed)
+                    || crate::phone::connected();
                 let now = Instant::now();
                 if working {
                     idle_since = None;

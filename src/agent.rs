@@ -2272,7 +2272,7 @@ impl Agent {
             }
             // A task from the phone waits for an answer there: the phone
             // may not be looked at within the countdown.
-            if review.remaining().is_zero() && !(secs > 0.0 && crate::telegram::hold_reviews()) {
+            if review.remaining().is_zero() && !(secs > 0.0 && (crate::telegram::hold_reviews() || crate::phone::hold_reviews())) {
                 return ReviewOutcome::Approved;
             }
             match self.rx.recv_timeout(Duration::from_millis(30)) {

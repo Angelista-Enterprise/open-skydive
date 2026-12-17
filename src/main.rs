@@ -25,6 +25,7 @@ mod links;
 mod llm;
 mod mcp;
 mod page;
+mod phone;
 mod realtime;
 mod redact;
 mod reflex;
@@ -298,6 +299,7 @@ fn main() -> anyhow::Result<()> {
     let agent = agent::spawn(shared.clone(), feed.clone(), usage.clone());
     bridge::start(shared.clone(), agent.clone());
     telegram::start(shared.clone(), agent.clone(), feed.clone());
+    phone::start(shared.clone(), agent.clone(), feed.clone());
     if let Some(t) = task {
         let _ = agent.send(agent::AgentCmd::Message(t));
     }

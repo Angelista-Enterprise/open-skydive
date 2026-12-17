@@ -54,6 +54,8 @@ pub struct SettingsPage {
     /// the result of the last switch (runs off the UI thread: macOS asks
     /// for a password).
     lid: Arc<parking_lot::Mutex<LidState>>,
+    /// This Mac's Tailscale name, for the phone link (read when Settings opens).
+    tailnet: Option<String>,
 }
 
 #[derive(Default)]
@@ -113,6 +115,7 @@ impl SettingsPage {
             jev_key: String::new(),
             jev_test: Default::default(),
             lid: Arc::new(parking_lot::Mutex::new(LidState { on: Some(crate::awake::lid_mode()), ..Default::default() })),
+            tailnet: crate::phone::tailscale_name(),
         }
     }
 
@@ -657,6 +660,54 @@ impl SettingsPage {
     fn phone_section(&mut self, ui: &mut Ui, pal: &Palette) {
         use crate::telegram::Pairing;
         section(ui, pal, "Phone");
+        let p = &mut self.draft.phone;
+        let tailnet = self.tailnet.clone();
+        card(ui, pal, |ui| {
+            row(ui, pal, "", |ui| {
+                let resp = ui.checkbox(&mut p.enabled, "Show this Mac's screen on my phone, with a live call").on_hover_text(
+                    "A page for your phone: the screen live, a call with the agent through the phone's \
+                     microphone and speaker, a chat box, and taps that click on the Mac.",
+                );
+                if resp.changed() && p.enabled && p.token.is_none() {
+                    p.token = Some(crate::phone::new_token());
+                }
+            });
+            if p.enabled {
+                let token = p.token.clone().unwrap_or_default();
+                let link = match &tailnet {
+                    Some(name) => format!("https://{name}/?k={token}"),
+                    None => format!("http://127.0.0.1:{}/?k={token}", p.port),
+                };
+                row(ui, pal, "Phone link", |ui| {
+                    ui.label(RichText::new(&link).monospace().size(12.0).color(pal.text));
+                    if pill(ui, pal, "Copy", false).clicked() {
+                        ui.ctx().copy_text(link.clone());
+                    }
+                });
+                row(ui, pal, "", |ui| {
+                    let how = match &tailnet {
+                        Some(_) => format!(
+                            "Once, in Terminal: tailscale serve --bg {}  ·  then open the link on your phone (Tailscale on, same account). Keep it secret: it opens your screen.",
+                            p.port
+                        ),
+                        None => "Install Tailscale on this Mac and your phone (same account), reopen Settings, \
+                                 and the link becomes one your phone can open from anywhere."
+                            .to_string(),
+                    };
+                    ui.label(RichText::new(how).size(12.0).color(pal.faint));
+                });
+                row(ui, pal, "", |ui| {
+                    ui.checkbox(&mut p.on_network, "Also on this Wi-Fi without Tailscale (screen only, unencrypted)");
+                    if pill(ui, pal, "New link", false).on_hover_text("The old link stops working").clicked() {
+                        p.token = Some(crate::phone::new_token());
+                    }
+                });
+                row(ui, pal, "Status", |ui| {
+                    ui.label(RichText::new(crate::phone::status()).size(13.0).color(pal.muted));
+                });
+            }
+        });
+        section(ui, pal, "Phone: Telegram");
         let t = &mut self.draft.telegram;
         card(ui, pal, |ui| {
             row(ui, pal, "", |ui| {

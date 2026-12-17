@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#0d1117">
+<title>Open Skydive</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#2a313c; --text:#e6edf3; --muted:#8b949e; --blue:#4c8dff; --green:#2fbf71; --red:#f0524f; --amber:#e3a52b; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:15px/1.4 -apple-system, system-ui, sans-serif; }
+  body { display:flex; flex-direction:column; padding-top:env(safe-area-inset-top); }
+  header { display:flex; align-items:center; gap:8px; padding:8px 12px; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--muted); flex:none; }
+  .dot.on { background:var(--green); } .dot.busy { background:var(--blue); } .dot.wait { background:var(--amber); }
+  #status { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--muted); font-size:14px; }
+  button { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:18px; padding:7px 14px; }
+  button:active { opacity:.7; }
+  button.on { background:var(--blue); border-color:var(--blue); }
+  #screenWrap { position:relative; background:#000; flex:none; touch-action:pan-x pan-y pinch-zoom; }
+  #screen { display:block; width:100%; height:auto; min-height:120px; max-height:58vh; object-fit:contain; }
+  #screenWrap.control #screen { outline:2px solid var(--blue); outline-offset:-2px; }
+  #empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--muted); font-size:14px; text-align:center; padding:20px; }
+  #review { display:none; margin:8px 12px 0; padding:10px 12px; border:1px solid var(--amber); border-radius:12px; background:#2a2210; }
+  #review b { display:block; margin-bottom:2px; } #review small { color:var(--muted); }
+  #review .row { display:flex; gap:8px; margin-top:8px; } #review .row button { flex:1; }
+  #approve { background:var(--green); border-color:var(--green); } #cancel { background:var(--red); border-color:var(--red); }
+  #feed { flex:1; overflow-y:auto; padding:8px 12px; display:flex; flex-direction:column; gap:6px; }
+  .m { max-width:88%; padding:7px 11px; border-radius:14px; background:var(--panel); white-space:pre-wrap; word-wrap:break-word; }
+  .m.user { align-self:flex-end; background:var(--blue); }
+  .m.thought, .m.action, .m.system { background:none; padding:0 4px; color:var(--muted); font-size:13px; }
+  .m.error { color:var(--red); background:none; padding:0 4px; font-size:13px; }
+  #note { display:none; margin:0 12px 6px; color:var(--amber); font-size:13px; }
+  footer { display:flex; gap:8px; align-items:center; padding:8px 12px calc(8px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); }
+  #text { flex:1; min-width:0; font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:18px; padding:8px 14px; }
+  #call { background:var(--green); border-color:var(--green); min-width:64px; }
+  #call.live { background:var(--red); border-color:var(--red); }
+  #keys { display:none; gap:6px; padding:0 12px 6px; overflow-x:auto; }
+  #keys.show { display:flex; } #keys button { padding:5px 10px; font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="dot"></span>
+  <span id="status">Connecting…</span>
+  <button id="control" title="Taps on the screen click on the Mac">Control</button>
+  <button id="stop">Stop</button>
+</header>
+<div id="screenWrap"><img id="screen" alt=""><div id="empty">Waiting for the screen…</div></div>
+<div id="review"><b id="rwhat"></b><small id="rwhy"></small>
+  <div class="row"><button id="approve">Approve</button><button id="cancel">Cancel</button></div></div>
+<div id="feed"></div>
+<div id="note"></div>
+<div id="keys">
+  <button data-k="enter">Enter</button><button data-k="backspace">⌫</button><button data-k="tab">Tab</button>
+  <button data-k="escape">Esc</button><button data-k="cmd+a">⌘A</button><button data-k="cmd+c">⌘C</button>
+  <button data-k="cmd+v">⌘V</button><button data-sc="5">Scroll ↑</button><button data-sc="-5">Scroll ↓</button>
+</div>
+<footer>
+  <input id="text" placeholder="Ask for a task" autocomplete="off" enterkeyhint="send">
+  <button id="call">Call</button>
+</footer>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const q = location.search;
+let ws, control = false, inCall = false, lastUrl = null;
+
+function send(o) { if (ws && ws.readyState === 1) ws.send(typeof o === "string" ? o : JSON.stringify(o)); }
+function note(t) { const n = $("note"); n.textContent = t; n.style.display = t ? "block" : "none"; clearTimeout(note.t); if (t) note.t = setTimeout(() => note(""), 5000); }
+
+function connect() {
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws" + q);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => { $("status").textContent = "Connected"; };
+  ws.onclose = () => { $("dot").className = "dot"; $("status").textContent = "Reconnecting…"; if (inCall) endCall(false); setTimeout(connect, 1500); };
+  ws.onmessage = ev => {
+    if (typeof ev.data === "string") return onText(JSON.parse(ev.data));
+    const b = new Uint8Array(ev.data);
+    if (b[0] === 1) showFrame(ev.data);
+    else if (b[0] === 2) playVoice(ev.data);
+  };
+}
+
+function showFrame(buf) {
+  const url = URL.createObjectURL(new Blob([new Uint8Array(buf, 1)], { type: "image/jpeg" }));
+  const img = $("screen");
+  img.onload = () => { if (lastUrl) URL.revokeObjectURL(lastUrl); lastUrl = url; };
+  img.src = url;
+  $("empty").style.display = "none";
+}
+
+let shown = "";
+function onText(m) {
+  if (m.t === "note") return note(m.text);
+  if (m.t === "flush") return flushVoice();
+  if (m.t !== "state") return;
+  $("status").textContent = m.status;
+  $("dot").className = "dot " + (m.review ? "wait" : m.working ? "busy" : "on");
+  const r = $("review");
+  if (m.review) { $("rwhat").textContent = m.review.what; $("rwhy").textContent = m.review.why; r.style.display = "block"; }
+  else r.style.display = "none";
+  if (inCall && !m.phone_call && !m.live) endCall(false);
+  const key = JSON.stringify(m.feed);
+  if (key !== shown) {
+    shown = key;
+    const f = $("feed"), atEnd = f.scrollTop + f.clientHeight >= f.scrollHeight - 30;
+    f.replaceChildren(...m.feed.map(i => { const d = document.createElement("div"); d.className = "m " + i.k; d.textContent = i.x; return d; }));
+    if (atEnd) f.scrollTop = f.scrollHeight;
+  }
+}
+
+// Taps click on the Mac only in Control mode, so scrolling the page or
+// zooming the picture never clicks by accident.
+$("control").onclick = () => {
+  control = !control;
+  $("control").classList.toggle("on", control);
+  $("screenWrap").classList.toggle("control", control);
+  $("keys").classList.toggle("show", control);
+  $("text").placeholder = control ? "Type on the Mac" : "Ask for a task";
+};
+$("screen").addEventListener("click", e => {
+  if (!control) return;
+  const r = e.target.getBoundingClientRect(), img = e.target;
+  // The picture is letterboxed inside the element (object-fit: contain).
+  const s = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
+  const w = img.naturalWidth * s, h = img.naturalHeight * s;
+  const x = (e.clientX - r.left - (r.width - w) / 2) / w, y = (e.clientY - r.top - (r.height - h) / 2) / h;
+  if (x >= 0 && x <= 1 && y >= 0 && y <= 1) send({ t: "tap", x, y });
+});
+document.querySelectorAll("#keys button").forEach(b => b.onclick = () => {
+  if (b.dataset.k) send({ t: "key", text: b.dataset.k }); else send({ t: "scroll", dy: -Number(b.dataset.sc) });
+});
+$("stop").onclick = () => send({ t: "stop" });
+$("approve").onclick = () => send({ t: "approve" });
+$("cancel").onclick = () => send({ t: "cancel" });
+$("text").addEventListener("keydown", e => {
+  if (e.key !== "Enter") return;
+  const t = e.target.value.trim();
+  if (!t) return;
+  send(control ? { t: "type", text: t } : { t: "task", text: t });
+  e.target.value = "";
+});
+
+// ---- The call: the phone is the microphone and the speaker ----
+let ctx, micStream, micNode, playAt = 0, playing = [], wake = null;
+
+async function startCall() {
+  if (!window.isSecureContext || !navigator.mediaDevices) {
+    return note("The call needs the HTTPS link (Tailscale): phones only share the microphone over HTTPS.");
+  }
+  try {
+    ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.resume();
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+  } catch (e) { return note("Microphone: " + e.message); }
+  const src = ctx.createMediaStreamSource(micStream);
+  micNode = ctx.createScriptProcessor(2048, 1, 1);
+  const ratio = ctx.sampleRate / 16000;
+  micNode.onaudioprocess = e => {
+    const inp = e.inputBuffer.getChannelData(0), n = Math.floor(inp.length / ratio);
+    const out = new Uint8Array(1 + n * 2), dv = new DataView(out.buffer);
+    out[0] = 2;
+    for (let i = 0; i < n; i++) { const s = Math.max(-1, Math.min(1, inp[Math.floor(i * ratio)])); dv.setInt16(1 + i * 2, s * 32767, true); }
+    send(out);
+  };
+  src.connect(micNode); micNode.connect(ctx.destination);
+  inCall = true;
+  $("call").classList.add("live"); $("call").textContent = "End";
+  try { wake = await navigator.wakeLock?.request("screen"); } catch (_) {}
+  send({ t: "call", on: true });
+}
+
+function endCall(tell) {
+  if (tell) send({ t: "call", on: false });
+  inCall = false;
+  flushVoice();
+  if (micNode) { micNode.disconnect(); micNode.onaudioprocess = null; micNode = null; }
+  if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+  if (wake) { wake.release().catch(() => {}); wake = null; }
+  $("call").classList.remove("live"); $("call").textContent = "Call";
+}
+
+function playVoice(buf) {
+  if (!ctx) return;
+  const rate = new DataView(buf).getUint32(1, true);
+  const pcm = new Int16Array(buf.slice(5));
+  const ab = ctx.createBuffer(1, pcm.length, rate), ch = ab.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+  const s = ctx.createBufferSource();
+  s.buffer = ab; s.connect(ctx.destination);
+  const now = ctx.currentTime;
+  if (playAt < now + 0.03) playAt = now + 0.06;
+  s.start(playAt); playAt += ab.duration;
+  playing.push(s);
+  s.onended = () => { playing = playing.filter(x => x !== s); };
+}
+
+function flushVoice() {
+  playing.forEach(s => { try { s.stop(); } catch (_) {} });
+  playing = []; playAt = 0;
+}
+
+$("call").onclick = () => inCall ? endCall(true) : startCall();
+connect();
+</script>
+</body>
+</html>
