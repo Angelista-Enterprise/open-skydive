@@ -360,6 +360,8 @@ fn session(mut ws: WebSocket<TcpStream>, shared: &Shared, agent: &Sender<AgentCm
     // The Mac's sound has its own lane: music filling up can't hold back the voice.
     let (sound_tx, sound_rx) = crossbeam_channel::bounded::<Vec<u8>>(48);
     SOUND_WANTED.store(false, SeqCst);
+    // You zoom in on a phone to read: send it a sharper picture than the model's.
+    feed.want_sharp(true);
     #[cfg(target_os = "macos")]
     let mut sound: Option<crate::macsound::MacSound> = None;
     let mut sound_failed = false;
@@ -434,15 +436,20 @@ fn session(mut ws: WebSocket<TcpStream>, shared: &Shared, agent: &Sender<AgentCm
             };
             failed |= ws.send(msg).is_err();
         }
-        if let Some(f) = feed.latest()
-            && last_frame != Some(f.captured)
+        // The sharp copy when there is one (private mode has none), else the model's frame.
+        let newest = feed
+            .latest_sharp()
+            .map(|s| (s.jpeg, s.captured))
+            .or_else(|| feed.latest().map(|f| (f.jpeg, f.captured)));
+        if let Some((jpeg, captured)) = newest
+            && last_frame != Some(captured)
             && sent_frame_at.elapsed() >= gap
         {
-            let mut b = Vec::with_capacity(f.jpeg.len() + 1);
+            let mut b = Vec::with_capacity(jpeg.len() + 1);
             b.push(1);
-            b.extend_from_slice(&f.jpeg);
+            b.extend_from_slice(&jpeg);
             failed |= ws.send(Message::binary(b)).is_err();
-            last_frame = Some(f.captured);
+            last_frame = Some(captured);
             sent_frame_at = Instant::now();
         }
         // The call or the task ended.
@@ -483,6 +490,7 @@ fn session(mut ws: WebSocket<TcpStream>, shared: &Shared, agent: &Sender<AgentCm
     };
     log::info!("phone: {end}");
     if SESSION.load(SeqCst) == id {
+        feed.want_sharp(false);
         *AUDIO.lock() = None;
         CONNECTED.store(false, SeqCst);
         PHONE_TASK.store(false, SeqCst);

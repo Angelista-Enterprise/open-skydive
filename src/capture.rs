@@ -76,7 +76,23 @@ pub struct LiveFeed {
     new_frame: Condvar,
     wake: Condvar,
     wake_lock: Mutex<()>,
+    /// A sharper copy of the newest frame for the phone, whose user zooms in
+    /// to read: made only while `sharp_wanted` is on.
+    sharp: Mutex<Option<Sharp>>,
+    sharp_wanted: AtomicBool,
 }
+
+/// A sharper copy of a frame (see `LiveFeed::sharp`).
+#[derive(Clone)]
+pub struct Sharp {
+    pub jpeg: Arc<Vec<u8>>,
+    pub captured: Instant,
+}
+
+/// The phone's copy: wide enough to read 11 pt text once zoomed in.
+const SHARP_WIDTH: u32 = 1920;
+const SHARP_QUALITY: u8 = 78;
+
 
 impl LiveFeed {
     /// Whether this process may record the screen. On macOS a process without
@@ -118,6 +134,8 @@ impl LiveFeed {
             new_frame: Condvar::new(),
             wake: Condvar::new(),
             wake_lock: Mutex::new(()),
+            sharp: Mutex::new(None),
+            sharp_wanted: AtomicBool::new(false),
         });
         let f = feed.clone();
         std::thread::Builder::new()
@@ -196,6 +214,19 @@ impl LiveFeed {
     }
 
     /// The newest frame, if any.
+    /// Make (or stop making) the sharper copy for the phone.
+    pub fn want_sharp(&self, on: bool) {
+        self.sharp_wanted.store(on, Ordering::SeqCst);
+        if !on {
+            *self.sharp.lock() = None;
+        }
+    }
+
+    /// The sharper copy of the newest frame, if one is being made.
+    pub fn latest_sharp(&self) -> Option<Sharp> {
+        self.sharp.lock().clone()
+    }
+
     pub fn latest(&self) -> Option<Frame> {
         self.buffers.lock().recent.back().cloned()
     }
@@ -441,6 +472,13 @@ impl LiveFeed {
             };
             (w.max(320), c.capture.jpeg_quality.clamp(20, 95))
         };
+        // The phone's sharp copy (never in private mode: masking works on the small frame).
+        // New frames come only when the screen changes (at most 10 a second),
+        // so each one is encoded: the phone never shows a stale sharp copy.
+        if !private && self.sharp_wanted.load(Ordering::SeqCst) {
+            let f = encode_frame(&img, SHARP_WIDTH, SHARP_QUALITY);
+            *self.sharp.lock() = Some(Sharp { jpeg: f.jpeg, captured: f.captured });
+        }
         let frame = if private {
             // Shrink first: masking a 1280-wide frame is a fifth of the work.
             let mut small = if img.width() > width {
@@ -824,6 +862,8 @@ mod tests {
             new_frame: Condvar::new(),
             wake: Condvar::new(),
             wake_lock: Mutex::new(()),
+            sharp: Mutex::new(None),
+            sharp_wanted: AtomicBool::new(false),
         })
     }
 
