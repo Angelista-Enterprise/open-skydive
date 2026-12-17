@@ -18,8 +18,79 @@ mod mac {
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2_foundation::{NSArray, NSSize, NSString};
 
+    type Config = *mut std::ffi::c_void;
+
     #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {}
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGGetOnlineDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+        fn CGDisplayIsBuiltin(d: u32) -> bool;
+        fn CGDisplayIsActive(d: u32) -> bool;
+        fn CGDisplayIsAsleep(d: u32) -> bool;
+        fn CGDisplayMirrorsDisplay(d: u32) -> u32;
+        fn CGDisplayPixelsWide(d: u32) -> usize;
+        fn CGBeginDisplayConfiguration(config: *mut Config) -> i32;
+        fn CGConfigureDisplayMirrorOfDisplay(config: Config, d: u32, master: u32) -> i32;
+        fn CGCompleteDisplayConfiguration(config: Config, option: u32) -> i32;
+        fn CGCancelDisplayConfiguration(config: Config) -> i32;
+    }
+
+    /// Undone by macOS when the app quits, even if it crashes: the built-in
+    /// screen never stays stuck mirroring a display that no longer exists.
+    const FOR_APP_ONLY: u32 = 0;
+
+    fn online() -> Vec<u32> {
+        let mut ids = [0u32; 16];
+        let mut n = 0u32;
+        if unsafe { CGGetOnlineDisplayList(16, ids.as_mut_ptr(), &mut n) } != 0 {
+            return Vec::new();
+        }
+        ids[..n as usize].to_vec()
+    }
+
+    /// One line on every display, for the log: which is main, built in,
+    /// active, asleep, and what each mirrors.
+    pub fn report() -> String {
+        let main = unsafe { CGMainDisplayID() };
+        let list: Vec<String> = online()
+            .into_iter()
+            .map(|d| unsafe {
+                let mut f = format!("{d}:{}px", CGDisplayPixelsWide(d));
+                if d == main { f += ",main" }
+                if CGDisplayIsBuiltin(d) { f += ",builtin" }
+                if !CGDisplayIsActive(d) { f += ",inactive" }
+                if CGDisplayIsAsleep(d) { f += ",asleep" }
+                let m = CGDisplayMirrorsDisplay(d);
+                if m != 0 { f += &format!(",mirrors {m}") }
+                f
+            })
+            .collect();
+        format!("displays [{}]", list.join(" "))
+    }
+
+    /// Make every built-in screen mirror `master` (or stop mirroring, with 0).
+    fn mirror_builtin(master: u32) -> anyhow::Result<()> {
+        unsafe {
+            let mut cfg: Config = std::ptr::null_mut();
+            if CGBeginDisplayConfiguration(&mut cfg) != 0 {
+                anyhow::bail!("couldn't start a display change");
+            }
+            for d in online() {
+                if CGDisplayIsBuiltin(d) && d != master {
+                    let e = CGConfigureDisplayMirrorOfDisplay(cfg, d, master);
+                    if e != 0 {
+                        CGCancelDisplayConfiguration(cfg);
+                        anyhow::bail!("macOS refused to mirror display {d} (error {e})");
+                    }
+                }
+            }
+            let e = CGCompleteDisplayConfiguration(cfg, FOR_APP_ONLY);
+            if e != 0 {
+                anyhow::bail!("macOS refused the display change (error {e})");
+            }
+        }
+        Ok(())
+    }
 
     unsafe extern "C" {
         fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut AnyObject;
@@ -29,6 +100,8 @@ mod mac {
     pub struct VirtualDisplay {
         _display: Retained<AnyObject>,
         pub id: u32,
+        /// The built-in screen mirrors this one (undone on drop).
+        leading: bool,
     }
 
     // Only kept alive and released; CoreGraphics does its work on its own queue.
@@ -82,20 +155,35 @@ mod mac {
                 }
                 let id: u32 = msg_send![&*display, displayID];
                 log::info!("vdisplay: made display {id} ({width}x{height} points)");
-                Ok(Self { _display: display, id })
+                Ok(Self { _display: display, id, leading: false })
             }
+        }
+    }
+
+    impl VirtualDisplay {
+        /// Put the whole desktop on this display: the built-in screen mirrors
+        /// it, so every window moves here at the same size, and this becomes
+        /// the main display. With the lid closed the built-in panel is dark
+        /// (or gone), so this is the screen that is drawn, captured and clicked.
+        pub fn take_over(&mut self) -> anyhow::Result<()> {
+            mirror_builtin(self.id)?;
+            self.leading = true;
+            Ok(())
         }
     }
 
     impl Drop for VirtualDisplay {
         fn drop(&mut self) {
+            if self.leading && let Err(e) = mirror_builtin(0) {
+                log::warn!("vdisplay: couldn't hand the desktop back: {e:#}");
+            }
             log::info!("vdisplay: removing display {}", self.id);
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::VirtualDisplay;
+pub use mac::{report, VirtualDisplay};
 
 #[cfg(test)]
 mod tests {
@@ -130,5 +218,36 @@ mod tests {
             }
         }
         assert!(gone, "removed again");
+    }
+
+    /// The lid-closed handover, with the lid open: the built-in screen
+    /// mirrors the virtual one, which becomes main and shows the desktop's
+    /// windows; then everything goes back. The screen flickers while it runs.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn takes_over_the_desktop_and_gives_it_back() {
+        use std::time::Duration;
+        let main_before = xcap::Monitor::all().unwrap().into_iter().find(|m| m.is_primary().unwrap_or(false)).unwrap().id().unwrap();
+        eprintln!("before: {}", super::report());
+        let sp = "/private/tmp/claude-501/s/544125623584/scratchpad";
+        crate::capture::LiveFeed::primary_monitor().unwrap().capture_image().unwrap().save(format!("{sp}/vd-before.png")).ok();
+        let mut vd = super::VirtualDisplay::new(1470, 956).expect("virtual display");
+        std::thread::sleep(Duration::from_secs(2));
+        vd.take_over().expect("take over");
+        std::thread::sleep(Duration::from_secs(3));
+        eprintln!("taken over: {}", super::report());
+        let main = crate::capture::LiveFeed::primary_monitor().unwrap();
+        eprintln!("capture would use display {}", main.id().unwrap());
+        main.capture_image().expect("captured").save(format!("{sp}/vd-takeover.png")).ok();
+        std::thread::sleep(Duration::from_secs(4));
+        main.capture_image().expect("captured").save(format!("{sp}/vd-takeover-later.png")).ok();
+        let id = vd.id;
+        drop(vd);
+        std::thread::sleep(Duration::from_secs(3));
+        eprintln!("after: {}", super::report());
+        assert_eq!(main.id().unwrap(), id, "the virtual display became the one captured");
+        let main_after = xcap::Monitor::all().unwrap().into_iter().find(|m| m.is_primary().unwrap_or(false)).unwrap().id().unwrap();
+        assert_eq!(main_after, main_before, "the built-in screen is main again");
     }
 }

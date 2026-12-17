@@ -74,6 +74,9 @@ OPTIONS:
     --display-probe [SECONDS]
                       Test aid: every 2 s, print the lid state, the displays and what a
                       screen capture returns (default 60 s); close the lid while it runs
+    --takeover-probe [DIR]
+                      Test aid (macOS): hand the desktop to a virtual display as a closed
+                      lid does, and back; saves what capture sees in DIR
     --ax-press <X> <Y>
                       Test aid: press the button or link at (X, Y) through Accessibility
                       (the pointer stays put)
@@ -241,6 +244,33 @@ fn main() -> anyhow::Result<()> {
                     println!("{}", awake::display_report());
                     std::thread::sleep(std::time::Duration::from_secs(2));
                 }
+                return Ok(());
+            }
+            #[cfg(target_os = "macos")]
+            "--takeover-probe" => {
+                // Test aid: the lid-closed handover with the lid open. Saves
+                // what capture sees before, on the virtual display, and after.
+                let dir = std::path::PathBuf::from(args.next().unwrap_or_else(|| ".".into()));
+                let shot = |name: &str| match capture::LiveFeed::primary_monitor().and_then(|m| Ok((m.id()?, m.capture_image()?))) {
+                    Ok((id, img)) => {
+                        let _ = img.save(dir.join(format!("{name}.png")));
+                        println!("{name}: display {id}, {}x{}", img.width(), img.height());
+                    }
+                    Err(e) => println!("{name}: {e:#}"),
+                };
+                let wait = |s| std::thread::sleep(std::time::Duration::from_secs(s));
+                println!("before: {}", vdisplay::report());
+                shot("probe-before");
+                let mut vd = vdisplay::VirtualDisplay::new(1470, 956)?;
+                wait(2);
+                vd.take_over()?;
+                wait(4);
+                println!("taken over: {}", vdisplay::report());
+                shot("probe-takeover");
+                drop(vd);
+                wait(3);
+                println!("after: {}", vdisplay::report());
+                shot("probe-after");
                 return Ok(());
             }
             "--mcp" => {

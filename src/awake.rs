@@ -171,7 +171,8 @@ impl Lid {
         if !closed {
             self.failed = false;
             if self.display.take().is_some() {
-                log::info!("awake: lid open, virtual display removed");
+                std::thread::sleep(Duration::from_secs(1));
+                log::info!("awake: lid open, desktop back on the built-in screen; {}", crate::vdisplay::report());
             }
             if self.size.is_none() {
                 self.size = crate::capture::LiveFeed::primary_monitor()
@@ -185,8 +186,15 @@ impl Lid {
         }
         let (w, h) = self.size.unwrap_or((1470, 956));
         match crate::vdisplay::VirtualDisplay::new(w, h) {
-            Ok(d) => {
-                log::info!("awake: lid closed, desktop moved to a virtual display");
+            Ok(mut d) => {
+                // Give macOS a moment to bring the new display up before handing it the desktop.
+                std::thread::sleep(Duration::from_millis(1500));
+                match d.take_over() {
+                    Ok(()) => log::info!("awake: lid closed, desktop moved to a virtual display"),
+                    Err(e) => log::warn!("awake: lid closed, but the desktop stayed on the dark screen: {e:#}"),
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                log::info!("awake: {}", crate::vdisplay::report());
                 self.display = Some(d);
             }
             Err(e) => {

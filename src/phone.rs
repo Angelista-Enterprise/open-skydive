@@ -588,6 +588,9 @@ fn command(v: &Value, shared: &Shared, agent: &Sender<AgentCmd>, feed: &LiveFeed
 mod tests {
     use super::*;
 
+    /// Tests that touch the call flags take turns: they are process-wide.
+    static CALL_FLAGS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     #[test]
     fn reads_the_request_head() {
         let r = parse_head("GET /ws?k=abc&x=1 HTTP/1.1\r\nHost: m\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").unwrap();
@@ -620,6 +623,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn serves_the_page_and_takes_a_task() {
+        let _turn = CALL_FLAGS.lock();
         let mut cfg = crate::config::Config::default();
         cfg.phone.token = Some("secret123".into());
         let shared = crate::shared::Shared::new(cfg);
@@ -717,6 +721,7 @@ mod tests {
 
     #[test]
     fn voice_stays_on_the_mac_without_a_phone_call() {
+        let _turn = CALL_FLAGS.lock();
         PHONE_CALL.store(false, SeqCst);
         assert!(!play(&[0, 1, 2], 24_000));
         assert!(!audio_playing());
