@@ -4,7 +4,7 @@
 
 <br>
 
-**An open-source, real-time computer-use agent for macOS, written in Rust.**<br>
+**An open-source skydive works from anywhere using tailwind and control, real-time computer-use agent for macOS, written in Rust.**<br>
 Talk or type. It sees your screen, clicks, types and talks back, and you can run it from your phone.
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
@@ -14,21 +14,8 @@ Talk or type. It sees your screen, clicks, types and talks back, and you can run
 
 [Website](https://rikinshah787.github.io/open-skydive/) · [Quick start](#quick-start) · [Phone](#new-your-mac-on-your-phone) · [Decision model](#recommended-the-decision-model-jev) · [Live calls](#live-calls) · [Models](#choose-a-model) · [Benchmarks](#benchmarks) · [Architecture](#under-the-hood) · [Docs](#documentation)
 
-<br>
-
-<img src="docs/demo.gif" alt="Open Skydive teaching where Add layer mask is, then clicking Export, typing in a team chat and waiting for review before sending" width="820">
-
-<sub>The real interface from <code>--demo</code>, shown over a mock desktop.</sub>
-
 </div>
 
-## What's different
-
-- **It isn't tied to your desk.** Watch your screen, call the agent, approve its steps and take over with taps, all from your phone, from anywhere, even with the lid closed. [↓](#new-your-mac-on-your-phone)
-- **Its clicks are checked, not guessed.** Every click names its target and macOS Accessibility confirms it before the mouse moves. A decision model settles the unsure ones in about 0.1 s. [↓](#recommended-the-decision-model-jev)
-- **You talk, it acts.** Full-duplex voice calls with Gemini Live or OpenAI Realtime, first audio in 0.6–0.7 s. [↓](#live-calls)
-- **Reflexes without a model.** A local engine reacts in 42 ms, for anything a model round trip is too slow for. [↓](#benchmarks)
-- **Any model, yours to run.** Fully local with Ollama, or any hosted model. Open source, MIT or Apache-2.0. [↓](#choose-a-model)
 
 ## New: your Mac on your phone
 
