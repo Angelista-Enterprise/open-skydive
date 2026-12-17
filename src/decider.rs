@@ -263,11 +263,20 @@ pub fn combine(a: &Answer, min_confidence: f64) -> Option<Decision> {
     {
         return Some(Decision::Found((l, t, r, b)));
     }
+    // "Click where it aimed" is no answer when the decider itself says the
+    // target isn't on screen (live call 00:26: visible 0.1, aim 0.88, two
+    // unconfirmed clicks).
+    if a.visible.is_some_and(|v| v < NOT_VISIBLE) {
+        return None;
+    }
     match &a.pick {
         Some((Pick::Aim, c)) if *c >= min_confidence => Some(Decision::Pick(Pick::Aim)),
         _ => None,
     }
 }
+
+/// Below this the decider thinks the target isn't on screen at all.
+pub const NOT_VISIBLE: f64 = 0.3;
 
 fn client(timeout: Duration) -> &'static reqwest::blocking::Client {
     static C: OnceLock<reqwest::blocking::Client> = OnceLock::new();
@@ -610,6 +619,16 @@ pub fn done_call(p: Option<f64>) -> DoneCall {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_blind_aim_when_the_target_is_not_seen() {
+        let a = Answer { pick: Some((Pick::Aim, 0.88)), visible: Some(0.1), found: None };
+        assert_eq!(combine(&a, 0.7), None);
+        let a = Answer { pick: Some((Pick::Aim, 0.88)), visible: Some(0.9), found: None };
+        assert_eq!(combine(&a, 0.7), Some(Decision::Pick(Pick::Aim)));
+        let a = Answer { pick: Some((Pick::Aim, 0.88)), visible: None, found: None };
+        assert_eq!(combine(&a, 0.7), Some(Decision::Pick(Pick::Aim)));
+    }
+
     use super::*;
 
     fn el(role: &str, label: &str, x: f64, y: f64, w: f64, h: f64) -> Element {
