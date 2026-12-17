@@ -160,7 +160,9 @@ struct Lid {
     #[cfg(target_os = "macos")]
     display: Option<crate::vdisplay::VirtualDisplay>,
     /// The built-in display's size in points, read while the lid is open.
+    #[cfg(target_os = "macos")]
     size: Option<(u32, u32)>,
+    #[cfg(target_os = "macos")]
     failed: bool,
 }
 

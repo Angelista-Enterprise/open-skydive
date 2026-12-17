@@ -84,6 +84,7 @@ enum Out {
 static SOUND_WANTED: AtomicBool = AtomicBool::new(false);
 
 /// The Mac's sound as a phone message: 3, the rate (u32 LE), then 16-bit samples.
+#[cfg(any(target_os = "macos", test))]
 fn sound_message(samples: &[f32], rate: u32) -> Vec<u8> {
     let mut b = Vec::with_capacity(5 + samples.len() * 2);
     b.push(3);
@@ -358,12 +359,14 @@ fn session(mut ws: WebSocket<TcpStream>, shared: &Shared, agent: &Sender<AgentCm
     let (tx, rx) = crossbeam_channel::bounded::<Out>(256);
     *AUDIO.lock() = Some(tx);
     // The Mac's sound has its own lane: music filling up can't hold back the voice.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let (sound_tx, sound_rx) = crossbeam_channel::bounded::<Vec<u8>>(48);
     SOUND_WANTED.store(false, SeqCst);
     // You zoom in on a phone to read: send it a sharper picture than the model's.
     feed.want_sharp(true);
     #[cfg(target_os = "macos")]
     let mut sound: Option<crate::macsound::MacSound> = None;
+    #[cfg(target_os = "macos")]
     let mut sound_failed = false;
     CONNECTED.store(true, SeqCst);
     set_status("Phone connected");
