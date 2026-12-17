@@ -197,6 +197,51 @@ pub fn find(app: &str, target: &str) -> Option<Element> {
     found
 }
 
+/// Ways the same page is written: with and without the trailing slash and
+/// "www.". A fragment-only difference is the same page too.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn same_page(url: &str) -> Vec<String> {
+    let base = url.split('#').next().unwrap_or(url).trim();
+    let mut out = Vec::new();
+    let mut add = |u: String| {
+        if !u.is_empty() && !out.contains(&u) {
+            out.push(u);
+        }
+    };
+    for u in [base.to_string(), base.replacen("://www.", "://", 1), base.replacen("://", "://www.", 1)] {
+        if u.contains("://www.www.") {
+            continue;
+        }
+        let bare = u.trim_end_matches('/').to_string();
+        add(bare.clone());
+        add(format!("{bare}/"));
+    }
+    out
+}
+
+/// Switch to a tab of `browser` already showing `url` instead of opening
+/// another one: a call that opens the same page again and again otherwise
+/// leaves dozens of tabs, and a browser with hundreds of tabs slows the
+/// whole Mac. False when there is none (or the browser can't say).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn show_open_tab(browser: &str, url: &str) -> bool {
+    let Some(fam) = family(browser) else { return false };
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return false;
+    }
+    match mac::show_tab(browser, fam, &same_page(url)) {
+        Ok(true) => {
+            log::info!("open_url: {browser} already had {url} open; switched to that tab");
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            log::info!("open_url: couldn't look through {browser}'s tabs ({}); opening a new one", crate::tools::ellipsize(&e.to_string(), 120));
+            false
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use super::Family;
@@ -226,8 +271,53 @@ mod mac {
             }
             Family::Safari => format!("tell application \"{app}\" to do JavaScript (item 1 of argv) in front document"),
         };
-        let mut child = Command::new("/usr/bin/osascript")
-            .args(["-e", "on run argv", "-e", &body, "-e", "end run", js])
+        osascript(&format!("on run argv\n{body}\nend run"), &[js])
+    }
+
+    /// Bring forward the tab already showing one of `urls`, if `app` is
+    /// running and has one. Never starts the browser.
+    pub fn show_tab(app: &str, fam: Family, urls: &[String]) -> anyhow::Result<bool> {
+        if app.contains(['"', '\\']) {
+            anyhow::bail!("odd app name");
+        }
+        let pick = match fam {
+            Family::Chromium => "set active tab index of w to i",
+            Family::Safari => "set current tab of w to t",
+        };
+        let script = format!(
+            "on run argv
+if application \"{app}\" is not running then return \"none\"
+tell application \"{app}\"
+repeat with w in windows
+try
+set i to 0
+repeat with t in tabs of w
+set i to i + 1
+if (URL of t as text) is in argv then
+{pick}
+set index of w to 1
+activate
+return \"shown\"
+end if
+end repeat
+end try
+end repeat
+end tell
+return \"none\"
+end run"
+        );
+        let args: Vec<&str> = urls.iter().map(String::as_str).collect();
+        Ok(osascript(&script, &args)?.trim() == "shown")
+    }
+
+    /// Run an AppleScript with arguments; killed after [`WAIT`].
+    fn osascript(script: &str, args: &[&str]) -> anyhow::Result<String> {
+        let mut cmd = Command::new("/usr/bin/osascript");
+        for line in script.lines() {
+            cmd.args(["-e", line]);
+        }
+        let mut child = cmd
+            .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -295,6 +385,11 @@ mod mac {
 
     pub fn run(_: &str, _: Family, _: &str) -> anyhow::Result<String> {
         anyhow::bail!("pages are read only on macOS")
+    }
+
+    #[allow(dead_code)]
+    pub fn show_tab(_: &str, _: Family, _: &[String]) -> anyhow::Result<bool> {
+        Ok(false)
     }
 
     pub fn note_failure(_: &str, _: &anyhow::Error) {}
@@ -369,6 +464,21 @@ mod tests {
         // Several partial matches: none.
         let r = reply(vec![hit("Apply now", "a", 0.0, 0.0, true), hit("Apply later", "a", 0.0, 300.0, true)]);
         assert!(pick("Apply", &elements(&r, (0.0, 0.0, 1.0))).is_none());
+    }
+
+    #[test]
+    fn the_same_page_written_differently() {
+        let v = same_page("https://www.linkedin.com/messaging/#top");
+        for u in [
+            "https://www.linkedin.com/messaging",
+            "https://www.linkedin.com/messaging/",
+            "https://linkedin.com/messaging",
+            "https://linkedin.com/messaging/",
+        ] {
+            assert!(v.contains(&u.to_string()), "{u} not in {v:?}");
+        }
+        assert!(!v.iter().any(|u| u.contains("www.www.")), "{v:?}");
+        assert_eq!(v.len(), 4);
     }
 
     #[test]
