@@ -1314,6 +1314,12 @@ impl Agent {
         }
         match ax::decide(middle, target, None, &here) {
             ax::Check::Moved { to, .. } => Ok(to),
+            // The only control whose label has every word ("APPLY FOR THIS
+            // ROLE" for "Apply"): that one, though it says more.
+            _ if named.len() == 1 && ax::names_all(&named[0], target) => {
+                log::info!("find: {target:?} is the only control with those words: {}", named[0].describe());
+                Ok(named[0].clone())
+            }
             _ => Err(matches!(ax::decide(middle, target, None, &away), ax::Check::Moved { .. })),
         }
     }
