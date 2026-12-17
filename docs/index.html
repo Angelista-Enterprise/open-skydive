@@ -101,7 +101,7 @@
           {
             "@type": "Question",
             "name": "Is the phone link safe?",
-            "acceptedAnswer": { "@type": "Answer", "text": "By default the page is served only on your Mac's loopback address and reached through your own Tailscale network, so no port is opened to the internet and there is no relay server in between. It opens for a phone signed in to your own Tailscale account, and otherwise only with a secret key link; Settings can require both. One phone at a time." }
+            "acceptedAnswer": { "@type": "Answer", "text": "By default the page is served only on your Mac's loopback address and reached through your own Tailscale network, so no port is opened to the internet and there is no relay server in between. The link is tailnet only, not public. It opens for a phone signed in to your own Tailscale account, and otherwise only with a secret key link; Settings can require both. One page at a time: the newest one wins." }
           },
           {
             "@type": "Question",
@@ -671,7 +671,8 @@ cargo test --release live_gemini -- --ignored --nocapture   # needs a Gemini key
           By default the page is served only on your Mac’s loopback address and reached through your own
           Tailscale network: no port is opened to the internet and there is no relay server in
           between. It opens for a phone signed in to your own Tailscale account, and otherwise only
-          with a secret key link; Settings can require both. One phone at a time.
+          with a secret key link; Settings can require both. The link is tailnet only, not public,
+          and one page is connected at a time: the newest one wins.
         </p>
         <h3>What is the decision model?</h3>
         <p>

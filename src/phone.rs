@@ -29,7 +29,10 @@
 //!   `{"t":"call","on"}`, `{"t":"interrupt"}`, `{"t":"sound","on"}`, `{"t":"tap","x","y"}` (0..1 of the frame),
 //!   `{"t":"scroll","dy"}`, `{"t":"type","text"}`, `{"t":"key","text"}`.
 //!
-//! One phone at a time: a newer page takes over and the older one closes.
+//! One page at a time: a page that asks to take over (`?take=1`, sent when it
+//! is opened or "Use here" is tapped) replaces the current one, which is
+//! closed with code 4000 and waits for a tap; a replaced page that comes back
+//! by itself is turned away (see `BOUNCE`).
 //! The model's voice goes to the phone only during a call started there,
 //! and taps, scrolls and typing are your input, so the agent pauses for them
 //! as it does when you move the real mouse.
@@ -69,6 +72,19 @@ const MIC_RATE: u32 = 16_000;
 
 /// The newest phone page; older ones close.
 static SESSION: AtomicU64 = AtomicU64::new(0);
+/// Why a session ended when a newer page replaced it.
+const TOOK_OVER: &str = "a newer phone page took over";
+/// The WebSocket close code that tells a replaced page not to reconnect by
+/// itself: two open pages would otherwise keep pushing each other off.
+const TAKEN_OVER: u16 = 4000;
+/// One page at a time. A page that comes back this soon after one was
+/// replaced, without asking to take over (`?take=1`: a page just opened, or
+/// "Use here" tapped), is the replaced page reconnecting on its own (pages
+/// from before the close code reconnect regardless). It is turned away, and
+/// each try starts the wait again, so it stays away while it keeps trying.
+const BOUNCE: Duration = Duration::from_secs(3);
+/// When a page was last replaced, or a replaced one last turned away.
+static REPLACED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 /// A live call started from the phone is on.
 static PHONE_CALL: AtomicBool = AtomicBool::new(false);
@@ -451,7 +467,13 @@ fn serve(stream: TcpStream, shared: &Shared, agent: &Sender<AgentCmd>, feed: &Li
         return respond(s, "403 Forbidden", "text/html; charset=utf-8", &refused_page(why));
     }
     if req.websocket && req.path == "/ws" {
-        let ws = tungstenite::accept(stream).map_err(|e| anyhow::anyhow!("handshake: {e}"))?;
+        let mut ws = tungstenite::accept(stream).map_err(|e| anyhow::anyhow!("handshake: {e}"))?;
+        let take = query_param(&req.query, "take").is_some();
+        if bounced_back(take, CONNECTED.load(SeqCst), &mut REPLACED_AT.lock(), Instant::now()) {
+            let _ = ws.close(Some(taken_over()));
+            let _ = ws.flush();
+            return Ok(());
+        }
         session(ws, shared, agent, feed);
         return Ok(());
     }
@@ -494,7 +516,8 @@ fn session(mut ws: WebSocket<TcpStream>, shared: &Shared, agent: &Sender<AgentCm
     let mut audio_log_at = Instant::now();
     let end = loop {
         if SESSION.load(SeqCst) != id {
-            break "a newer phone page took over";
+            *REPLACED_AT.lock() = Some(Instant::now());
+            break TOOK_OVER;
         }
         feed.warm(Duration::from_secs(3));
         match ws.read() {
@@ -616,7 +639,26 @@ fn session(mut ws: WebSocket<TcpStream>, shared: &Shared, agent: &Sender<AgentCm
         }
         shared.push_feed(FeedKind::System, "Phone disconnected.");
     }
-    let _ = ws.close(None);
+    let _ = ws.close((end == TOOK_OVER).then(taken_over));
+    let _ = ws.flush();
+}
+
+fn taken_over() -> tungstenite::protocol::CloseFrame {
+    tungstenite::protocol::CloseFrame {
+        code: tungstenite::protocol::frame::coding::CloseCode::Library(TAKEN_OVER),
+        reason: "taken over".into(),
+    }
+}
+
+/// A page replaced moments ago is trying to come back by itself (see
+/// `BOUNCE`) while another page is on. Turning it away starts the wait again.
+/// With no page on, anyone may come in: a dropped page can't be locked out.
+fn bounced_back(take: bool, someone_on: bool, replaced_at: &mut Option<Instant>, now: Instant) -> bool {
+    let bounced = !take && someone_on && replaced_at.is_some_and(|t| now.saturating_duration_since(t) < BOUNCE);
+    if bounced {
+        *replaced_at = Some(now);
+    }
+    bounced
 }
 
 /// The phone's microphone, during its call.
@@ -893,6 +935,20 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_page_coming_back_by_itself_is_turned_away() {
+        let t0 = Instant::now();
+        let mut at = None;
+        assert!(!bounced_back(false, true, &mut at, t0), "nothing replaced yet: an ordinary reconnect");
+        at = Some(t0);
+        assert!(bounced_back(false, true, &mut at, t0 + Duration::from_millis(1500)));
+        // Each try starts the wait again, so a page retrying every 1.5 s stays away.
+        assert!(bounced_back(false, true, &mut at, t0 + Duration::from_millis(4000)));
+        assert!(!bounced_back(true, true, &mut at, t0 + Duration::from_millis(4500)), "a new page or Use here takes over");
+        assert!(!bounced_back(false, false, &mut at, t0 + Duration::from_millis(5000)), "no page on: anyone comes in");
+        assert!(!bounced_back(false, true, &mut at, t0 + Duration::from_secs(10)), "long after: an ordinary reconnect");
+    }
+
+    #[test]
     fn token_must_match_exactly() {
         assert!(same("abc", "abc"));
         assert!(!same("abc", "abd"));
@@ -989,6 +1045,24 @@ mod tests {
         assert_eq!(MIC_IN.load(SeqCst), 1, "binary audio counts, JSON text doesn't");
         ws.send(Message::text(r#"{"t":"call","on":false}"#)).unwrap();
         assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentCmd::Live(false)));
+        // A second page takes over, and the first is told so, so it doesn't
+        // reconnect and push the second one off in turn.
+        let (ws2, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}/ws?k=secret123&take=1")).unwrap();
+        let close_code = |ws: &mut WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>| loop {
+            match ws.read() {
+                Ok(Message::Close(f)) => break f.map(|f| f.code),
+                Ok(_) => {}
+                Err(e) => panic!("expected a close frame: {e}"),
+            }
+        };
+        let taken = Some(tungstenite::protocol::frame::coding::CloseCode::Library(TAKEN_OVER));
+        assert_eq!(close_code(&mut ws), taken);
+        // The replaced page reconnecting by itself is turned away, and the
+        // new one stays.
+        let (mut back, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}/ws?k=secret123")).unwrap();
+        assert_eq!(close_code(&mut back), taken);
+        assert!(connected());
+        let mut ws = ws2;
         ws.close(None).unwrap();
         let t = Instant::now();
         while connected() && t.elapsed() < Duration::from_secs(3) {

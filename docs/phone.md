@@ -44,6 +44,8 @@ The key is a secret: anyone who has the key link and can reach the Mac can see y
 
 ## Using the page
 
+**One page at a time.** The page you open last is the one connected; the one before it stops and shows *Open on another page or phone* with a **Use here** button, which takes the Mac back. A replaced page never reconnects by itself, so an old tab or home-screen icon can't push the current page off.
+
 **The screen.** The tag shows *Live*, or *Still for N s* when nothing has changed for a while. The buttons in the corner:
 
 | Button | Does |
@@ -91,7 +93,7 @@ Tap 🔊 on the screen card. The Mac's sound (any app) is captured with ScreenCa
 ## Privacy and security
 
 - **Off by default.** Nothing listens until you turn the page on in Settings.
-- **Only on this Mac.** The page listens on `127.0.0.1`. `tailscale serve` passes it to devices signed in to your Tailscale account and to no one else; it is not on the public internet.
+- **Not public.** The page listens on `127.0.0.1`, and `tailscale serve` passes it on to your tailnet only: `tailscale serve status` says *(tailnet only)*. A device that isn't signed in to your Tailscale network can't reach the address at all. Only `tailscale funnel` would publish it to the internet; don't run it for this port (and if you did, visitors would still need the key, since Funnel names no account).
 - **Your Tailscale account, or a secret key.** By default the page opens for a phone signed in to the Mac's own Tailscale account, and otherwise only with the secret key in the link (see [Who can open it](#who-can-open-it)). Anything else gets a 403 and is logged. **New key** revokes the old one.
 - **What travels:** screen pictures, your microphone and the agent's voice between the Mac and the phone, end-to-end encrypted by Tailscale. During a call, the microphone audio and screen frames also go to the realtime model's provider, as in any live call.
 - **Private mode** (Settings › Privacy) applies to the phone too: other apps' windows are blacked out.
@@ -111,6 +113,8 @@ To send tasks through a chat app instead of the page, turn on *Take tasks from m
 | 502 Bad Gateway | The phone page is off in Settings, or Open Skydive isn't running. |
 | The link in Settings starts with `http://127.0.0.1` | Tailscale isn't answering. Start it; the link switches to the Tailscale one within 15 s. |
 | "The call needs the HTTPS link" | You opened the local link. Use the `https://…ts.net` one. |
+| *Open on another page or phone* | Another page took over (the newest one wins). Tap **Use here** to take it back, or close this page. |
+| The status flips between *Reconnecting…* and *Ready* | Two pages opened before this version are fighting. Reload the one you want: it takes over and the other is turned away. |
 | The agent's voice stops early | Tap the orb to cut in on purpose; for clearer calls, use headphones. |
 | No sound from the Mac | Tap 🔊, then tap anywhere once. |
 | The screen freezes when the lid closes | Turn on *Keep working with the lid closed*, and keep the phone connected while closing the lid. |
@@ -147,7 +151,7 @@ Two test aids help with displays:
 | `src/capture.rs` | The live feed, which follows the main display; the phone's sharp copy. |
 | `src/telegram.rs` | The Telegram bot. |
 
-The page and the Mac talk over one WebSocket (`/ws`, with `?k=<key>` when the link has one):
+The page and the Mac talk over one WebSocket (`/ws`, with `?k=<key>` when the link has one, and `take=1` when the page was just opened or **Use here** was tapped):
 
 - **To the phone:**
   - binary `01` + JPEG: a screen picture, at most 6 a second and only when the screen changed;
@@ -158,4 +162,4 @@ The page and the Mac talk over one WebSocket (`/ws`, with `?k=<key>` when the li
   - binary `02` + PCM16 mono at 16 kHz: the microphone;
   - text JSON: `{"t":"task","text"}`, `stop`, `approve`, `cancel`, `{"t":"call","on"}`, `{"t":"interrupt"}`, `{"t":"sound","on"}`, `{"t":"tap","x","y"}` (0..1 of the picture), `{"t":"scroll","dy"}`, `{"t":"type","text"}`, `{"t":"key","text"}`.
 
-One phone at a time: a newer page takes over, and the older one closes. Taps, scrolls and typing from the phone are your input, so the agent pauses for them as it does when you move the real mouse.
+One page at a time: a page asking to take over replaces the current one, which is closed with code `4000` and waits for **Use here** instead of reconnecting. A connection without `take=1` that arrives within 3 s of a replacement while another page is on is the replaced page coming back by itself, and is closed with `4000` too (each try restarts the 3 s). With no page on, any page gets in. Taps, scrolls and typing from the phone are your input, so the agent pauses for them as it does when you move the real mouse.
