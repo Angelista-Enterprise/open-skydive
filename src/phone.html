@@ -6,162 +6,290 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="theme-color" content="#0d1117">
+<meta name="apple-mobile-web-app-title" content="Skydive">
+<meta name="theme-color" content="#07090f">
 <title>Open Skydive</title>
 <style>
-  :root { --bg:#0d1117; --panel:#161b22; --line:#2a313c; --text:#e6edf3; --muted:#8b949e; --blue:#4c8dff; --green:#2fbf71; --red:#f0524f; --amber:#e3a52b; }
-  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
-  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:15px/1.4 -apple-system, system-ui, sans-serif; }
-  body { display:flex; flex-direction:column; padding-top:env(safe-area-inset-top); }
-  header { display:flex; align-items:center; gap:8px; padding:8px 12px; }
-  .dot { width:9px; height:9px; border-radius:50%; background:var(--muted); flex:none; }
-  .dot.on { background:var(--green); } .dot.busy { background:var(--blue); } .dot.wait { background:var(--amber); }
-  #status { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--muted); font-size:14px; }
-  button { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:18px; padding:7px 14px; }
-  button:active { opacity:.7; }
-  button.on { background:var(--blue); border-color:var(--blue); }
-  #screenWrap { position:relative; background:#000; flex:none; touch-action:pan-x pan-y pinch-zoom; }
-  #screen { display:block; width:100%; height:auto; min-height:120px; max-height:58vh; object-fit:contain; }
-  #screenWrap.control #screen { outline:2px solid var(--blue); outline-offset:-2px; }
-  #empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--muted); font-size:14px; text-align:center; padding:20px; }
-  #review { display:none; margin:8px 12px 0; padding:10px 12px; border:1px solid var(--amber); border-radius:12px; background:#2a2210; }
-  #review b { display:block; margin-bottom:2px; } #review small { color:var(--muted); }
-  #review .row { display:flex; gap:8px; margin-top:8px; } #review .row button { flex:1; }
-  #approve { background:var(--green); border-color:var(--green); } #cancel { background:var(--red); border-color:var(--red); }
-  #feed { flex:1; overflow-y:auto; padding:8px 12px; display:flex; flex-direction:column; gap:6px; }
-  .m { max-width:88%; padding:7px 11px; border-radius:14px; background:var(--panel); white-space:pre-wrap; word-wrap:break-word; }
-  .m.user { align-self:flex-end; background:var(--blue); }
-  .m.thought, .m.action, .m.system { background:none; padding:0 4px; color:var(--muted); font-size:13px; }
-  .m.error { color:var(--red); background:none; padding:0 4px; font-size:13px; }
-  #note { display:none; margin:0 12px 6px; color:var(--amber); font-size:13px; }
-  footer { display:flex; gap:8px; align-items:center; padding:8px 12px calc(8px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); }
-  #text { flex:1; min-width:0; font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:18px; padding:8px 14px; }
-  #call { background:var(--green); border-color:var(--green); min-width:64px; }
-  #call.live { background:var(--red); border-color:var(--red); }
-  #keys { display:none; gap:6px; padding:0 12px 6px; overflow-x:auto; }
-  #keys.show { display:flex; } #keys button { padding:5px 10px; font-size:13px; }
+  :root {
+    --bg: #07090f; --card: rgba(255,255,255,.06); --line: rgba(255,255,255,.09);
+    --text: #f2f5fa; --muted: rgba(242,245,250,.55); --faint: rgba(242,245,250,.32);
+    --sky: #5aa8ff; --sky2: #8a7dff; --green: #34d399; --red: #ff5a5f; --amber: #ffb547;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 16px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; overflow: hidden; }
+  body { display: flex; flex-direction: column;
+    padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+    background: radial-gradient(120% 60% at 50% 0%, #14203a 0%, transparent 60%), var(--bg); }
+  button { font: inherit; color: inherit; border: 0; background: none; padding: 0; cursor: pointer; }
+
+  /* Top bar */
+  .top { display: flex; align-items: center; gap: 10px; padding: 10px 18px 6px; }
+  .brand { font-weight: 650; letter-spacing: -.01em; font-size: 17px; }
+  .pill { display: flex; align-items: center; gap: 6px; margin-left: auto; padding: 5px 11px;
+    border-radius: 999px; background: var(--card); color: var(--muted); font-size: 13px; max-width: 62%; }
+  .pill span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex: none; transition: background .3s; }
+  .dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.busy { background: var(--sky); box-shadow: 0 0 8px var(--sky); }
+  .dot.wait { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+
+  /* The screen */
+  .screen { position: relative; margin: 6px 14px 0; border-radius: 18px; overflow: hidden; background: #000;
+    border: 1px solid var(--line); box-shadow: 0 12px 40px rgba(0,0,0,.5); flex: none;
+    transition: max-height .45s cubic-bezier(.2,.8,.2,1); max-height: 44vh; }
+  body.calling .screen { max-height: 30vh; }
+  .screen img { display: block; width: 100%; max-height: inherit; object-fit: contain; }
+  .screen.control { border-color: var(--sky); box-shadow: 0 0 0 2px rgba(90,168,255,.35), 0 12px 40px rgba(0,0,0,.5); }
+  .screen .empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--faint); font-size: 14px; min-height: 140px; }
+  .screen .tag { position: absolute; left: 10px; bottom: 10px; padding: 4px 9px; border-radius: 999px;
+    background: rgba(0,0,0,.55); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); font-size: 12px; color: var(--muted);
+    display: flex; gap: 6px; align-items: center; }
+  .screen .tag i { width: 6px; height: 6px; border-radius: 50%; background: var(--red); }
+  .screen .hint { position: absolute; right: 10px; bottom: 10px; padding: 4px 9px; border-radius: 999px;
+    background: var(--sky); color: #04101f; font-size: 12px; font-weight: 600; display: none; }
+  .screen.control .hint { display: block; }
+  .ripple { position: absolute; width: 34px; height: 34px; margin: -17px 0 0 -17px; border-radius: 50%;
+    border: 2px solid var(--sky); pointer-events: none; animation: rip .5s ease-out forwards; }
+  @keyframes rip { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.6); opacity: 0; } }
+
+  /* The orb and its words (the call) */
+  .stage { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 8px 22px; }
+  .orbWrap { position: relative; width: 150px; height: 150px; display: grid; place-items: center; }
+  .orb { width: 118px; height: 118px; border-radius: 50%;
+    background: radial-gradient(circle at 34% 30%, #ffffff 0%, #bfe0ff 12%, var(--sky) 42%, var(--sky2) 78%, #2b1f7a 100%);
+    box-shadow: 0 0 60px rgba(90,168,255,.45), inset -10px -14px 30px rgba(20,10,80,.55);
+    transition: transform .08s linear, filter .4s; will-change: transform; }
+  .halo { position: absolute; inset: 0; border-radius: 50%; border: 1.5px solid rgba(90,168,255,.35); opacity: 0; }
+  body.calling .halo { animation: halo 2.4s ease-out infinite; }
+  body.calling .halo.b { animation-delay: 1.2s; }
+  @keyframes halo { from { transform: scale(.8); opacity: .9; } to { transform: scale(1.45); opacity: 0; } }
+  .orb.idle { filter: saturate(.5) brightness(.75); }
+  .orb.thinking { animation: breathe 1.4s ease-in-out infinite; }
+  @keyframes breathe { 50% { transform: scale(1.06); filter: brightness(1.15); } }
+  .say { min-height: 1.4em; color: var(--muted); font-size: 15px; letter-spacing: .01em; text-align: center; }
+  .caption { max-width: 34ch; text-align: center; font-size: 21px; line-height: 1.32; font-weight: 500; letter-spacing: -.01em;
+    min-height: 2.7em; display: -webkit-box; -webkit-line-clamp: 4; line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+  .caption.you { color: var(--muted); font-weight: 400; }
+
+  /* The chat (outside a call) */
+  .chat { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 16px 4px; display: flex; flex-direction: column; gap: 8px;
+    mask-image: linear-gradient(to bottom, transparent 0, #000 18px); -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 18px); }
+  body.calling .chat { display: none; }
+  body:not(.calling) .stage { display: none; }
+  .m { max-width: 84%; padding: 9px 13px; border-radius: 18px; background: var(--card); white-space: pre-wrap; word-wrap: break-word; font-size: 15.5px; }
+  .m.user { align-self: flex-end; background: linear-gradient(135deg, var(--sky), var(--sky2)); color: #fff; border-bottom-right-radius: 6px; }
+  .m.assistant { border-bottom-left-radius: 6px; }
+  .m.thought, .m.action, .m.system { background: none; padding: 0 4px; color: var(--faint); font-size: 13px; }
+  .m.error { background: none; padding: 0 4px; color: var(--red); font-size: 13px; }
+  .welcome { margin: auto; text-align: center; color: var(--faint); font-size: 14px; padding: 20px; }
+  .welcome b { display: block; color: var(--text); font-size: 20px; font-weight: 600; margin-bottom: 6px; }
+
+  /* Review */
+  .review { display: none; margin: 8px 14px 0; padding: 14px; border-radius: 18px; background: rgba(255,181,71,.1);
+    border: 1px solid rgba(255,181,71,.45); }
+  .review.show { display: block; animation: up .3s ease-out; }
+  @keyframes up { from { transform: translateY(8px); opacity: 0; } }
+  .review b { display: block; font-weight: 600; } .review small { color: var(--muted); }
+  .review .row { display: flex; gap: 10px; margin-top: 12px; }
+  .review .row button { flex: 1; padding: 11px; border-radius: 14px; font-weight: 600; }
+  .ok { background: var(--green); color: #032015; } .no { background: rgba(255,255,255,.1); }
+
+  .note { display: none; margin: 6px 16px 0; padding: 8px 12px; border-radius: 12px; background: rgba(255,181,71,.12); color: var(--amber); font-size: 13px; }
+
+  /* Keys (control mode) */
+  .keys { display: none; gap: 8px; padding: 8px 14px 0; overflow-x: auto; scrollbar-width: none; }
+  .keys::-webkit-scrollbar { display: none; }
+  body.control .keys { display: flex; }
+  .keys button { flex: none; padding: 7px 12px; border-radius: 12px; background: var(--card); font-size: 13px; color: var(--muted); }
+
+  /* Bottom */
+  .bottom { padding: 10px 14px 12px; }
+  .composer { display: flex; gap: 8px; align-items: center; }
+  .composer input { flex: 1; min-width: 0; font: inherit; font-size: 16px; color: var(--text); background: var(--card);
+    border: 1px solid var(--line); border-radius: 22px; padding: 11px 16px; outline: none; }
+  .composer input:focus { border-color: rgba(90,168,255,.6); }
+  .round { width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center; background: var(--card); flex: none; }
+  .round svg { width: 22px; height: 22px; }
+  .round.on { background: var(--sky); color: #04101f; }
+  .callBtn { background: linear-gradient(135deg, #3ddc97, #1fb47a); color: #032015; box-shadow: 0 6px 22px rgba(52,211,153,.35); }
+  .controls { display: none; justify-content: center; align-items: center; gap: 22px; }
+  body.calling .controls { display: flex; }
+  body.calling .composer { display: none; }
+  .controls .round { width: 60px; height: 60px; }
+  .controls .round svg { width: 26px; height: 26px; }
+  .controls label { display: block; text-align: center; font-size: 11px; color: var(--faint); margin-top: 6px; }
+  .end { background: var(--red); color: #fff; box-shadow: 0 6px 22px rgba(255,90,95,.35); }
+  .round.muted { background: #fff; color: #07090f; }
 </style>
 </head>
 <body>
-<header>
-  <span class="dot" id="dot"></span>
-  <span id="status">Connecting…</span>
-  <button id="control" title="Taps on the screen click on the Mac">Control</button>
-  <button id="stop">Stop</button>
-</header>
-<div id="screenWrap"><img id="screen" alt=""><div id="empty">Waiting for the screen…</div></div>
-<div id="review"><b id="rwhat"></b><small id="rwhy"></small>
-  <div class="row"><button id="approve">Approve</button><button id="cancel">Cancel</button></div></div>
-<div id="feed"></div>
-<div id="note"></div>
-<div id="keys">
-  <button data-k="enter">Enter</button><button data-k="backspace">⌫</button><button data-k="tab">Tab</button>
-  <button data-k="escape">Esc</button><button data-k="cmd+a">⌘A</button><button data-k="cmd+c">⌘C</button>
-  <button data-k="cmd+v">⌘V</button><button data-sc="5">Scroll ↑</button><button data-sc="-5">Scroll ↓</button>
+<div class="top">
+  <div class="brand">Skydive</div>
+  <div class="pill"><span class="dot" id="dot"></span><span id="status">Connecting…</span></div>
 </div>
-<footer>
-  <input id="text" placeholder="Ask for a task" autocomplete="off" enterkeyhint="send">
-  <button id="call">Call</button>
-</footer>
+
+<div class="screen" id="screen">
+  <img id="img" alt="">
+  <div class="empty" id="empty">Waiting for your Mac's screen…</div>
+  <div class="tag" id="tag" style="display:none"><i></i><span id="age">Live</span></div>
+  <div class="hint">Tap to click</div>
+</div>
+
+<div class="review" id="review">
+  <b id="rwhat"></b><small id="rwhy"></small>
+  <div class="row"><button class="no" id="cancel">Cancel</button><button class="ok" id="approve">Approve</button></div>
+</div>
+<div class="note" id="note"></div>
+
+<div class="stage">
+  <div class="orbWrap"><div class="halo"></div><div class="halo b"></div><div class="orb idle" id="orb"></div></div>
+  <div class="say" id="say">Connecting…</div>
+  <div class="caption" id="caption"></div>
+</div>
+
+<div class="chat" id="chat"><div class="welcome"><b>Your Mac, in your pocket</b>Call Skydive and say what you need, or type it below.</div></div>
+
+<div class="keys" id="keys">
+  <button data-k="enter">Return</button><button data-k="backspace">⌫</button><button data-k="tab">Tab</button>
+  <button data-k="escape">Esc</button><button data-k="cmd+a">⌘A</button><button data-k="cmd+c">⌘C</button>
+  <button data-k="cmd+v">⌘V</button><button data-k="cmd+tab">⌘Tab</button><button data-sc="5">Scroll ↑</button><button data-sc="-5">Scroll ↓</button>
+</div>
+
+<div class="bottom">
+  <div class="composer">
+    <button class="round" id="ctl1" title="Control the Mac with taps">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11V5.5a1.5 1.5 0 0 1 3 0V10m0-1.5a1.5 1.5 0 0 1 3 0V11m0-1a1.5 1.5 0 0 1 3 0v4.5a6 6 0 0 1-6 6h-1a6 6 0 0 1-4.7-2.3L4.6 15a1.5 1.5 0 0 1 2.3-1.9L9 15"/></svg>
+    </button>
+    <input id="text" placeholder="Ask Skydive…" autocomplete="off" enterkeyhint="send">
+    <button class="round callBtn" id="call" title="Call">
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6.6 10.8a15.1 15.1 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25 11.4 11.4 0 0 0 3.6.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.6a1 1 0 0 1-.25 1z"/></svg>
+    </button>
+  </div>
+  <div class="controls">
+    <div><button class="round" id="mute"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button><label>Mute</label></div>
+    <div><button class="round end" id="end"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 9c-2.4 0-4.6.5-6.6 1.4-.6.3-1 .9-1 1.6v2.3c0 .7.7 1.2 1.4 1l2.6-.8c.5-.2.9-.6.9-1.2v-1.6a13 13 0 0 1 5.4 0v1.6c0 .6.4 1 .9 1.2l2.6.8c.7.2 1.4-.3 1.4-1V12c0-.7-.4-1.3-1-1.6A16 16 0 0 0 12 9z"/></svg></button><label>End</label></div>
+    <div><button class="round" id="ctl2"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11V5.5a1.5 1.5 0 0 1 3 0V10m0-1.5a1.5 1.5 0 0 1 3 0V11m0-1a1.5 1.5 0 0 1 3 0v4.5a6 6 0 0 1-6 6h-1a6 6 0 0 1-4.7-2.3L4.6 15a1.5 1.5 0 0 1 2.3-1.9L9 15"/></svg></button><label>Control</label></div>
+    <div><button class="round" id="stop"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button><label>Stop task</label></div>
+  </div>
+</div>
+
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const q = location.search;
-let ws, control = false, inCall = false, lastUrl = null;
+let ws, control = false, inCall = false, muted = false, lastUrl = null, state = {};
 
-function send(o) { if (ws && ws.readyState === 1) ws.send(typeof o === "string" ? o : JSON.stringify(o)); }
-function note(t) { const n = $("note"); n.textContent = t; n.style.display = t ? "block" : "none"; clearTimeout(note.t); if (t) note.t = setTimeout(() => note(""), 5000); }
+// Binary (audio) goes as bytes; everything else as JSON text.
+function send(o) {
+  if (!ws || ws.readyState !== 1) return;
+  if (o instanceof Uint8Array || o instanceof ArrayBuffer) ws.send(o);
+  else ws.send(JSON.stringify(o));
+}
+function note(t) {
+  const n = $("note"); n.textContent = t || ""; n.style.display = t ? "block" : "none";
+  clearTimeout(note.t); if (t) note.t = setTimeout(() => note(""), 6000);
+}
 
 function connect() {
-  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws" + q);
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws" + location.search);
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => { $("status").textContent = "Connected"; };
-  ws.onclose = () => { $("dot").className = "dot"; $("status").textContent = "Reconnecting…"; if (inCall) endCall(false); setTimeout(connect, 1500); };
+  ws.onopen = () => setStatus("Connected", "ok");
+  ws.onclose = () => { setStatus("Reconnecting…", ""); if (inCall) endCall(false); setTimeout(connect, 1500); };
   ws.onmessage = ev => {
     if (typeof ev.data === "string") return onText(JSON.parse(ev.data));
     const b = new Uint8Array(ev.data);
-    if (b[0] === 1) showFrame(ev.data);
-    else if (b[0] === 2) playVoice(ev.data);
+    if (b[0] === 1) showFrame(ev.data); else if (b[0] === 2) playVoice(ev.data);
   };
 }
+function setStatus(t, cls) { $("status").textContent = t; $("dot").className = "dot " + (cls || ""); }
 
 function showFrame(buf) {
   const url = URL.createObjectURL(new Blob([new Uint8Array(buf, 1)], { type: "image/jpeg" }));
-  const img = $("screen");
+  const img = $("img");
   img.onload = () => { if (lastUrl) URL.revokeObjectURL(lastUrl); lastUrl = url; };
   img.src = url;
-  $("empty").style.display = "none";
+  $("empty").style.display = "none"; $("tag").style.display = "flex";
 }
 
-let shown = "";
+let shownFeed = "";
 function onText(m) {
   if (m.t === "note") return note(m.text);
   if (m.t === "flush") return flushVoice();
   if (m.t !== "state") return;
-  $("status").textContent = m.status + (m.screen_age > 5 ? " · screen still " + m.screen_age + " s" : "");
-  if (inCall) $("call").textContent = "End · 🎙" + micSent + "/" + m.mic_in + " 🔊" + m.voice_out;
-  $("dot").className = "dot " + (m.review ? "wait" : m.working ? "busy" : "on");
+  state = m;
+  setStatus(m.review ? "Needs you" : m.status, m.review ? "wait" : m.working || m.live ? "busy" : "ok");
+  $("age").textContent = m.screen_age > 5 ? "Still for " + m.screen_age + " s" : "Live";
   const r = $("review");
-  if (m.review) { $("rwhat").textContent = m.review.what; $("rwhy").textContent = m.review.why; r.style.display = "block"; }
-  else r.style.display = "none";
-  if (inCall && !m.phone_call && !m.live) endCall(false);
+  if (m.review) { $("rwhat").textContent = m.review.what; $("rwhy").textContent = m.review.why; r.classList.add("show"); }
+  else r.classList.remove("show");
+  if (inCall && !m.phone_call && !m.live && Date.now() - callAt > 8000) { endCall(false); note("The call ended."); }
   const key = JSON.stringify(m.feed);
-  if (key !== shown) {
-    shown = key;
-    const f = $("feed"), atEnd = f.scrollTop + f.clientHeight >= f.scrollHeight - 30;
-    f.replaceChildren(...m.feed.map(i => { const d = document.createElement("div"); d.className = "m " + i.k; d.textContent = i.x; return d; }));
-    if (atEnd) f.scrollTop = f.scrollHeight;
-  }
+  if (key !== shownFeed) { shownFeed = key; renderChat(m.feed); renderCaption(m.feed); }
 }
 
-// Taps click on the Mac only in Control mode, so scrolling the page or
-// zooming the picture never clicks by accident.
-$("control").onclick = () => {
-  control = !control;
-  $("control").classList.toggle("on", control);
-  $("screenWrap").classList.toggle("control", control);
-  $("keys").classList.toggle("show", control);
-  $("text").placeholder = control ? "Type on the Mac" : "Ask for a task";
-};
-$("screen").addEventListener("click", e => {
+function renderChat(feed) {
+  if (!feed.length) return;
+  const c = $("chat"), atEnd = c.scrollTop + c.clientHeight >= c.scrollHeight - 40;
+  c.replaceChildren(...feed.map(i => { const d = document.createElement("div"); d.className = "m " + i.k; d.textContent = i.x; return d; }));
+  if (atEnd) c.scrollTop = c.scrollHeight;
+}
+function renderCaption(feed) {
+  const last = [...feed].reverse().find(i => i.k === "assistant" || i.k === "user" || i.k === "error");
+  const c = $("caption");
+  c.textContent = last ? last.x : "";
+  c.className = "caption" + (last && last.k === "user" ? " you" : "");
+}
+
+// ---- Control: taps click on the Mac ----
+function setControl(on) {
+  control = on;
+  document.body.classList.toggle("control", on);
+  $("screen").classList.toggle("control", on);
+  $("ctl1").classList.toggle("on", on); $("ctl2").classList.toggle("on", on);
+  $("text").placeholder = on ? "Type on your Mac…" : "Ask Skydive…";
+}
+$("ctl1").onclick = $("ctl2").onclick = () => setControl(!control);
+$("img").addEventListener("click", e => {
   if (!control) return;
-  const r = e.target.getBoundingClientRect(), img = e.target;
-  // The picture is letterboxed inside the element (object-fit: contain).
+  const img = e.target, r = img.getBoundingClientRect();
   const s = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
   const w = img.naturalWidth * s, h = img.naturalHeight * s;
-  const x = (e.clientX - r.left - (r.width - w) / 2) / w, y = (e.clientY - r.top - (r.height - h) / 2) / h;
-  if (x >= 0 && x <= 1 && y >= 0 && y <= 1) send({ t: "tap", x, y });
+  const ox = r.left + (r.width - w) / 2, oy = r.top + (r.height - h) / 2;
+  const x = (e.clientX - ox) / w, y = (e.clientY - oy) / h;
+  if (x < 0 || x > 1 || y < 0 || y > 1) return;
+  send({ t: "tap", x, y });
+  const d = document.createElement("div"); d.className = "ripple";
+  const sr = $("screen").getBoundingClientRect();
+  d.style.left = (e.clientX - sr.left) + "px"; d.style.top = (e.clientY - sr.top) + "px";
+  $("screen").appendChild(d); setTimeout(() => d.remove(), 600);
+  navigator.vibrate?.(10);
 });
 document.querySelectorAll("#keys button").forEach(b => b.onclick = () => {
   if (b.dataset.k) send({ t: "key", text: b.dataset.k }); else send({ t: "scroll", dy: -Number(b.dataset.sc) });
 });
-$("stop").onclick = () => send({ t: "stop" });
-$("approve").onclick = () => send({ t: "approve" });
-$("cancel").onclick = () => send({ t: "cancel" });
 $("text").addEventListener("keydown", e => {
   if (e.key !== "Enter") return;
-  const t = e.target.value.trim();
-  if (!t) return;
+  const t = e.target.value.trim(); if (!t) return;
   send(control ? { t: "type", text: t } : { t: "task", text: t });
   e.target.value = "";
 });
+$("approve").onclick = () => send({ t: "approve" });
+$("cancel").onclick = () => send({ t: "cancel" });
+$("stop").onclick = () => send({ t: "stop" });
 
 // ---- The call: the phone is the microphone and the speaker ----
-let ctx, micStream, micNode, playAt = 0, playing = [], wake = null;
-
-let micSent = 0, micWatch = null;
+let ctx, micStream, micNode, playAt = 0, playing = [], wake = null, callAt = 0;
+let micLevel = 0, voiceLevel = 0, voiceUntil = 0, micSent = 0, micWatch = null;
 
 async function startCall() {
-  if (!window.isSecureContext || !navigator.mediaDevices) {
-    return note("The call needs the HTTPS link (Tailscale): phones only share the microphone over HTTPS.");
-  }
+  if (!window.isSecureContext || !navigator.mediaDevices) return note("The call needs the HTTPS link (Tailscale).");
   // Made and resumed inside the tap: iOS only starts audio from a gesture.
   ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
   ctx.resume().catch(() => {});
   try {
     micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
   } catch (e) { return note("Microphone: " + e.message); }
-  // Turning the microphone on pauses the audio engine on iPhone: start it again.
+  // Turning the microphone on can pause audio on iPhone: start it again.
   if (ctx.state !== "running") { try { await ctx.resume(); } catch (_) {} }
   ctx.onstatechange = () => { if (inCall && ctx.state !== "running") ctx.resume().catch(() => {}); };
   const src = ctx.createMediaStreamSource(micStream);
@@ -170,6 +298,10 @@ async function startCall() {
   micSent = 0;
   micNode.onaudioprocess = e => {
     const inp = e.inputBuffer.getChannelData(0), n = Math.floor(inp.length / ratio);
+    let sum = 0;
+    for (let i = 0; i < inp.length; i += 8) sum += inp[i] * inp[i];
+    micLevel = Math.min(1, Math.sqrt(sum / (inp.length / 8)) * 6);
+    if (muted) return;
     const out = new Uint8Array(1 + n * 2), dv = new DataView(out.buffer);
     out[0] = 2;
     for (let i = 0; i < n; i++) { const s = Math.max(-1, Math.min(1, inp[Math.floor(i * ratio)])); dv.setInt16(1 + i * 2, s * 32767, true); }
@@ -177,32 +309,26 @@ async function startCall() {
     micSent++;
   };
   src.connect(micNode); micNode.connect(ctx.destination);
-  inCall = true;
-  $("call").classList.add("live"); $("call").textContent = "End";
+  inCall = true; callAt = Date.now(); muted = false; $("mute").classList.remove("muted");
+  document.body.classList.add("calling");
   try { wake = await navigator.wakeLock?.request("screen"); } catch (_) {}
   send({ t: "call", on: true });
-  // Say so if the microphone sends nothing.
   clearInterval(micWatch);
   let last = 0;
   micWatch = setInterval(() => {
     if (!inCall) return clearInterval(micWatch);
-    if (micSent === last) {
-      ctx.resume().catch(() => {});
-      note("The microphone isn't sending (audio " + ctx.state + "). Tap End, then Call again.");
-    }
+    if (!muted && micSent === last) { ctx.resume().catch(() => {}); note("Your microphone isn't sending (audio " + ctx.state + "). End and call again."); }
     last = micSent;
-  }, 2000);
+  }, 2500);
 }
 
 function endCall(tell) {
   if (tell) send({ t: "call", on: false });
-  inCall = false;
-  clearInterval(micWatch);
-  flushVoice();
+  inCall = false; clearInterval(micWatch); flushVoice();
   if (micNode) { micNode.disconnect(); micNode.onaudioprocess = null; micNode = null; }
   if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
   if (wake) { wake.release().catch(() => {}); wake = null; }
-  $("call").classList.remove("live"); $("call").textContent = "Call";
+  document.body.classList.remove("calling");
 }
 
 function playVoice(buf) {
@@ -210,22 +336,39 @@ function playVoice(buf) {
   const rate = new DataView(buf).getUint32(1, true);
   const pcm = new Int16Array(buf.slice(5));
   const ab = ctx.createBuffer(1, pcm.length, rate), ch = ab.getChannelData(0);
-  for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+  let sum = 0;
+  for (let i = 0; i < pcm.length; i++) { ch[i] = pcm[i] / 32768; sum += ch[i] * ch[i]; }
   const s = ctx.createBufferSource();
   s.buffer = ab; s.connect(ctx.destination);
   const now = ctx.currentTime;
   if (playAt < now + 0.03) playAt = now + 0.06;
   s.start(playAt); playAt += ab.duration;
+  voiceUntil = performance.now() + (playAt - now) * 1000;
+  voiceLevel = Math.min(1, Math.sqrt(sum / Math.max(1, pcm.length)) * 5);
   playing.push(s);
   s.onended = () => { playing = playing.filter(x => x !== s); };
 }
+function flushVoice() { playing.forEach(s => { try { s.stop(); } catch (_) {} }); playing = []; playAt = 0; voiceUntil = 0; }
 
-function flushVoice() {
-  playing.forEach(s => { try { s.stop(); } catch (_) {} });
-  playing = []; playAt = 0;
+$("call").onclick = () => startCall();
+$("end").onclick = () => endCall(true);
+$("mute").onclick = () => { muted = !muted; $("mute").classList.toggle("muted", muted); };
+
+// The orb: it swells with whoever is talking.
+let shown = 0;
+function frame() {
+  const speaking = performance.now() < voiceUntil;
+  const target = !inCall ? 0 : speaking ? 0.35 + voiceLevel * 0.6 : muted ? 0 : micLevel;
+  shown += (target - shown) * 0.25;
+  const orb = $("orb");
+  orb.style.transform = "scale(" + (1 + shown * 0.28).toFixed(3) + ")";
+  const busy = state.working && !speaking;
+  orb.className = "orb" + (!inCall ? " idle" : busy ? " thinking" : "");
+  $("say").textContent = !inCall ? "" : speaking ? "Speaking" : muted ? "Muted" : state.review ? "Waiting for you" :
+    state.working && state.status && state.status !== "Working" ? state.status : state.live ? "Listening" : "Connecting…";
+  requestAnimationFrame(frame);
 }
-
-$("call").onclick = () => inCall ? endCall(true) : startCall();
+requestAnimationFrame(frame);
 connect();
 </script>
 </body>

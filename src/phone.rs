@@ -644,6 +644,21 @@ mod tests {
             _ => panic!("expected the task"),
         }
         assert!(hold_reviews(), "a task from the phone waits for it at a review");
+        // A call: the agent is asked to start one, and microphone audio
+        // (binary 02 + PCM16) is taken while it's on.
+        ws.send(Message::text(r#"{"t":"call","on":true}"#)).unwrap();
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentCmd::Live(true)));
+        let mut chunk = vec![2u8];
+        chunk.extend(std::iter::repeat_n(0u8, 640));
+        ws.send(Message::binary(chunk)).unwrap();
+        ws.send(Message::text(r#"{"t":"0","1":2}"#)).unwrap();
+        let t = Instant::now();
+        while MIC_IN.load(SeqCst) == 0 && t.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(MIC_IN.load(SeqCst), 1, "binary audio counts, JSON text doesn't");
+        ws.send(Message::text(r#"{"t":"call","on":false}"#)).unwrap();
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentCmd::Live(false)));
         ws.close(None).unwrap();
         let t = Instant::now();
         while connected() && t.elapsed() < Duration::from_secs(3) {
