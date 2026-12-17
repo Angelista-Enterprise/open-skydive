@@ -155,7 +155,7 @@ browser that can't run page scripts all fall back to the steps above.
 
 ## Optional: a decision model (Jev) for unsure clicks and done
 
-TypeSafe's [Jev](https://docs.typesafe.ai/introduction) is a decision model. It answers typed questions with probabilities in about a tenth of a second (a little more with a screenshot), so it can sit inside a live call. With a key set, the app asks it in three places. Its answer is used only when it is sure. Otherwise, after 1.5 s without an answer, or without a key, the rules above decide as before.
+TypeSafe's [Jev](https://docs.typesafe.ai/introduction) is a decision model. It answers typed questions with probabilities in about a tenth of a second (a little more with a screenshot), so it can sit inside a live call. It is optional, and recommended for the best click accuracy: in the end-to-end run below it turned 0/3 clicks on unnamed icons into 3/3. With a key set, the app asks it in four places. Its answer is used only when it is sure. Otherwise, after 1.5 s without an answer, or without a key, the rules above decide as before.
 
 1. **Which element a click means.** The app asks when the name rules are unsure: the point is off its target, the thing under it has another name, or nothing there can be read. Jev picks from the named controls near the point, nearest first, or "none of these: click where it aimed". It sees your request and the name the model gave, and its pick counts at a confidence of 0.7 or more. Clicks already on their target never ask.
 2. **Where the target is on the screen.** When nothing at the point can be read (icons, canvases, unnamed buttons), the same question also carries the newest screenshot. Jev says whether the target is on it (used at 0.7+) and boxes it (used at 0.5+, and only if the box is control-sized). The click then goes to the box's centre. TypeSafe calls image questions experimental. Screenshots are sent only for these clicks.
@@ -165,6 +165,9 @@ TypeSafe's [Jev](https://docs.typesafe.ai/introduction) is a decision model. It 
    - anything in between goes to the rule above (hold once).
 
    Each `done` is checked once.
+4. **Whether a phrase was meant for it.** Spoken input between tasks that isn't clearly a request (a call, a TV, someone in the room) is asked about as text; below 0.2 it is ignored, and the chat says so.
+
+It can't make a click riskier than the rules would. It never lets a click through that the rules refused, and a click on close, delete, remove, discard, trash, quit, unfollow, unsubscribe, leave, log out or sign out is never moved more than 24 pt on its say-so: such buttons come many to a name (every tab has a "Close").
 
 It is off unless a key is set. The easy way is **Settings → Decision model (Jev)**: tick the box, paste the key, press *Save key*, then *Save*. *Check connection* sends one tiny question and shows how long Jev took to answer, or why it failed. Or in the config:
 
@@ -183,6 +186,11 @@ Measure it on your own key:
 
 - `TYPESAFE_API_KEY=… cargo test --release jev_probe -- --ignored --nocapture` replays clicks that went wrong in real calls.
 - `PROBE_FRAME=shot.jpg PROBE_TARGET=Like PROBE_SPOT=0.33,0.52 cargo test --release jev_box_probe -- --ignored --nocapture` boxes a target on a screenshot and says whether the right spot is inside the box.
+- `PROBE_AFTER=after.jpg PROBE_BEFORE=before.jpg PROBE_REQUEST=… PROBE_SUMMARY=… cargo test --release jev_done_probe -- --ignored --nocapture` asks whether a screen shows the task done, with and without the screen before.
+- `PROBE_PHRASES="open my mail|no, I already sent it" cargo test --release jev_addressed_probe -- --ignored --nocapture` says which phrases would be taken as meant for the agent (it reads `[decider]` from your config).
+- `cargo test decider` runs the 18 offline tests, no key needed.
+
+The results, with every timing, are in [benchmarks.md](benchmarks.md#the-decision-model-jev).
 
 Every answer is in the log: `decider: "Close": Answer { … } -> Some(Pick(Aim)) in 104ms`, `decider: done "Liked the post": 0.12 in 310ms`.
 
