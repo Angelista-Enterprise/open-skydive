@@ -96,6 +96,9 @@
   .review .row button { flex: 1; padding: 11px; border-radius: 14px; font-weight: 600; }
   .ok { background: var(--green); color: #032015; } .no { background: rgba(255,255,255,.1); }
 
+  .lidtip { display: none; margin: 8px 16px 0; font-size: 12.5px; line-height: 1.4; color: var(--faint); text-align: center; }
+  .lidtip b { color: var(--text, #e8edf5); font-weight: 600; }
+  .lidtip.show { display: block; }
   .note { display: none; margin: 6px 16px 0; padding: 8px 12px; border-radius: 12px; background: rgba(255,181,71,.12); color: var(--amber); font-size: 13px; }
 
   /* Keys (control mode) */
@@ -136,6 +139,8 @@
   <div class="tag" id="tag" style="display:none"><i></i><span id="age">Live</span></div>
   <div class="hint">Tap to click</div>
 </div>
+
+<div class="lidtip" id="lidtip">Closing the lid will put your Mac to sleep. To keep it working, turn on <b>Keep working with the lid closed</b> in Open Skydive → Settings → Behavior, and keep it on power.</div>
 
 <div class="review" id="review">
   <b id="rwhat"></b><small id="rwhy"></small>
@@ -220,6 +225,7 @@ function onText(m) {
   state = m;
   setStatus(m.review ? "Needs you" : m.status, m.review ? "wait" : m.working || m.live ? "busy" : "ok");
   $("age").textContent = m.screen_age > 5 ? "Still for " + m.screen_age + " s" : "Live";
+  $("lidtip").classList.toggle("show", m.lid_ok === false);
   const r = $("review");
   if (m.review) { $("rwhat").textContent = m.review.what; $("rwhy").textContent = m.review.why; r.classList.add("show"); }
   else r.classList.remove("show");

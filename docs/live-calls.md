@@ -246,6 +246,8 @@ A closed lid puts a Mac to sleep whatever an app holds. **Settings → Behavior 
 - the Mac doesn't sleep at all, even closed in a bag, until you switch it off: keep it on power;
 - if the Mac locks when the display turns off (System Settings → Lock Screen), the agent can't get past the lock screen.
 
+With the lid closed and no monitor plugged in, macOS has no display left. So while the lid is closed and the agent is working (or a phone is connected), the app adds a virtual display in software, the size of the built-in one. macOS moves the desktop onto it, and the live feed and the phone follow it. It goes away when the lid opens. It uses a private macOS API (`CGVirtualDisplay`, as DeskPad and BetterDisplay do). If a macOS update removes that API, the log says so, and an HDMI dummy plug does the same job.
+
 ## Long calls: keeping the request in view
 
 A live model has a fixed context window. Every screen frame costs it a few

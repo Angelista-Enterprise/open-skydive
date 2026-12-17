@@ -477,6 +477,7 @@ fn state(shared: &Shared) -> Value {
         "working": shared.running.load(SeqCst),
         "live": shared.live.load(SeqCst),
         "phone_call": PHONE_CALL.load(SeqCst),
+        "lid_ok": crate::awake::lid_ready(),
         "mic_in": MIC_IN.load(SeqCst),
         "voice_out": VOICE_OUT.load(SeqCst),
         "review": review,
