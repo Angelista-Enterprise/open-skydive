@@ -2,8 +2,10 @@
 //!
 //! * `Block`: never executed (destructive shell commands and the like); the
 //!   model is told why.
+//! * `Confirm`: it sends, posts, pays or deletes something for good. Open
+//!   Skydive waits for your OK (or, with `confirm_sends` off, counts down).
 //! * `Review`: Open Skydive pauses for a few seconds with a visible countdown so
-//!   you can cancel (sending messages, permanent deletion, purchases).
+//!   you can cancel (admin commands, typing into password fields).
 //! * `Allow`: runs immediately.
 
 use crate::tools::{Action, Planned};
@@ -12,6 +14,7 @@ use crate::tools::{Action, Planned};
 pub enum Verdict {
     Allow,
     Review(String),
+    Confirm(String),
     Block(String),
 }
 
@@ -70,13 +73,38 @@ fn contains_bounded(hay: &str, pat: &str) -> bool {
 /// box, signing in or removing a filter isn't). Whole words only, so
 /// "postcard" or "payload" don't count.
 const RISKY_CLICK_WORDS: &[&str] = &[
-    "send", "submit", "post", "publish", "tweet", "delete", "erase", "trash", "permanently", "buy", "purchase",
-    "pay", "payment", "checkout", "transfer", "unsubscribe", "uninstall",
+    "send", "submit", "post", "publish", "tweet", "repost", "retweet", "delete", "erase", "trash", "permanently",
+    "buy", "purchase", "pay", "payment", "checkout", "transfer", "unsubscribe", "uninstall",
 ];
 /// Two-word phrases with the same weight.
 const RISKY_CLICK_PHRASES: &[&str] = &[
     "place order", "place your order", "order now", "empty trash", "cancel subscription", "cancel membership",
     "cancel plan", "cancel account", "cancel order", "delete account", "close account", "check out",
+    "share now", "confirm purchase", "confirm payment",
+];
+
+/// Buttons that only open something on their own ("Reply" opens a reply
+/// box, "Share" a share sheet) but post what was typed once there is
+/// text: after the agent has typed, they need an OK like "Post".
+const SUBMIT_AFTER_TYPING: &[&str] = &["reply", "comment", "respond", "answer", "share"];
+
+/// Labels of fields that only search, filter or go somewhere: Return there
+/// sends nothing to anyone.
+const LOOKUP_FIELD_WORDS: &[&str] = &["search", "find", "filter", "address", "url", "location", "jump", "lookup"];
+
+/// Labels of fields where Return sends what is in them.
+const COMPOSER_WORDS: &[&str] = &[
+    "message", "messages", "reply", "comment", "post", "tweet", "chat", "compose", "caption", "send", "dm",
+];
+const COMPOSER_PHRASES: &[&str] = &[
+    "what's on your mind", "what\u{2019}s on your mind", "start a post", "add a comment", "write a comment",
+    "text editor for creating", "what is happening", "what's happening", "type a message", "write a message",
+];
+
+/// Chat apps, where Return in the text box sends.
+const CHAT_APPS: &[&str] = &[
+    "messages", "slack", "discord", "whatsapp", "telegram", "signal", "microsoft teams", "teams", "messenger",
+    "wechat", "line", "skype", "zoom", "beeper",
 ];
 
 /// Field names that hold secrets or money details: typing into one is
@@ -101,6 +129,69 @@ pub fn sensitive_field(label: &str, secure: bool) -> Option<String> {
     let hit = words.iter().any(|w| SENSITIVE_FIELD_WORDS.contains(w))
         || SENSITIVE_FIELD_PHRASES.iter().any(|p| lower.contains(p));
     hit.then(|| format!("Type into \u{201c}{}\u{201d}", label.trim()))
+}
+
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}')
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether clicking something named `target` posts what the agent just
+/// typed ("Reply", "Comment", "Share").
+pub fn submits_typed(target: &str) -> bool {
+    words(target).iter().any(|w| SUBMIT_AFTER_TYPING.contains(&w.as_str()))
+}
+
+fn text_entry(role: &str) -> bool {
+    matches!(role, "AXTextArea" | "AXTextField" | "AXComboBox" | "AXSearchField")
+}
+
+/// Whether Return in this focused field sends what is in it: a field named
+/// like a message box, or any text box in a chat app. Never a search,
+/// address or filter field.
+pub fn return_sends(role: &str, label: &str, app: Option<&str>) -> bool {
+    if !text_entry(role) || role == "AXSearchField" {
+        return false;
+    }
+    let w = words(label);
+    if w.iter().any(|x| LOOKUP_FIELD_WORDS.contains(&x.as_str())) {
+        return false;
+    }
+    let lower = label.to_lowercase();
+    w.iter().any(|x| COMPOSER_WORDS.contains(&x.as_str()))
+        || COMPOSER_PHRASES.iter().any(|p| lower.contains(p))
+        || app.is_some_and(|a| CHAT_APPS.contains(&a.to_lowercase().trim()))
+}
+
+/// Why pressing `combo` with this element focused sends, posts or deletes
+/// something, so it needs an OK first. None for an ordinary key.
+///
+/// - Return in a message box (or any text box in a chat app) sends it.
+/// - Cmd+Return or Ctrl+Return in any text box sends it in most apps
+///   (Gmail, LinkedIn, X, Slack's edit box), except search and address bars.
+/// - Return or Space on a focused button presses it, so a button named
+///   like "Post" counts.
+pub fn send_key(combo: &str, role: &str, label: &str, app: Option<&str>) -> Option<String> {
+    let n = normalise_combo(combo);
+    let (mods, key) = n.rsplit_once('+').map(|(m, k)| (m.to_string(), k.to_string())).unwrap_or((String::new(), n.clone()));
+    let enter = matches!(key.as_str(), "enter" | "return" | "kp_enter");
+    let place = if label.trim().is_empty() { "the text box".to_string() } else { format!("\u{201c}{}\u{201d}", label.trim()) };
+    if (enter || key == "space") && mods.is_empty() && !text_entry(role) && risky_click(label) {
+        return Some(format!("Press \u{201c}{}\u{201d}", label.trim()));
+    }
+    if !enter {
+        return None;
+    }
+    match mods.as_str() {
+        "" if return_sends(role, label, app) => Some(format!("Press Return to send what is in {place}")),
+        "cmd" | "ctrl" if text_entry(role) && role != "AXSearchField" && !words(label).iter().any(|x| LOOKUP_FIELD_WORDS.contains(&x.as_str())) => {
+            Some(format!("Press {} to send what is in {place}", if mods == "cmd" { "\u{2318}Return" } else { "Ctrl+Return" }))
+        }
+        _ => None,
+    }
 }
 
 /// Whether clicking something named `target` can't be undone.
@@ -160,8 +251,8 @@ pub fn check(p: &Planned) -> Verdict {
         }
         Action::Click { target: Some(t), .. } if !p.sensitive && risky_click(t) => {
             // The model didn't flag it, but the name says it can't be undone.
-            log::info!("guard: \u{201c}{t}\u{201d} sends, deletes or pays: review first");
-            return Verdict::Review(format!("Click \u{201c}{t}\u{201d}"));
+            log::info!("guard: \u{201c}{t}\u{201d} sends, deletes or pays: confirm first");
+            return Verdict::Confirm(format!("Click \u{201c}{t}\u{201d}"));
         }
         Action::OpenUrl { url, .. } => {
             let l = url.trim().to_lowercase();
@@ -172,7 +263,8 @@ pub fn check(p: &Planned) -> Verdict {
         _ => {}
     }
     if p.sensitive {
-        return Verdict::Review(
+        // The model says this sends, submits, pays, shares or deletes.
+        return Verdict::Confirm(
             p.reason
                 .clone()
                 .filter(|r| !r.trim().is_empty())
@@ -225,9 +317,10 @@ mod tests {
             check(&planned(Action::Key { combo: "Shift+Cmd+Backspace".into() }, false)),
             Verdict::Review(_)
         ));
+        // The model flagged it as sending or deleting: that waits for an OK.
         assert!(matches!(
             check(&planned(Action::Click { at: Some((1.0, 1.0)), button: "left".into(), clicks: 1, target: None }, true)),
-            Verdict::Review(_)
+            Verdict::Confirm(_)
         ));
     }
 
@@ -236,11 +329,67 @@ mod tests {
     }
 
     #[test]
-    fn clicks_that_cannot_be_undone_are_reviewed() {
-        for t in ["Send", "Post", "Delete conversation", "Buy now", "Place order", "Proceed to checkout", "Pay $12.99", "Move to Trash", "Unsubscribe", "Cancel subscription", "Submit application"] {
+    fn clicks_that_cannot_be_undone_wait_for_an_ok() {
+        for t in ["Send", "Post", "Delete conversation", "Buy now", "Place order", "Proceed to checkout", "Pay $12.99", "Move to Trash", "Unsubscribe", "Cancel subscription", "Submit application", "Repost", "Share now"] {
             assert!(risky_click(t), "{t}");
-            assert!(matches!(check(&planned(click(t), false)), Verdict::Review(_)), "{t}");
+            assert!(matches!(check(&planned(click(t), false)), Verdict::Confirm(_)), "{t}");
         }
+    }
+
+    #[test]
+    fn reply_and_comment_post_only_what_was_typed() {
+        for t in ["Reply", "Comment", "Share", "Post reply"] {
+            assert!(submits_typed(t) || risky_click(t), "{t}");
+        }
+        for t in ["Like", "Sign in", "View job", "Close", "Sharepoint"] {
+            assert!(!submits_typed(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn return_in_a_message_box_sends() {
+        // Named like a message box, in any app.
+        for (role, label) in [
+            ("AXTextArea", "Message #design"),
+            ("AXTextArea", "Add a comment\u{2026}"),
+            ("AXTextArea", "Post text"),
+            ("AXTextArea", "What's on your mind, Sam?"),
+            ("AXTextField", "Type a message"),
+            ("AXTextArea", "Text editor for creating content"),
+        ] {
+            assert!(send_key("return", role, label, Some("Google Chrome")).is_some(), "{label}");
+            assert!(send_key("Enter", role, label, None).is_some(), "{label}");
+        }
+        // Any text box in a chat app.
+        assert!(send_key("return", "AXTextArea", "", Some("Messages")).is_some());
+        assert!(send_key("return", "AXTextField", "", Some("Slack")).is_some());
+    }
+
+    #[test]
+    fn cmd_return_sends_from_any_text_box() {
+        assert!(send_key("cmd+return", "AXTextArea", "", Some("Google Chrome")).is_some());
+        assert!(send_key("Command+Enter", "AXTextArea", "Message Body", None).is_some());
+        assert!(send_key("ctrl+enter", "AXTextField", "Subject", None).is_some());
+    }
+
+    #[test]
+    fn return_elsewhere_is_ordinary() {
+        // Searching, going to an address, a new line in a document.
+        assert_eq!(send_key("return", "AXTextField", "Address and search bar", Some("Google Chrome")), None);
+        assert_eq!(send_key("return", "AXSearchField", "Search", Some("Slack")), None);
+        assert_eq!(send_key("cmd+return", "AXTextField", "Search messages", Some("Slack")), None);
+        assert_eq!(send_key("return", "AXTextArea", "", Some("Notes")), None);
+        assert_eq!(send_key("return", "AXTextArea", "Body", Some("TextEdit")), None);
+        assert_eq!(send_key("shift+return", "AXTextArea", "Message #design", Some("Slack")), None);
+        assert_eq!(send_key("cmd+c", "AXTextArea", "Message #design", Some("Slack")), None);
+        assert_eq!(send_key("tab", "AXTextArea", "Message", None), None);
+    }
+
+    #[test]
+    fn return_on_a_focused_post_button_presses_it() {
+        assert!(send_key("return", "AXButton", "Post", None).is_some());
+        assert!(send_key("space", "AXButton", "Send", None).is_some());
+        assert_eq!(send_key("return", "AXButton", "Next", None), None);
     }
 
     #[test]

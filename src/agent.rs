@@ -54,6 +54,9 @@ pub(crate) const PRESSED: &str = "(pressed without moving the pointer)";
 const HISTORY_TAIL: usize = 30;
 /// Most model calls for one chat reply when it uses skills/MCP tools.
 const CHAT_TOOL_ROUNDS: usize = 8;
+/// A "Reply" or "Comment" click this soon after the agent typed posts
+/// what it typed.
+const TYPED_POSTS_WITHIN: Duration = Duration::from_secs(600);
 
 enum Ev {
     Text(String),
@@ -126,6 +129,11 @@ pub struct Agent {
     /// A click refused because something else was at its point: the
     /// same click again goes through (the model looked and insists).
     refused_click: Option<((i32, i32), String)>,
+    /// The user gave an OK for the action now running: don't ask twice.
+    confirmed: bool,
+    /// When the agent last typed text: a "Reply" or "Comment" click after
+    /// it posts that text.
+    typed_at: Option<Instant>,
 }
 
 /// Opening or quitting the same thing again and again is a loop: the model
@@ -243,6 +251,8 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 browser: None,
                 repeats: Repeats::default(),
                 refused_click: None,
+                confirmed: false,
+                typed_at: None,
             };
             agent.main_loop();
         })
@@ -1451,7 +1461,7 @@ impl Agent {
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("{} can change or delete data", tool.name));
-            match self.review(&desc, &reason) {
+            match self.review(&desc, &reason, false) {
                 ReviewOutcome::Approved => {}
                 ReviewOutcome::Cancelled => {
                     self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
@@ -1540,6 +1550,87 @@ impl Agent {
         }
     }
 
+    /// "Reply", "Comment" or "Share" after the agent typed: that posts the
+    /// text, so it waits for an OK like a click on "Post".
+    fn typed_verdict(&self, planned: &tools::Planned) -> Verdict {
+        if !self.confirm_sends() {
+            return Verdict::Allow;
+        }
+        match &planned.action {
+            Action::Click { target: Some(t), .. } if self.typed_recently() && guard::submits_typed(t) => {
+                log::info!("guard: \u{201c}{t}\u{201d} after typing posts the text: confirm first");
+                Verdict::Confirm(format!("Click \u{201c}{t}\u{201d} to post what was typed"))
+            }
+            _ => Verdict::Allow,
+        }
+    }
+
+    /// Settings › Behavior › "Wait for my OK…". Off turns every check
+    /// added with it off too (the real button, Return to send, Reply after
+    /// typing), so a misfire can be switched off at once.
+    fn confirm_sends(&self) -> bool {
+        self.shared.config.read().behavior.confirm_sends
+    }
+
+    fn typed_recently(&self) -> bool {
+        self.typed_at.is_some_and(|t| t.elapsed() < TYPED_POSTS_WITHIN)
+    }
+
+    /// Wait for the user's OK before something that sends or posts, found
+    /// only as it is about to happen (the real button under a click, Return
+    /// in a message box). Ok(None): go ahead. Ok(Some(text)): cancelled,
+    /// tell the model. Err: stopped.
+    fn confirm_here(&mut self, what: &str, reason: &str) -> Result<Option<String>> {
+        if self.confirmed {
+            return Ok(None);
+        }
+        log::info!("guard: {reason}: waiting for an OK");
+        match self.review(what, reason, true) {
+            ReviewOutcome::Approved => {
+                self.confirmed = true;
+                self.shared.set_status(Status::Acting(what.to_string()));
+                Ok(None)
+            }
+            ReviewOutcome::Cancelled => {
+                self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
+                self.log("review", &format!("cancelled: {reason}"));
+                Ok(Some("not done: the user cancelled this during review. Do not retry it unless they ask.".into()))
+            }
+            ReviewOutcome::Stopped => Err(Interrupted.into()),
+        }
+    }
+
+    /// Why this key, with what is focused now, sends or posts something.
+    fn send_key_reason(&self, combo: &str) -> Option<String> {
+        if !self.confirm_sends() {
+            return None;
+        }
+        let n = guard::normalise_combo(combo);
+        if !(n.ends_with("enter") || n.ends_with("return") || n.ends_with("space")) {
+            return None;
+        }
+        let (field, _, _) = ax::focused()?;
+        let app = crate::apps::front();
+        let why = guard::send_key(combo, &field.role, &field.label, app.as_deref())?;
+        log::info!("guard: {combo} in {} ({}) sends: confirm first", field.describe(), app.unwrap_or_default());
+        Some(why)
+    }
+
+    /// Why typing this text, with what is focused now, sends it: a line
+    /// break in a message box.
+    fn send_text_reason(&self, text: &str) -> Option<String> {
+        if !self.confirm_sends() || !text.contains('\n') {
+            return None;
+        }
+        let (field, _, _) = ax::focused()?;
+        let app = crate::apps::front();
+        if !guard::return_sends(&field.role, &field.label, app.as_deref()) {
+            return None;
+        }
+        log::info!("guard: a line break in {} sends: confirm first", field.describe());
+        Some(format!("Type and send \u{201c}{}\u{201d}", crate::tools::ellipsize(text.trim(), 60)))
+    }
+
     fn execute_inner(&mut self, call: &ToolCall) -> (String, After) {
         if let Some(r) = self.execute_extension(call) {
             return r;
@@ -1553,19 +1644,27 @@ impl Agent {
         };
         let desc = planned.action.describe();
 
+        self.confirmed = false;
         let verdict = match guard::check(&planned) {
-            Verdict::Allow => self.field_verdict(&planned),
+            Verdict::Allow => match self.field_verdict(&planned) {
+                Verdict::Allow => self.typed_verdict(&planned),
+                v => v,
+            },
             v => v,
         };
-        match verdict {
-            Verdict::Allow => {}
+        let (reason, waits) = match verdict {
+            Verdict::Allow => (None, false),
             Verdict::Block(why) => {
                 self.shared.push_feed(FeedKind::Error, why.clone());
                 self.log("blocked", &format!("{desc}: {why}"));
                 return (why, After::Continue);
             }
-            Verdict::Review(reason) => match self.review(&desc, &reason) {
-                ReviewOutcome::Approved => {}
+            Verdict::Review(reason) => (Some(reason), false),
+            Verdict::Confirm(reason) => (Some(reason), true),
+        };
+        if let Some(reason) = reason {
+            match self.review(&desc, &reason, waits) {
+                ReviewOutcome::Approved => self.confirmed = true,
                 ReviewOutcome::Cancelled => {
                     self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
                     self.log("review", &format!("cancelled: {reason}"));
@@ -1575,7 +1674,7 @@ impl Agent {
                     );
                 }
                 ReviewOutcome::Stopped => return ("stopped by the user".into(), After::Interrupt),
-            },
+            }
         }
 
         // The whole action, not its short description: two different
@@ -1766,6 +1865,19 @@ impl Agent {
                     },
                 };
                 self.refused_click = None;
+                // The button the click really lands on: "Post" even when the
+                // model called it "the blue button", or "Reply" after typing.
+                if board.is_none() && !self.confirmed && self.confirm_sends() {
+                    let lands_on = match &check {
+                        ax::Check::Hit(e) | ax::Check::Moved { to: e, .. } | ax::Check::Wrong { under: e } => Some(e.label.trim().to_string()),
+                        ax::Check::Unknown => None,
+                    };
+                    if let Some(l) = lands_on.filter(|l| guard::risky_click(l) || (self.typed_recently() && guard::submits_typed(l)))
+                        && let Some(msg) = self.confirm_here(&action.describe(), &format!("Click \u{201c}{l}\u{201d}"))?
+                    {
+                        return ok(&msg);
+                    }
+                }
                 if board.is_none() && *clicks == 1 && button_from(button) == enigo::Button::Left {
                     let known = match &check {
                         ax::Check::Hit(e) | ax::Check::Moved { to: e, .. } => Some(e),
@@ -1868,7 +1980,14 @@ impl Agent {
             }
             Action::Type { text } => {
                 self.focus_for_keys()?;
+                if let Some(why) = self.send_text_reason(text) {
+                    if let Some(msg) = self.confirm_here(&action.describe(), &why)? {
+                        return ok(&msg);
+                    }
+                    self.focus_for_keys()?;
+                }
                 self.ctl_mut()?.type_text(text)?;
+                self.typed_at = Some(Instant::now());
                 ok(&typed_result(text))
             }
             Action::Key { combo } => {
@@ -1876,6 +1995,12 @@ impl Agent {
                 // knows (it often means another app).
                 let quits = guard::normalise_combo(combo) == guard::normalise_combo("cmd+q");
                 self.focus_for_keys()?;
+                if let Some(why) = self.send_key_reason(combo) {
+                    if let Some(msg) = self.confirm_here(&action.describe(), &why)? {
+                        return ok(&msg);
+                    }
+                    self.focus_for_keys()?;
+                }
                 let front = if quits { crate::apps::front() } else { None };
                 self.ctl_mut()?.key_combo(combo)?;
                 match front {
@@ -2267,13 +2392,20 @@ impl Agent {
         true
     }
 
-    fn review(&mut self, desc: &str, reason: &str) -> ReviewOutcome {
-        let secs = self.shared.config.read().behavior.review_seconds.max(0.0);
+    /// Pause before an action. `waits`: it sends, posts, pays or deletes,
+    /// so it waits for an explicit OK (unless `confirm_sends` is off, when
+    /// it counts down like the rest).
+    fn review(&mut self, desc: &str, reason: &str, waits: bool) -> ReviewOutcome {
+        let (secs, waits) = {
+            let b = &self.shared.config.read().behavior;
+            (b.review_seconds.max(0.0), waits && b.confirm_sends)
+        };
         let review = Review {
             description: desc.to_string(),
             reason: reason.to_string(),
             started: Instant::now(),
             duration: Duration::from_secs_f32(secs),
+            waits,
         };
         self.shared.set_status(Status::Review(review.clone()));
         self.log("review", reason);
@@ -2283,7 +2415,7 @@ impl Agent {
             }
             // A task from the phone waits for an answer there: the phone
             // may not be looked at within the countdown.
-            if review.remaining().is_zero() && !(secs > 0.0 && (crate::telegram::hold_reviews() || crate::phone::hold_reviews())) {
+            if !waits && review.remaining().is_zero() && !(secs > 0.0 && (crate::telegram::hold_reviews() || crate::phone::hold_reviews())) {
                 return ReviewOutcome::Approved;
             }
             match self.rx.recv_timeout(Duration::from_millis(30)) {

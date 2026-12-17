@@ -36,4 +36,4 @@ The answer says which case it is; poll `skydive_status` and try again when
 | `skydive_find` | Where a labelled control is in the front window (Accessibility), in screen points. |
 
 The app must be running. Tasks go through the same guard as typed ones:
-sending, deleting and paying still get the review countdown.
+sending, posting, paying and deleting still wait for the user's OK.

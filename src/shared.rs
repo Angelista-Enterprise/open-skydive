@@ -40,13 +40,34 @@ pub struct Review {
     pub reason: String,
     pub started: Instant,
     pub duration: Duration,
+    /// It sends, posts, pays or deletes: no countdown, it waits for an OK.
+    pub waits: bool,
 }
 
 impl Review {
+    /// "3s" while counting down; "OK?" when it waits for the user.
+    pub fn short(&self) -> String {
+        if self.waits { "OK?".into() } else { format!("{:.0}s", self.remaining().as_secs_f32().ceil()) }
+    }
+    /// The line under the card.
+    pub fn hint(&self) -> String {
+        if self.waits {
+            "Waiting for your OK".into()
+        } else {
+            format!("Continuing in {:.0}s", self.remaining().as_secs_f32().ceil())
+        }
+    }
+    /// The approve button's word.
+    pub fn go(&self) -> &'static str {
+        if self.waits { "Approve" } else { "Continue" }
+    }
     pub fn remaining(&self) -> Duration {
         self.duration.saturating_sub(self.started.elapsed())
     }
     pub fn progress(&self) -> f32 {
+        if self.waits {
+            return 0.0;
+        }
         if self.duration.is_zero() {
             return 1.0;
         }
