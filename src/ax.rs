@@ -70,6 +70,33 @@ pub fn actionable(role: &str) -> bool {
     ACTIONABLE.contains(&role)
 }
 
+/// How long a click that changed nothing marks its spot as dead.
+pub const DEAD_FOR: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Whether two recent clicks that changed nothing landed near `p`.
+pub fn dead_spot(spots: &[((i32, i32), std::time::Instant)], p: (i32, i32), now: std::time::Instant) -> bool {
+    spots
+        .iter()
+        .filter(|(q, at)| now.duration_since(*at) < DEAD_FOR && ((q.0 - p.0) as f64).hypot((q.1 - p.1) as f64) <= 24.0)
+        .count()
+        >= 2
+}
+
+/// The card or icon that `caption` is the name under: an actionable
+/// element at least 32 pt square, right above it (overlapping or at most
+/// 16 pt up), spanning the caption's middle.
+pub fn tile_above(caption: &Element, near: &[Element]) -> Option<Element> {
+    let (cx, cy) = caption.center();
+    let top = caption.frame.1;
+    near.iter()
+        .filter(|e| actionable(&e.role) && e.frame.2 >= 32.0 && e.frame.3 >= 32.0)
+        .filter(|e| cx >= e.frame.0 && cx <= e.frame.0 + e.frame.2 && !e.contains((cx, cy)))
+        .map(|e| (top - (e.frame.1 + e.frame.3), e))
+        .filter(|(gap, e)| *gap <= 16.0 && *gap >= -e.frame.3 / 2.0)
+        .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
+        .map(|(_, e)| e.clone())
+}
+
 /// Roles whose click is a plain press, safe to do through AXPress. Not
 /// fields (they need the caret where the click is), cells, rows, sliders
 /// or combo boxes (where the click lands matters).
@@ -1131,6 +1158,35 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_caption_under_a_card_clicks_the_card() {
+        // From a live call: "Work" found on the screenshot under Chrome's
+        // profile card (an AXButton "Google Chrome", 128 pt square); six
+        // clicks on the text changed nothing.
+        let card = Element { role: "AXButton".into(), label: "Google Chrome".into(), frame: (403.0, 414.0, 128.0, 128.0) };
+        let caption = Element { role: "AXFound".into(), label: "Work".into(), frame: (402.0, 533.0, 142.0, 65.0) };
+        assert_eq!(tile_above(&caption, std::slice::from_ref(&card)), Some(card.clone()));
+        // A button far above, or beside, isn't its card.
+        let high = Element { frame: (403.0, 300.0, 128.0, 128.0), ..card.clone() };
+        assert_eq!(tile_above(&caption, &[high]), None);
+        let beside = Element { frame: (600.0, 414.0, 128.0, 128.0), ..card.clone() };
+        assert_eq!(tile_above(&caption, &[beside]), None);
+        // Small things (a checkbox) aren't cards.
+        let small = Element { frame: (460.0, 510.0, 20.0, 20.0), ..card };
+        assert_eq!(tile_above(&caption, &[small]), None);
+    }
+
+    #[test]
+    fn a_third_click_on_a_dead_spot_is_held() {
+        let t = std::time::Instant::now();
+        let mut spots = vec![((473, 566), t)];
+        assert!(!dead_spot(&spots, (473, 566), t));
+        spots.push(((480, 553), t));
+        assert!(dead_spot(&spots, (471, 561), t), "same spot, aimed differently");
+        assert!(!dead_spot(&spots, (470, 406), t), "somewhere else");
+        assert!(!dead_spot(&spots, (473, 566), t + DEAD_FOR), "forgotten after a while");
+    }
 
 
     #[test]

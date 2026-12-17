@@ -628,6 +628,7 @@ impl Agent {
                                 }
                                 if let Some(p) = click_at {
                                     stuck.record(p, changed);
+                                    self.note_click(changed);
                                     let target = call.args.get("target").and_then(|v| v.as_str()).unwrap_or("");
                                     reclick.record(target, p, changed, Instant::now());
                                     if !changed {
