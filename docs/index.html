@@ -134,7 +134,8 @@
         <h1>Tell your computer what to do. <br />Watch it happen.</h1>
         <p class="lede">
           An open-source alternative to OpenAI Skydive. Talk or type: it sees your screen, moves
-          the mouse, clicks, types and talks back, with any model, local or hosted.
+          the mouse, clicks, types and talks back, with any model, local or hosted. And now it
+          goes with you: run it from your phone, even with the lid closed.
         </p>
         <div class="links">
           <a class="button" href="#quick-start">Get started free <span>→</span></a>
@@ -221,17 +222,9 @@
       </section>
 
       <section id="features">
-        <p class="eyebrow">Features</p>
-        <h2>One app: any model, voice, reflexes and tools</h2>
+        <p class="eyebrow">What's different</p>
+        <h2>Not tied to your desk, and its clicks are checked</h2>
         <div class="grid">
-          <div>
-            <h3>Any model</h3>
-            <p>Ollama, LM Studio and vLLM on your own Mac, or OpenAI, Anthropic, OpenRouter and other OpenAI-compatible servers.</p>
-          </div>
-          <div>
-            <h3>Live voice calls</h3>
-            <p>Talk with Gemini Live or OpenAI Realtime while it watches your screen. First spoken audio in 0.6–0.7 s with Gemini Live.</p>
-          </div>
           <div>
             <h3>Your Mac on your phone</h3>
             <p>See the screen live, call the agent, type a task, tap to click and hear the Mac's sound, from anywhere over <a href="https://github.com/Rikinshah787/open-skydive/blob/main/docs/phone.md">Tailscale</a>, even with the lid closed.</p>
@@ -241,22 +234,37 @@
             <p>Every click names its target and macOS Accessibility checks the point first. An optional decision model settles the unsure ones in about 0.1 s.</p>
           </div>
           <div>
+            <h3>Live voice calls</h3>
+            <p>Talk with Gemini Live or OpenAI Realtime while it watches your screen. First spoken audio in 0.6–0.7 s with Gemini Live.</p>
+          </div>
+          <div>
             <h3>42 ms reflexes</h3>
             <p>A local engine clicks coloured targets with no model in the loop, for anything that needs a reaction.</p>
           </div>
           <div>
-            <h3>Extensible</h3>
-            <p>12 bundled skills, your own <code>SKILL.md</code> skills, and tools from any MCP server.</p>
+            <h3>Any model</h3>
+            <p>Ollama, LM Studio and vLLM on your own Mac, or OpenAI, Anthropic, OpenRouter and other OpenAI-compatible servers.</p>
           </div>
           <div>
             <h3>Private by default</h3>
             <p>Screenshots, video and audio are never written to disk. With a local model, your screen stays on your Mac.</p>
           </div>
           <div>
+            <h3>Extensible</h3>
+            <p>12 bundled skills, your own <code>SKILL.md</code> skills, and tools from any MCP server.</p>
+          </div>
+          <div>
             <h3>Instant voice control</h3>
             <p>“Stop”, “wait” and “go ahead” are recognised on your Mac and act immediately, with no round trip to a model.</p>
           </div>
         </div>
+        <p class="callout rec">
+          <b>Recommended: the decision model.</b> For the best click accuracy, add a
+          <a href="https://docs.typesafe.ai/introduction">TypeSafe Jev</a> key in
+          <b>Settings → Decision model (Jev)</b>. When the click rules are unsure, Jev settles the
+          click in about a tenth of a second and finds icons nothing names. In end-to-end tests it
+          took clicks on unnamed icon buttons from 0/3 to 3/3. Without a key, nothing changes.
+        </p>
       </section>
 
       <section id="phone">
@@ -268,6 +276,11 @@
           data and away from home over <a href="https://tailscale.com">Tailscale</a>. Nothing to
           install on the phone, and no relay server in between.
         </p>
+        <div class="phones">
+          <div><img src="phone-call.png" alt="The phone page in a live call: the Mac's screen at the top, the agent speaking, End and Mute buttons" loading="lazy" /><b>Call it</b><span>Talk while it works on your screen</span></div>
+          <div><img src="phone-review.png" alt="The phone page asking to approve sending a message to #design, with Cancel and Approve" loading="lazy" /><b>Approve from anywhere</b><span>Risky steps wait for your tap</span></div>
+          <div><img src="phone-control.png" alt="The phone page in control mode: tap to click on the Mac's screen, a key row and a text box that types on the Mac" loading="lazy" /><b>Take the controls</b><span>Tap to click, type and press keys</span></div>
+        </div>
         <div class="grid">
           <div>
             <h3>See the whole screen</h3>
