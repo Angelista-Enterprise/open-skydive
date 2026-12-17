@@ -233,6 +233,14 @@ fn typed(text: &str) -> Option<Cmd> {
         if matches!(first.as_str(), "a" | "an" | "the" | "my" | "some" | "out" | "up" | "in" | "into" | "it" | "this" | "that") {
             return None;
         }
+        // "type hello and press enter", "type hi in the search box": a task
+        // with words to type in it, not the words themselves (quote them to
+        // type them as they are).
+        let l = format!(" {} ", rest.to_lowercase());
+        const TASKY: &[&str] = &[" and ", " then ", " in the ", " into ", " on the ", " to the ", " please ", " for me "];
+        if TASKY.iter().any(|t| l.contains(t)) {
+            return None;
+        }
         rest.to_string()
     };
     (!words.is_empty() && words.chars().count() <= 200 && !words.contains('\n')).then_some(Cmd::Type(words))
@@ -378,6 +386,10 @@ mod tests {
 
     #[test]
     fn clicks_and_typing_at_the_pointer() {
+        assert_eq!(p("type hello and press enter"), None);
+        assert_eq!(p("type hi in the search box"), None);
+        assert_eq!(p("type hello please"), None);
+        assert_eq!(p("type \"rock and roll\""), Some(Cmd::Type("rock and roll".into())));
         assert_eq!(p("click"), Some(Cmd::Click { button: "left", count: 1 }));
         assert_eq!(p("Click here."), Some(Cmd::Click { button: "left", count: 1 }));
         assert_eq!(p("double-click it"), Some(Cmd::Click { button: "left", count: 2 }));

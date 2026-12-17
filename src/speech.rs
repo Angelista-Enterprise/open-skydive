@@ -298,7 +298,7 @@ fn synthesize(api: &ApiTts, voice: Option<&str>, text: &str) -> anyhow::Result<P
     let status = resp.status();
     if !status.is_success() {
         let msg = resp.text().unwrap_or_default();
-        anyhow::bail!("speech server {status}: {}", crate::redact::redact(&msg.chars().take(200).collect::<String>()));
+        anyhow::bail!("speech server {status}: {}", crate::redact::redact(&msg).chars().take(200).collect::<String>());
     }
     let bytes = resp.bytes()?;
     let path = std::env::temp_dir().join(format!(

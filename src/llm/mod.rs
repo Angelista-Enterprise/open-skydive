@@ -247,7 +247,7 @@ pub fn list_models(cfg: &ModelConfig) -> Result<Vec<String>> {
 /// Turn a non-success HTTP response into a readable error.
 pub fn http_error(resp: reqwest::blocking::Response) -> anyhow::Error {
     let status = resp.status();
-    let body = resp.text().unwrap_or_default();
+    let body = crate::redact::redact(&resp.text().unwrap_or_default());
     let msg = serde_json::from_str::<Value>(&body)
         .ok()
         .and_then(|v| {

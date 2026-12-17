@@ -126,15 +126,26 @@ pub fn behind_us() -> Option<String> {
 /// can't be activated.
 #[cfg(target_os = "macos")]
 pub fn activate(name: &str) -> bool {
-    use objc2_app_kit::{NSApplicationActivationOptions, NSWorkspace};
+    use objc2_app_kit::{NSApplicationActivationOptions, NSApplicationActivationPolicy, NSWorkspace};
     let apps = NSWorkspace::sharedWorkspace().runningApplications();
+    // Only apps with windows and a Dock icon ("Google Chrome Helper" and
+    // background copies can't come to the front); the exact name first.
+    let mut best = None;
     for i in 0..apps.count() {
         let app = apps.objectAtIndex(i);
-        if app.localizedName().is_some_and(|n| same_app(&n.to_string(), name)) {
-            return app.activateWithOptions(NSApplicationActivationOptions::empty());
+        if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
+            continue;
+        }
+        let Some(n) = app.localizedName().map(|n| n.to_string()) else { continue };
+        if n.eq_ignore_ascii_case(name) {
+            best = Some(app);
+            break;
+        }
+        if best.is_none() && same_app(&n, name) {
+            best = Some(app);
         }
     }
-    false
+    best.is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::empty()))
 }
 
 #[cfg(not(target_os = "macos"))]

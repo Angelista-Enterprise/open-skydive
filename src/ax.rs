@@ -349,6 +349,14 @@ pub fn uncovered(named: Vec<Element>, on_top: impl Fn(&Element) -> bool) -> Vec<
     if top.is_empty() { named } else { top }
 }
 
+/// Whether `label` itself carries the ordinal word in `target` ("Last name
+/// (optional)" for "Last name"): then that control is meant, not a position.
+pub fn label_says_ordinal(label: &str, target: &str) -> bool {
+    let Some(word) = target.split_whitespace().find(|w| ordinal(&format!("{w} zebra")).is_some()) else { return false };
+    let word = word.to_lowercase();
+    label.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == word)
+}
+
 /// "second View job", "the 3rd Reply", "last Like": the position asked
 /// for (1-based, -1 for last) and the label without it. From freefall's
 /// live/resolve.py.
@@ -1023,6 +1031,10 @@ mod tests {
         assert_eq!(ordinal("last Like"), Some((-1, "Like".into())));
         assert_eq!(ordinal("Reply on the first one"), Some((1, "Reply on".into())));
         assert_eq!(ordinal("View job"), None);
+        assert!(label_says_ordinal("Last name (optional)", "Last name"));
+        assert!(label_says_ordinal("First name", "first name"));
+        assert!(!label_says_ordinal("View job", "second View job"));
+        assert!(!label_says_ordinal("Reply", "Reply"));
         assert_eq!(ordinal("first"), None);
         let el = |x: f64, y: f64| Element { role: "AXButton".into(), label: "Reply".into(), frame: (x, y, 50.0, 20.0) };
         // Same row a few points apart reads left to right.

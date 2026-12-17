@@ -19,7 +19,7 @@ static KNOWN: RwLock<Vec<String>> = RwLock::new(Vec::new());
 /// Prefixes that only ever start a credential.
 const PREFIXES: &[&str] = &[
     "sk-", "sk_", "AIza", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "xoxb-", "xoxp-", "hf_", "glpat-",
-    "AKIA", "ya29.",
+    "AKIA", "ya29.", "gsk_", "xai-", "pplx-", "r8_", "nvapi-",
 ];
 /// Field names whose value is a secret: `key=…`, `"api_key": "…"`, `x-goog-api-key: …`.
 const FIELDS: &[&str] = &[
@@ -30,7 +30,9 @@ const FIELDS: &[&str] = &[
 /// Remember a key this app loaded so it is scrubbed wherever it shows up.
 pub fn remember(key: &str) {
     let k = key.trim();
-    if k.len() < MIN_SECRET {
+    // Placeholder keys for local servers ("lm-studio", "ollama") are
+    // ordinary words: scrubbing them would mangle messages.
+    if k.len() < MIN_SECRET || !looks_secret(k) {
         return;
     }
     let mut known = KNOWN.write();
@@ -50,6 +52,11 @@ pub fn redact(text: &str) -> String {
     let s = apply(&s, fields(&s));
     let s = apply(&s, prefixed(&s));
     apply(&s, url_credentials(&s))
+}
+
+/// A token, not a word: it has a digit, or it is long.
+fn looks_secret(v: &str) -> bool {
+    v.len() >= 16 || (v.len() >= MIN_VALUE && v.bytes().any(|c| c.is_ascii_digit()))
 }
 
 fn is_tok(c: u8) -> bool {
@@ -91,7 +98,7 @@ fn schemes(s: &str) -> Vec<(usize, usize)> {
             while e < b.len() && is_tok(b[e]) {
                 e += 1;
             }
-            if e - t >= MIN_VALUE {
+            if looks_secret(&s[t..e]) {
                 spans.push((t, e));
             }
         }
@@ -131,7 +138,10 @@ fn fields(s: &str) -> Vec<(usize, usize)> {
             } else {
                 value_end(b, j)
             };
-            if e - j >= MIN_VALUE {
+            // Authorization values go whatever they look like; other
+            // fields only when the value looks like a token ("key: Escape"
+            // and "token: expired" are words).
+            if e > j && (*name == "authorization" || looks_secret(&s[j..e])) {
                 spans.push((j, e));
             }
         }
@@ -172,11 +182,26 @@ fn url_credentials(s: &str) -> Vec<(usize, usize)> {
         while end < b.len() && !b[end].is_ascii_whitespace() && !b"\"'<>".contains(&b[end]) {
             end += 1;
         }
-        // Up to the last "@" before the path: the password may hold "/" or "@".
-        if let Some(at) = s[start..end].rfind('@')
-            && at > 0
-            && !s[start..start + at].starts_with(MARK)
-        {
+        let tok = &s[start..end];
+        if tok.starts_with(MARK) {
+            continue;
+        }
+        // "user:pass@host": a colon before any "/" and an "@" after it. The
+        // password may hold "/" or "@", so up to the last "@". A path or
+        // query with "@" in it (medium.com/@user, ?email=a@b.c) is not this.
+        let at = match (tok.find(':'), tok.find(['/', '?', '#']), tok.rfind('@')) {
+            (Some(c), slash, Some(at))
+                if slash.is_none_or(|sl| c < sl)
+                    && at > c
+                    // host:port/path@x is a port, not a password
+                    && !tok[c + 1..slash.unwrap_or(tok.len())].bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                Some(at)
+            }
+            // "user@host" with no password: the "@" before the path.
+            (_, slash, _) => tok[..slash.unwrap_or(tok.len())].rfind('@'),
+        };
+        if let Some(at) = at.filter(|&a| a > 0) {
             spans.push((start, start + at));
         }
     }
@@ -212,6 +237,8 @@ mod tests {
         let out = redact("403: API key loaded-key-7f3a9c1e is not valid");
         assert_eq!(out, "403: API key [redacted] is not valid");
         remember("short");
+        remember("lm-studio");
+        assert_eq!(redact("start lm-studio first"), "start lm-studio first");
         assert_eq!(redact("a short note"), "a short note");
     }
 
@@ -241,6 +268,11 @@ mod tests {
             "press key: Enter",
             "https://generativelanguage.googleapis.com/v1beta/models",
             "the session ended: deadline exceeded",
+            "basic settings are wrong",
+            "GET http://localhost:8080/a@b failed",
+            "invalid token: expired",
+            "press key: Escape",
+            "see https://medium.com/@user/post and https://x.com/a?email=me@x.com",
         ] {
             assert_eq!(redact(text), text);
         }

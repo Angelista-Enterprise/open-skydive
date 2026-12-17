@@ -267,9 +267,9 @@ fn open(proto: &mut dyn Protocol) -> Result<(Ws, Vec<Output>)> {
                 let body = resp
                     .body()
                     .as_deref()
-                    .map(|b| String::from_utf8_lossy(b).chars().take(400).collect::<String>())
+                    .map(|b| crate::redact::redact(&String::from_utf8_lossy(b)).chars().take(400).collect::<String>())
                     .unwrap_or_default();
-                anyhow!("{host} refused the realtime session: {} {}", resp.status(), crate::redact::redact(&body))
+                anyhow!("{host} refused the realtime session: {} {body}", resp.status())
             }
             HandshakeError::Failure(e) => anyhow!("realtime handshake with {host}: {e}"),
             HandshakeError::Interrupted(_) => anyhow!("realtime handshake with {host} timed out"),
