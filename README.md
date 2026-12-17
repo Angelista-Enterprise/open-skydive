@@ -12,7 +12,7 @@ Talk or type. It sees your screen, moves the mouse, clicks, types, talks back, a
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS%2012.3%2B-lightgrey.svg)](#permissions)
 [![MCP](https://img.shields.io/badge/MCP-client-8A2BE2.svg)](#skills-and-mcp)
 
-[Website](https://rikinshah787.github.io/open-skydive/) · [Quick start](#quick-start) · [Using it](#using-it) · [Models](#choose-a-model) · [Live calls](#live-calls) · [Skills and MCP](#skills-and-mcp) · [Benchmarks](#benchmarks) · [Under the hood](#under-the-hood)
+[Website](https://rikinshah787.github.io/open-skydive/) · [Quick start](#quick-start) · [Using it](#using-it) · [Models](#choose-a-model) · [Live calls](#live-calls) · [Phone](docs/phone.md) · [Skills and MCP](#skills-and-mcp) · [Benchmarks](#benchmarks) · [Under the hood](#under-the-hood)
 
 <br>
 
@@ -32,6 +32,7 @@ Talk or type. It sees your screen, moves the mouse, clicks, types, talks back, a
 |---|---|
 | **Any model** | Ollama, LM Studio and vLLM on your own Mac, or OpenAI, Anthropic, OpenRouter and other OpenAI-compatible servers |
 | **Live voice calls** | Talk with Gemini Live or OpenAI Realtime while it watches your screen; first spoken audio in 0.6–0.7 s with Gemini Live |
+| **From your phone** | Your Mac's screen live on your phone, a voice call with the agent, a chat box, taps that click, and the Mac's sound, even with the lid closed |
 | **42 ms reflexes** | A local engine clicks coloured targets with no model in the loop |
 | **Extensible** | 12 bundled skills, your own `SKILL.md` skills, and tools from any MCP server |
 | **Private by default** | Screenshots, video and audio are never written to disk; with a local model, your screen stays on your Mac |
@@ -102,7 +103,7 @@ Things to try:
 ### Safety and privacy
 
 - **Review before risky steps.** Sending messages, permanent deletes and purchases pause with a countdown. So does typing into a password, card-number, security-code or one-time-code field, judged from the field in focus, not from what the model says. Destructive commands are blocked.
-- **What leaves your Mac.** With a local model, your screen stays on your Mac. With a hosted model, screenshots go to that provider, and live calls also send microphone audio.
+- **What leaves your Mac.** With a local model, your screen stays on your Mac. With a hosted model, screenshots go to that provider, and live calls also send microphone audio. The phone page is off by default; when on, it is reached only through your own Tailscale network with a secret link (see [docs/phone.md](docs/phone.md#privacy-and-security)).
 - **What is saved.** Your settings, text transcripts and weekly active time, all on your Mac. Turn transcripts off in **Settings → Usage & privacy**.
 
 These checks are a safety net, not a guarantee. Watch what it does, especially at first.
@@ -113,7 +114,7 @@ macOS asks the first time each permission is needed (**System Settings → Priva
 
 | Permission | Why |
 |---|---|
-| Screen Recording | To see the screen |
+| Screen Recording | To see the screen (and, for the phone, to hear the Mac's sound) |
 | Accessibility | To move the mouse, click and type |
 | Microphone | Voice input |
 | Speech Recognition | On-device transcription |
@@ -170,10 +171,11 @@ What a call does on each step:
 - **Links open only on the web:** `open_url` opens http, https and mailto links only. `file:`, `ssh:`, `smb:`, `javascript:` and other apps' schemes are refused, as are hosts with `user@` in them (`https://bank.com@evil.io`), so a page can't talk the model into launching another program.
 - **Keys stay out of errors:** when a provider echoes a request back in an error (a `?key=` query, an `Authorization` header, a raw key), the app shows and logs `[redacted]` in its place. This covers every key it loaded and common token shapes (`sk-…`, `AIza…`, `Bearer …`, `user:pass@` in URLs).
 - **MCP server:** other agents (Claude Code, Cursor) can give it tasks and see the screen with `open-skydive --mcp`, once turned on in Settings. See [docs/mcp-server.md](docs/mcp-server.md).
-- **Guide mode:** turn it on in Settings › Behavior to learn a task. Each step is circled on screen and said in one line, and you do it; nothing is clicked, typed or opened.
+- **Guide mode:** turn it on in Settings › Behavior to learn a task. Each step is circled on screen and said in one line, and you do it; nothing is clicked, typed or opened. It is skipped while a phone is connected, since no one is at the Mac to do the steps.
 - **Keeps your mouse:** a button or link that the click check confirms is pressed through Accessibility, so the pointer doesn't move (about 2 ms). Anything else, such as a text field, a canvas, a double or right click, or a second click on the same element, uses the pointer. Turn it off in Settings › Behavior.
-- **Stays awake:** the Mac doesn't sleep while it works. An opt-in switch keeps it working with the lid closed.
-- **From your phone (Telegram):** turn it on in Settings › Phone with a bot token from @BotFather, then send the bot the code shown there. Text or voice-note a task from anywhere; the bot answers with its steps, its replies and a screenshot when it's done, and asks Approve / Cancel before a sensitive action (a task from the phone waits for your answer). `/screen`, `/status`, `/stop`, `/new`. Only the paired chat is obeyed, and messages older than two minutes are not run. Messages and screenshots go through Telegram's servers; private mode applies. Voice notes need `ffmpeg`.
+- **Stays awake:** the Mac doesn't sleep while it works. An opt-in switch keeps it working with the lid closed; then, with no monitor plugged in, the desktop moves to a virtual display so it can still be seen and clicked.
+- **From your phone:** turn on Settings › Phone, run `tailscale serve --bg 8787` once, and scan the QR code. The page shows your screen live (full screen, pinch to zoom), takes a voice call through the phone's microphone and speaker, has a chat box, clicks where you tap, and plays the Mac's sound. It works from anywhere over [Tailscale](https://tailscale.com), and with the lid closed. A task from the phone waits for your Approve / Cancel. See [docs/phone.md](docs/phone.md).
+- **Telegram:** in the same section, pair a bot from @BotFather to text or voice-note tasks from anywhere. The bot answers with its steps, its replies and a screenshot when it's done, and asks Approve / Cancel before a sensitive action. `/screen`, `/status`, `/stop`, `/new`. Only the paired chat is obeyed, and messages older than two minutes are not run. Messages and screenshots go through Telegram's servers; private mode applies. Voice notes need `ffmpeg`.
 - **Instant commands:** short phrases run at once, with no model call: "scroll down" (or "a little", "a page", "3 times"), "page up", "open Slack" (an installed app, matched by name), "press cmd shift t", "open github.com" (a web address with a real domain), "click" / "double click" / "right click" (at the pointer), "type Hello there", "next tab", "previous tab", "zoom in", "undo", and in a browser "go back", "reload", "new tab", "close tab", "reopen closed tab", "address bar", "find" and "scroll to the top". After one, "again", "more" and "a little more" repeat it for 15 s. Anything longer, such as "scroll down to the comments", goes to the model. They don't run during a live call, where the model is already acting.
 - **Keys go to your app, not ours:** you type requests into Open Skydive, so it is often the app in front. Before any key or text (from the model or an instant command), the app you were in before comes back to the front. If it can't, nothing is typed and the model is told why.
 - **Lessons:** past mistakes go into the next call's prompt.

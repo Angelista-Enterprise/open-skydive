@@ -237,6 +237,10 @@ There is also a bundled skill, [`recovering`](../skills/recovering/SKILL.md).
 It tells the model what to do when an action didn't work: look again, try
 another way, and don't repeat what failed.
 
+## From your phone
+
+A call can also run from your phone: the phone's microphone and speaker take the place of the Mac's, and the screen shows on the phone. While the agent talks, the phone's microphone is held back so its own voice doesn't cut it off; tap the orb to cut in. See [phone.md](phone.md).
+
 ## Away from the Mac: staying awake, lid closed
 
 While a task or a live call runs, the app keeps the Mac from sleeping (`caffeinate`, tied to the app so it can't outlive it). It lets go a minute after the work ends. Settings → Behavior → *Keep the Mac awake while it works* turns this off.
