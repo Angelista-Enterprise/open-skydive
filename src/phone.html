@@ -75,6 +75,7 @@
   body.calling .halo { animation: halo 2.4s ease-out infinite; }
   body.calling .halo.b { animation-delay: 1.2s; }
   @keyframes halo { from { transform: scale(.8); opacity: .9; } to { transform: scale(1.45); opacity: 0; } }
+  .orbWrap { cursor: pointer; }
   .orb.idle { filter: saturate(.5) brightness(.75); }
   .orb.thinking { animation: breathe 1.4s ease-in-out infinite; }
   @keyframes breathe { 50% { transform: scale(1.06); filter: brightness(1.15); } }
@@ -172,7 +173,7 @@
 <div class="note" id="note"></div>
 
 <div class="stage">
-  <div class="orbWrap"><div class="halo"></div><div class="halo b"></div><div class="orb idle" id="orb"></div></div>
+  <div class="orbWrap" id="orbWrap"><div class="halo"></div><div class="halo b"></div><div class="orb idle" id="orb"></div></div>
   <div class="say" id="say">Connecting…</div>
   <div class="caption" id="caption"></div>
 </div>
@@ -440,6 +441,12 @@ function playVoice(buf) {
 function flushVoice() { playing.forEach(s => { try { s.stop(); } catch (_) {} }); playing = []; playAt = 0; voiceUntil = 0; }
 
 $("call").onclick = () => startCall();
+// While Skydive talks, your microphone is held back (its own voice would come
+// back through the speaker and cut it off). Tap the orb to cut in.
+$("orbWrap").onclick = () => {
+  if (!inCall || performance.now() >= voiceUntil) return;
+  send({ t: "interrupt" }); flushVoice(); navigator.vibrate?.(12);
+};
 $("end").onclick = () => endCall(true);
 $("mute").onclick = () => { muted = !muted; $("mute").classList.toggle("muted", muted); };
 
@@ -453,7 +460,7 @@ function frame() {
   orb.style.transform = "scale(" + (1 + shown * 0.28).toFixed(3) + ")";
   const busy = state.working && !speaking;
   orb.className = "orb" + (!inCall ? " idle" : busy ? " thinking" : "");
-  $("say").textContent = !inCall ? "" : speaking ? "Speaking" : muted ? "Muted" : state.review ? "Waiting for you" :
+  $("say").textContent = !inCall ? "" : speaking ? "Speaking · tap to cut in" : muted ? "Muted" : state.review ? "Waiting for you" :
     state.working && state.status && state.status !== "Working" ? state.status : state.live ? "Listening" : "Connecting…";
   requestAnimationFrame(frame);
 }

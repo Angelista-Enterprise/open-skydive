@@ -14,7 +14,7 @@
 //!   `{"t":"flush"}` (drop queued voice: you talked over it), `{"t":"note"…}`.
 //! - from the phone: binary `02` + PCM16 mono at 16 kHz (the microphone);
 //!   JSON `{"t":"task","text"}`, `stop`, `approve`, `cancel`,
-//!   `{"t":"call","on"}`, `{"t":"sound","on"}`, `{"t":"tap","x","y"}` (0..1 of the frame),
+//!   `{"t":"call","on"}`, `{"t":"interrupt"}`, `{"t":"sound","on"}`, `{"t":"tap","x","y"}` (0..1 of the frame),
 //!   `{"t":"scroll","dy"}`, `{"t":"type","text"}`, `{"t":"key","text"}`.
 //!
 //! One phone at a time: a newer page takes over and the older one closes.
@@ -44,6 +44,11 @@ const PAGE: &str = include_str!("phone.html");
 const FPS: f32 = 6.0;
 /// How long audio takes to reach the phone's speaker, roughly.
 const AUDIO_LATENCY: Duration = Duration::from_millis(150);
+/// After the voice ends on the phone, how long its echo may still come back
+/// up from the phone's microphone (the network delay both ways, and the room).
+const PHONE_ECHO_TAIL: Duration = Duration::from_millis(600);
+/// Microphone chunks dropped because they were the model's own voice.
+static ECHO_HELD: AtomicU64 = AtomicU64::new(0);
 /// Feed lines sent with each state.
 const FEED_LINES: usize = 40;
 /// Phone microphone rate.
@@ -455,8 +460,9 @@ fn session(mut ws: WebSocket<TcpStream>, shared: &Shared, agent: &Sender<AgentCm
         if PHONE_CALL.load(SeqCst) && audio_log_at.elapsed() >= Duration::from_secs(5) {
             audio_log_at = Instant::now();
             log::info!(
-                "phone: call audio: {} microphone chunks in, {} voice chunks out; screen last changed {:.1} s ago",
+                "phone: call audio: {} microphone chunks in ({} held back as echo), {} voice chunks out; screen last changed {:.1} s ago",
                 MIC_IN.load(SeqCst),
+                ECHO_HELD.load(SeqCst),
                 VOICE_OUT.load(SeqCst),
                 feed.latest().map(|f| f.captured.elapsed().as_secs_f32()).unwrap_or(-1.0)
             );
@@ -491,6 +497,14 @@ fn session(mut ws: WebSocket<TcpStream>, shared: &Shared, agent: &Sender<AgentCm
 }
 
 /// The phone's microphone, during its call.
+/// The model's voice is playing on the phone, or just was: what the phone's
+/// microphone hears now is mostly that voice coming back from its speaker.
+/// Sent on, it would make the model think it was interrupted, and it would
+/// stop mid-sentence. The Mac's own microphone holds back the same way.
+fn echo_likely() -> bool {
+    crate::speech::live_audible() || PLAY_UNTIL.lock().is_some_and(|t| Instant::now() < t + PHONE_ECHO_TAIL)
+}
+
 fn mic(b: &[u8], shared: &Shared) {
     if b.first() != Some(&2) || !PHONE_CALL.load(SeqCst) {
         return;
@@ -499,6 +513,10 @@ fn mic(b: &[u8], shared: &Shared) {
     MIC_IN.fetch_add(1, SeqCst);
     let mut early = EARLY_MIC.lock();
     match shared.mic_tap.lock().clone() {
+        Some(_) if echo_likely() => {
+            early.clear();
+            ECHO_HELD.fetch_add(1, SeqCst);
+        }
         Some(tap) => {
             // What was said while the call was coming up goes first.
             for held in early.drain(..) {
@@ -592,6 +610,12 @@ fn command(v: &Value, shared: &Shared, agent: &Sender<AgentCmd>, feed: &LiveFeed
             log::info!("phone: review {}", if approve { "approved" } else { "cancelled" });
             let _ = agent.send(if approve { AgentCmd::ApproveReview } else { AgentCmd::CancelReview });
         }
+        // Tapped the orb while the model talked: cut it off and listen.
+        "interrupt" if PHONE_CALL.load(SeqCst) => {
+            log::info!("phone: interrupted the voice");
+            crate::speech::request_live_barge();
+            flush_audio();
+        }
         "sound" => {
             SOUND_WANTED.store(v["on"].as_bool().unwrap_or(false), SeqCst);
         }
@@ -608,6 +632,7 @@ fn command(v: &Value, shared: &Shared, agent: &Sender<AgentCmd>, feed: &LiveFeed
                 *CALL_SINCE.lock() = Some(Instant::now());
                 *PLAY_UNTIL.lock() = None;
                 MIC_IN.store(0, SeqCst);
+                ECHO_HELD.store(0, SeqCst);
                 EARLY_MIC.lock().clear();
                 VOICE_OUT.store(0, SeqCst);
                 PHONE_CALL.store(true, SeqCst);
@@ -813,6 +838,28 @@ mod tests {
         assert_eq!(u32::from_le_bytes(b[1..5].try_into().unwrap()), 48_000);
         let s: Vec<i16> = b[5..].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
         assert_eq!(s, [0, 32767, -32767, 32767], "louder than full scale is clipped");
+    }
+
+    /// While the model's voice plays on the phone, the phone's microphone
+    /// hears that voice: it is held back, or the model cuts itself off.
+    #[test]
+    fn the_phone_microphone_waits_while_the_voice_plays() {
+        let _turn = CALL_FLAGS.lock();
+        let shared = crate::shared::Shared::new(crate::config::Config::default());
+        let (tap, heard) = crossbeam_channel::unbounded();
+        *shared.mic_tap.lock() = Some(tap);
+        PHONE_CALL.store(true, SeqCst);
+        let chunk = [2u8, 0, 1, 0, 2];
+        *PLAY_UNTIL.lock() = Some(Instant::now() + Duration::from_secs(5));
+        let held = ECHO_HELD.load(SeqCst);
+        mic(&chunk, &shared);
+        assert!(heard.try_recv().is_err(), "the model's own voice isn't sent back to it");
+        assert_eq!(ECHO_HELD.load(SeqCst), held + 1);
+        *PLAY_UNTIL.lock() = Some(Instant::now() - PHONE_ECHO_TAIL - Duration::from_millis(10));
+        mic(&chunk, &shared);
+        assert_eq!(heard.try_recv().unwrap().0.len(), 2, "after the voice (and its echo), it's heard");
+        *PLAY_UNTIL.lock() = None;
+        PHONE_CALL.store(false, SeqCst);
     }
 
     #[test]
