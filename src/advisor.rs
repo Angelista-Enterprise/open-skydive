@@ -55,6 +55,16 @@ impl Steps {
     pub fn clear(&mut self) {
         self.0.clear();
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The newest `n` steps, oldest first, on one line each.
+    fn recent(&self, n: usize) -> String {
+        let skip = self.0.len().saturating_sub(n);
+        self.0.iter().skip(skip).map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n")
+    }
 }
 
 /// Consulting takes seconds, so it is rationed per request: enough to get
@@ -243,6 +253,41 @@ impl Desk {
         self.steps.push(name, args, result);
     }
 
+    /// What the model forgot when its oldest turns were dropped: the
+    /// request and the last few steps. None when no request is known.
+    pub fn memo(&self) -> Option<String> {
+        let request = self.request.trim();
+        if request.is_empty() {
+            return None;
+        }
+        let mut s = format!(
+            "Your memory of the start of this call was cut to make room. The user's request is: \"{}\".",
+            clip(request, 400)
+        );
+        if !self.steps.is_empty() {
+            s.push_str(" Your latest steps, oldest first:\n");
+            s.push_str(&self.steps.recent(4));
+        }
+        s.push_str("\nKeep working on that request unless the user has since asked for something else.");
+        Some(s)
+    }
+
+    /// What to tell a model that lost the whole conversation in the middle
+    /// of a request. None when nothing was under way.
+    pub fn resume(&self) -> Option<String> {
+        let request = self.request.trim();
+        if request.is_empty() || self.steps.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "The connection was reset and you lost this conversation. The user had asked: \"{}\". \
+             Steps already done, oldest first:\n{}\nLook at the screen and carry on from where it stands; \
+             don't redo finished steps. If it's already done, say so in a few words.",
+            clip(request, 400),
+            self.steps.recent(6)
+        ))
+    }
+
     /// Ask the advisor, if there is one and the budget allows. Returns the
     /// text to add to the tool result (empty when not consulted).
     pub fn consult(&mut self, trouble: Trouble, jpeg: Option<&[u8]>) -> String {
@@ -284,6 +329,24 @@ fn clip(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trimmed_or_reset_model_gets_the_request_back() {
+        let mut d = Desk::new(None);
+        assert!(d.memo().is_none(), "no request yet");
+        d.user("apply to the data analyst job on LinkedIn");
+        assert!(d.resume().is_none(), "nothing under way yet");
+        let m = d.memo().unwrap();
+        assert!(m.contains("apply to the data analyst job on LinkedIn"), "{m}");
+        for i in 0..6 {
+            d.step("click", &format!("{{\"x\":{i}}}"), "clicked");
+        }
+        let m = d.memo().unwrap();
+        assert_eq!(m.matches("- click").count(), 4, "only the latest steps: {m}");
+        assert!(m.contains("\"x\":5") && !m.contains("\"x\":1"), "{m}");
+        let r = d.resume().unwrap();
+        assert!(r.contains("apply to the data analyst job") && r.contains("don't redo"), "{r}");
+    }
 
     #[test]
     fn the_prompt_carries_the_request_the_steps_and_the_trouble() {

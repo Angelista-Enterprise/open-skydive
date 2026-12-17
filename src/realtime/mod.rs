@@ -45,6 +45,10 @@ pub enum Input {
     Text(String),
     /// The result of a [`Output::ToolCall`].
     ToolResult { call_id: String, name: String, output: String },
+    /// Context for the model that wants no reply of its own (a reminder of
+    /// the request after old turns were dropped). It rides on the next tool
+    /// result.
+    Note(String),
     /// End the session.
     Close,
 }
@@ -70,6 +74,9 @@ pub enum Output {
     /// The connection was replaced by a fresh session: the model no longer
     /// remembers the conversation so far.
     Restarted,
+    /// The session's context filled up and the server dropped its oldest
+    /// turns (tokens before and after): the request may be gone with them.
+    ContextTrimmed { from: u64, to: u64 },
     TurnComplete,
     Error(String),
     Closed,
@@ -155,8 +162,15 @@ fn start(mut proto: Box<dyn Protocol>, fps: f32) -> Result<(Sender<Input>, Recei
                 frame_interval,
                 last_frame: None,
                 pending_frame: None,
+                gate: FrameGate::default(),
+                note: None,
             };
             session.run(&in_rx);
+            log::info!(
+                "realtime: sent {} screen frames, held back {} unchanged ones",
+                session.gate.sent,
+                session.gate.same
+            );
             let _ = session.out.send(Output::Closed);
         })?;
     Ok((in_tx, out_rx))
@@ -331,6 +345,68 @@ struct Session {
     last_frame: Option<Instant>,
     /// The newest frame waiting for its slot (older ones are dropped).
     pending_frame: Option<Vec<u8>>,
+    gate: FrameGate,
+    /// A note waiting for the next tool result.
+    note: Option<String>,
+}
+
+/// Unchanged screens aren't sent again. Each frame costs the model a few
+/// hundred tokens of context, so an idle screen sent every second fills the
+/// window within minutes and pushes the user's request out of it. One still
+/// goes out every [`FrameGate::KEEPALIVE`], so the newest view stays in.
+#[derive(Default)]
+struct FrameGate {
+    last: Option<(u64, Instant)>,
+    sent: u32,
+    same: u32,
+}
+
+impl FrameGate {
+    const KEEPALIVE: Duration = Duration::from_secs(10);
+
+    fn hash(jpeg: &[u8]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        jpeg.hash(&mut h);
+        h.finish()
+    }
+
+    /// Whether to send this frame now.
+    fn admit(&mut self, jpeg: &[u8], now: Instant) -> bool {
+        let h = Self::hash(jpeg);
+        if let Some((last, at)) = self.last
+            && last == h
+            && now.duration_since(at) < Self::KEEPALIVE
+        {
+            self.same += 1;
+            return false;
+        }
+        self.sent(jpeg, now);
+        true
+    }
+
+    /// A frame went out regardless (the screen after an action).
+    fn sent(&mut self, jpeg: &[u8], now: Instant) {
+        self.last = Some((Self::hash(jpeg), now));
+        self.sent += 1;
+    }
+
+    /// A new connection: it has seen nothing yet.
+    fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
+/// `output` with `note` added: as a field of a JSON object, else as a
+/// paragraph after the text.
+pub(crate) fn with_note(output: &str, note: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(output) {
+        Ok(serde_json::Value::Object(mut m)) => {
+            m.insert("reminder".into(), serde_json::Value::String(note.into()));
+            serde_json::Value::Object(m).to_string()
+        }
+        _ => format!("{output}\n\n{note}"),
+    }
 }
 
 enum Flow {
@@ -410,6 +486,7 @@ impl Session {
     /// Switch to a newly opened connection.
     fn adopt(&mut self, (ws, early): (Ws, Vec<Output>)) -> Flow {
         self.ws = ws;
+        self.gate.reset();
         for o in early {
             if self.out.send(o).is_err() {
                 return Flow::Stop;
@@ -448,6 +525,7 @@ impl Session {
                     pcm.extend(r.process(&samples).into_iter().map(f32_to_i16));
                 }
                 Ok(Input::Frame(jpeg)) => self.pending_frame = Some(jpeg),
+                Ok(Input::Note(t)) => self.note = Some(t),
                 Ok(Input::Close) | Err(TryRecvError::Disconnected) => {
                     self.flush_audio(&mut pcm)?;
                     let _ = self.ws.close(None);
@@ -465,12 +543,21 @@ impl Session {
                 }
                 Ok(other) => {
                     self.flush_audio(&mut pcm)?;
+                    let other = match other {
+                        Input::ToolResult { call_id, name, output } if self.note.is_some() => {
+                            let note = self.note.take().unwrap_or_default();
+                            log::info!("realtime: reminder sent with the {name} result");
+                            Input::ToolResult { call_id, name, output: with_note(&output, &note) }
+                        }
+                        o => o,
+                    };
                     // The screen after an action goes ahead of its result,
                     // so the model judges the step by what it did.
                     if matches!(other, Input::ToolResult { .. })
                         && let Some(jpeg) = self.pending_frame.take()
                     {
                         self.last_frame = Some(Instant::now());
+                        self.gate.sent(&jpeg, Instant::now());
                         for m in self.proto.encode(Input::Frame(jpeg)) {
                             self.send(m)?;
                         }
@@ -487,6 +574,7 @@ impl Session {
         if self.pending_frame.is_some()
             && self.last_frame.is_none_or(|t| t.elapsed() >= self.frame_interval)
             && let Some(jpeg) = self.pending_frame.take()
+            && self.gate.admit(&jpeg, Instant::now())
         {
             self.last_frame = Some(Instant::now());
             for m in self.proto.encode(Input::Frame(jpeg)) {
@@ -760,6 +848,29 @@ mod tests {
                 t => vec![Event::Out(Output::ModelTranscript { text: t.into(), done: false })],
             }
         }
+    }
+
+    #[test]
+    fn an_unchanged_screen_is_not_sent_again_until_the_keepalive() {
+        let mut g = FrameGate::default();
+        let t = Instant::now();
+        assert!(g.admit(&[1, 2, 3], t));
+        assert!(!g.admit(&[1, 2, 3], t + Duration::from_secs(1)));
+        assert!(!g.admit(&[1, 2, 3], t + Duration::from_secs(9)));
+        assert!(g.admit(&[1, 2, 4], t + Duration::from_secs(9)), "a changed screen goes at once");
+        assert!(!g.admit(&[1, 2, 4], t + Duration::from_secs(12)));
+        assert!(g.admit(&[1, 2, 4], t + Duration::from_secs(20)), "keepalive");
+        g.reset();
+        assert!(g.admit(&[1, 2, 4], t + Duration::from_secs(21)), "a new connection gets a frame");
+        assert_eq!((g.sent, g.same), (4, 3));
+    }
+
+    #[test]
+    fn a_note_rides_on_a_tool_result() {
+        let j: serde_json::Value = serde_json::from_str(&with_note(r#"{"ok":true}"#, "remember")).unwrap();
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["reminder"], "remember");
+        assert_eq!(with_note("clicked", "remember"), "clicked\n\nremember");
     }
 
     #[test]

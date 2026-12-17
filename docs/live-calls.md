@@ -246,6 +246,28 @@ A closed lid puts a Mac to sleep whatever an app holds. **Settings → Behavior 
 - the Mac doesn't sleep at all, even closed in a bag, until you switch it off: keep it on power;
 - if the Mac locks when the display turns off (System Settings → Lock Screen), the agent can't get past the lock screen.
 
+## Long calls: keeping the request in view
+
+A live model has a fixed context window. Every screen frame costs it a few
+hundred tokens, so a call fills the window within minutes. Gemini then drops
+the oldest turns, and the request you made at the start goes with them. Left
+alone, the model carries on without knowing what it was asked to do.
+
+- **Unchanged screens aren't re-sent.** A frame goes out when the screen
+  changes, after each action, and at least every 10 seconds. An idle screen
+  no longer uses up the window.
+- **The request comes back after a trim.** When the context shrinks by a
+  quarter or more, the oldest turns were dropped. The next tool result then
+  carries a reminder: your request and the last four steps.
+- **A reset doesn't lose the task.** If the connection has to start a fresh
+  session in the middle of a request, the new session is told the request and
+  the steps already done, and carries on. It doesn't ask you to repeat it.
+- **The log shows it:**
+  - `gemini: context at 30000 tokens (VIDEO 26000, AUDIO 3200, TEXT 800)` at
+    every 10k;
+  - `gemini: context full, oldest turns dropped (…)` when old turns are cut;
+  - `realtime: sent N screen frames, held back M unchanged ones` at the end.
+
 ## What to expect
 
 - Named controls in browsers and Mac apps (buttons, links, menus) are found by
