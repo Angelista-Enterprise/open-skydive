@@ -4,7 +4,7 @@
 
 <br>
 
-**An open-source skydive works from anywhere using tailwind and control, real-time computer-use agent for macOS, even when the lid is close! written in Rust.**<br>
+**An open-source skydive works from anywhere using tailscale and control, real-time computer-use agent for macOS, even when the lid is close! written in Rust.**<br>
 Talk or type. It sees your screen, clicks, types and talks back, and you can run it from your phone.
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
