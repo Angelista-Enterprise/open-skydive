@@ -684,6 +684,14 @@ impl SettingsPage {
                         ui.ctx().copy_text(link.clone());
                     }
                 });
+                row(ui, pal, "Scan", |ui| {
+                    qr(ui, &link, 200.0);
+                    ui.label(
+                        RichText::new("Point your phone's camera here to open the page.")
+                            .size(12.0)
+                            .color(pal.faint),
+                    );
+                });
                 row(ui, pal, "", |ui| {
                     let how = match &tailnet {
                         Some(_) => format!(
@@ -1592,6 +1600,30 @@ fn row(ui: &mut Ui, pal: &Palette, label: &str, add: impl FnOnce(&mut Ui)) {
         });
         add(ui);
     });
+}
+
+/// A QR code of `data`, `size` points square, dark on white with the
+/// quiet zone scanners need.
+fn qr(ui: &mut Ui, data: &str, size: f32) {
+    let Ok(code) = qrcode::QrCode::new(data.as_bytes()) else {
+        ui.label("(link too long for a QR code)");
+        return;
+    };
+    let n = code.width();
+    let colors = code.to_colors();
+    let quiet = 4;
+    let cell = size / (n + 2 * quiet) as f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, Color32::WHITE);
+    for (i, c) in colors.iter().enumerate() {
+        if *c == qrcode::Color::Dark {
+            let (x, y) = ((i % n + quiet) as f32, (i / n + quiet) as f32);
+            let min = rect.min + vec2(x * cell, y * cell);
+            // A hair of overlap so no seams show between modules.
+            painter.rect_filled(egui::Rect::from_min_size(min, vec2(cell + 0.3, cell + 0.3)), 0.0, Color32::BLACK);
+        }
+    }
 }
 
 fn text(ui: &mut Ui, value: &mut String, hint: &str, width: f32) {
