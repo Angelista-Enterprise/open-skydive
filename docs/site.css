@@ -232,6 +232,43 @@ video.phone {
   background: #0b0d12;
   box-shadow: 0 22px 60px #0a246352;
 }
+/* Three phone screenshots, wider than the text column like the reel. */
+.phones {
+  --w: min(92vw, 1100px);
+  width: var(--w);
+  margin: 34px 0 30px calc((100% - var(--w)) / 2);
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(18px, 3vw, 44px);
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.phones div {
+  text-align: center;
+}
+.phones img {
+  width: 100%;
+  max-width: 300px;
+  aspect-ratio: 390 / 844;
+  border: 7px solid #0b0d12;
+  border-radius: 36px;
+  background: #0b0d12;
+  box-shadow: 0 22px 60px #0a246352;
+}
+.phones b {
+  display: block;
+  margin-top: 14px;
+  color: #0a2463;
+}
+.phones span {
+  font-size: 15px;
+  color: #4a5a85;
+}
+.callout.rec {
+  border-color: #2fbf71;
+  background: #effbf4;
+}
 .note {
   font-size: 15px;
 }
@@ -567,6 +604,15 @@ footer .brand {
   .shots,
   .grid {
     grid-template-columns: 1fr;
+  }
+  .phones {
+    grid-template-columns: repeat(3, 78%);
+    overflow-x: auto;
+    scroll-snap-type: x mandatory;
+    padding-bottom: 12px;
+  }
+  .phones div {
+    scroll-snap-align: center;
   }
   .brand {
     font-size: 19px;

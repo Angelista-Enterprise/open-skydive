@@ -1,0 +1,99 @@
+<!doctype html>
+<!-- A made-up Mac desktop for the phone screenshots (scripts/render-phone-shots.mjs).
+     No real screen is ever used in the docs. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  html, body { width: 1470px; height: 956px; overflow: hidden; }
+  body {
+    font: 14px/1.4 -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif; color: #1d2433;
+    background: radial-gradient(1200px 700px at 20% 10%, #7fa7ff 0%, transparent 60%),
+                radial-gradient(900px 700px at 90% 90%, #f3a6c8 0%, transparent 55%),
+                linear-gradient(135deg, #3a5bd9, #7b4fd6 55%, #d96aa0);
+  }
+  .menu { height: 28px; background: rgba(255,255,255,.55); backdrop-filter: blur(20px);
+    display: flex; align-items: center; gap: 22px; padding: 0 18px; font-size: 13.5px; }
+  .menu b { font-weight: 600; } .menu .r { margin-left: auto; display: flex; gap: 16px; }
+  .win { position: absolute; background: #fff; border-radius: 12px; overflow: hidden;
+    box-shadow: 0 30px 80px rgba(20,20,60,.35), 0 0 0 1px rgba(0,0,0,.08); }
+  .bar { height: 40px; background: #f4f5f8; border-bottom: 1px solid #e4e6ec; display: flex; align-items: center; padding: 0 14px; gap: 8px; }
+  .bar i { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }
+  .bar .t { flex: 1; text-align: center; font-weight: 600; color: #4a5266; font-size: 13px; margin-right: 52px; }
+  /* Photo editor, behind */
+  .editor { left: 60px; top: 70px; width: 820px; height: 560px; }
+  .editor .body { display: flex; height: calc(100% - 40px); }
+  .tools { width: 52px; background: #2b2f3a; }
+  .canvas { flex: 1; background: #3a3f4c; display: grid; place-items: center; }
+  .photo { width: 560px; height: 380px; border-radius: 4px;
+    background: linear-gradient(180deg, #ffb37a 0%, #ff7f7f 38%, #7a5cff 70%, #233a8a 100%); position: relative; overflow: hidden; }
+  .photo::after { content: ""; position: absolute; left: -40px; right: -40px; bottom: -60px; height: 200px;
+    background: radial-gradient(ellipse at 50% 0, #1a2450 0 60%, transparent 61%); }
+  .sun { position: absolute; left: 260px; top: 120px; width: 90px; height: 90px; border-radius: 50%; background: #ffe7a3; box-shadow: 0 0 80px #ffd27a; }
+  .layers { width: 190px; background: #2f3340; color: #cfd3dd; padding: 12px; font-size: 12.5px; }
+  .layers div { padding: 8px; border-radius: 6px; margin-bottom: 6px; background: #3a3f4d; }
+  .layers .on { background: #4b6bff; color: #fff; }
+  /* Team chat, in front */
+  .chat { left: 560px; top: 200px; width: 840px; height: 640px; }
+  .chat .body { display: flex; height: calc(100% - 40px); }
+  .side { width: 210px; background: #3b2a5e; color: #dcd3f0; padding: 16px 12px; font-size: 14px; }
+  .side h4 { color: #fff; font-size: 15px; margin-bottom: 14px; }
+  .side div { padding: 6px 10px; border-radius: 6px; } .side .on { background: #5b47a6; color: #fff; font-weight: 600; }
+  .main { flex: 1; display: flex; flex-direction: column; }
+  .head { padding: 14px 20px; border-bottom: 1px solid #eceef3; font-weight: 700; font-size: 16px; }
+  .msgs { flex: 1; padding: 18px 20px; display: flex; flex-direction: column; gap: 16px; }
+  .msg { display: flex; gap: 12px; } .av { width: 36px; height: 36px; border-radius: 8px; flex: none; }
+  .msg b { font-size: 14.5px; } .msg small { color: #8a90a0; margin-left: 6px; }
+  .compose { margin: 0 20px 20px; border: 2px solid #4b6bff; border-radius: 10px; padding: 12px 14px; box-shadow: 0 0 0 4px rgba(75,107,255,.15); }
+  .att { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .thumb { width: 64px; height: 44px; border-radius: 6px; background: linear-gradient(180deg, #ffb37a, #ff7f7f 40%, #7a5cff 75%, #233a8a); }
+  .compose .txt { font-size: 15px; } .caret { display: inline-block; width: 2px; height: 18px; background: #1d2433; vertical-align: -3px; margin-left: 1px; }
+  /* The agent's own cursor and caption */
+  .cursor { position: absolute; left: 1010px; top: 790px; }
+  .cursor .ring { width: 34px; height: 34px; border-radius: 50%; border: 3px solid #4b6bff; background: rgba(75,107,255,.18); }
+  .cap { position: absolute; left: 50%; top: 46px; transform: translateX(-50%); background: #1f2433; color: #fff;
+    padding: 10px 20px; border-radius: 12px; font-size: 16px; box-shadow: 0 8px 24px rgba(0,0,0,.25); }
+  .dock { position: absolute; left: 50%; bottom: 8px; transform: translateX(-50%); display: flex; gap: 10px; padding: 8px 12px;
+    background: rgba(255,255,255,.45); border-radius: 18px; backdrop-filter: blur(20px); }
+  .dock i { width: 46px; height: 46px; border-radius: 12px; display: block; }
+</style>
+</head>
+<body>
+  <div class="menu"><b>Team Chat</b><span>File</span><span>Edit</span><span>View</span><span>Window</span><span>Help</span>
+    <div class="r"><span>Wi‑Fi</span><span>100%</span><span>Thu 9:41</span></div></div>
+
+  <div class="win editor">
+    <div class="bar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><div class="t">sunset-edit.png</div></div>
+    <div class="body"><div class="tools"></div><div class="canvas"><div class="photo"><div class="sun"></div></div></div>
+      <div class="layers"><div class="on">Colour grade</div><div>Sky</div><div>Background</div></div></div>
+  </div>
+
+  <div class="win chat">
+    <div class="bar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><div class="t">Team Chat</div></div>
+    <div class="body">
+      <div class="side"><h4>Studio</h4><div># general</div><div class="on"># design</div><div># launch</div><div># random</div></div>
+      <div class="main">
+        <div class="head"># design</div>
+        <div class="msgs">
+          <div class="msg"><div class="av" style="background:#f2a65a"></div><div><b>Maya</b><small>9:12</small><div>Can someone send the edited sunset photo before the review?</div></div></div>
+          <div class="msg"><div class="av" style="background:#5ab3f2"></div><div><b>Leo</b><small>9:20</small><div>Colour grade looks great in the draft.</div></div></div>
+        </div>
+        <div class="compose">
+          <div class="att"><div class="thumb"></div><div><b>sunset-edit.png</b><br><small style="color:#8a90a0">2.4 MB</small></div></div>
+          <div class="txt">Here's the edited photo<span class="caret"></span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="cap">Typing “Here's the edited photo”</div>
+  <div class="cursor"><div class="ring"></div></div>
+
+  <div class="dock">
+    <i style="background:linear-gradient(#6bd0ff,#2f7cf6)"></i><i style="background:linear-gradient(#a98bff,#6a3fd6)"></i>
+    <i style="background:linear-gradient(#ffd36b,#f59a2f)"></i><i style="background:linear-gradient(#7af0a8,#21b36b)"></i>
+    <i style="background:linear-gradient(#ff8fa3,#e6455f)"></i>
+  </div>
+</body>
+</html>
