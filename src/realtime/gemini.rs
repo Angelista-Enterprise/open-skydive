@@ -33,6 +33,53 @@ pub struct Gemini {
     user_text: String,
     model_text: String,
     call_seq: u64,
+    fill: Fill,
+}
+
+/// How full the session's context is, from the server's `usageMetadata`.
+#[derive(Debug, Default)]
+struct Fill {
+    last: u64,
+    /// The last 10k mark logged.
+    logged: u64,
+}
+
+impl Fill {
+    const STEP: u64 = 10_000;
+
+    /// The context is now `tokens`. `Some((before, after))` when it shrank
+    /// by a quarter or more: the sliding window dropped the oldest turns.
+    fn update(&mut self, tokens: u64) -> Option<(u64, u64)> {
+        let before = std::mem::replace(&mut self.last, tokens);
+        if before >= 4_000 && tokens * 4 <= before * 3 {
+            self.logged = tokens / Self::STEP * Self::STEP;
+            return Some((before, tokens));
+        }
+        None
+    }
+
+    /// Whether `tokens` passed a new 10k mark (worth a log line).
+    fn passed_mark(&mut self, tokens: u64) -> bool {
+        let mark = tokens / Self::STEP * Self::STEP;
+        if mark > self.logged {
+            self.logged = mark;
+            return true;
+        }
+        false
+    }
+}
+
+/// "VIDEO 20480, AUDIO 3100, TEXT 900" from `promptTokensDetails`.
+fn by_modality(u: &Value) -> String {
+    u.get("promptTokensDetails")
+        .and_then(Value::as_array)
+        .map(|d| {
+            d.iter()
+                .filter_map(|m| Some(format!("{} {}", m.get("modality")?.as_str()?, m.get("tokenCount")?.as_u64()?)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
 }
 
 impl Gemini {
@@ -48,6 +95,7 @@ impl Gemini {
             user_text: String::new(),
             model_text: String::new(),
             call_seq: 0,
+            fill: Fill::default(),
         }
     }
 
@@ -175,6 +223,10 @@ impl Protocol for Gemini {
     fn setup(&mut self) -> Vec<String> {
         self.user_text.clear();
         self.model_text.clear();
+        if self.handle.is_none() {
+            // A fresh session starts with an empty context.
+            self.fill = Fill::default();
+        }
         vec![self.setup_message().to_string()]
     }
 
@@ -203,7 +255,7 @@ impl Protocol for Gemini {
             }}}),
             Input::Text(t) => json!({ "realtimeInput": { "text": t } }),
             Input::ToolResult { call_id, name, output } => tool_response(&call_id, &name, &output),
-            Input::Audio(..) | Input::Close => return Vec::new(),
+            Input::Audio(..) | Input::Note(_) | Input::Close => return Vec::new(),
         };
         vec![msg.to_string()]
     }
@@ -245,6 +297,18 @@ impl Protocol for Gemini {
         if let Some(ids) = v.pointer("/toolCallCancellation/ids").and_then(Value::as_array) {
             log::info!("gemini: tool calls cancelled: {ids:?}");
             super::note_cancelled(ids.iter().filter_map(Value::as_str).map(String::from));
+        }
+        if let Some(u) = v.get("usageMetadata") {
+            let tokens = ["promptTokenCount", "totalTokenCount"]
+                .iter()
+                .find_map(|k| u.get(*k).and_then(Value::as_u64))
+                .unwrap_or(0);
+            if let Some((from, to)) = self.fill.update(tokens) {
+                log::info!("gemini: context full, oldest turns dropped ({from} -> {to} tokens)");
+                out.push(Event::Out(Output::ContextTrimmed { from, to }));
+            } else if self.fill.passed_mark(tokens) {
+                log::info!("gemini: context at {tokens} tokens ({})", by_modality(u));
+            }
         }
         if let Some(u) = v.get("sessionResumptionUpdate") {
             let resumable = u.get("resumable").and_then(Value::as_bool).unwrap_or(false);
@@ -467,6 +531,35 @@ mod tests {
         assert!(decls[1].get("parameters").is_none(), "no-arg tool has no parameters");
         // Only one top-level field per client message.
         assert_eq!(v.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_shrinking_context_means_old_turns_were_dropped() {
+        let mut g = gemini(&[]);
+        let usage = |n: u64| format!(r#"{{"serverContent":{{"turnComplete":true}},"usageMetadata":{{"promptTokenCount":{n},"promptTokensDetails":[{{"modality":"VIDEO","tokenCount":{n}}}]}}}}"#);
+        let trimmed = |ev: &[Event]| {
+            ev.iter().find_map(|e| match e {
+                Event::Out(Output::ContextTrimmed { from, to }) => Some((*from, *to)),
+                _ => None,
+            })
+        };
+        assert_eq!(trimmed(&g.decode(&usage(20_000))), None);
+        assert_eq!(trimmed(&g.decode(&usage(31_000))), None, "growing is normal");
+        assert_eq!(trimmed(&g.decode(&usage(29_000))), None, "a small dip is not a trim");
+        assert_eq!(trimmed(&g.decode(&usage(14_000))), Some((29_000, 14_000)));
+        // A fresh session starts counting again.
+        g.forget_resumption();
+        g.setup();
+        assert_eq!(trimmed(&g.decode(&usage(2_000))), None);
+    }
+
+    #[test]
+    fn context_size_is_logged_at_each_10k() {
+        let mut f = Fill::default();
+        assert!(!f.passed_mark(9_000));
+        assert!(f.passed_mark(10_500));
+        assert!(!f.passed_mark(12_000));
+        assert!(f.passed_mark(31_000));
     }
 
     #[test]

@@ -654,7 +654,25 @@ impl Agent {
                         batch_jumped = false;
                         halted = false;
                         muted_since = None;
-                        self.shared.push_feed(FeedKind::System, "Live call reconnected. Say again what you need.");
+                        match desk.resume().filter(|_| !done_reported) {
+                            Some(text) => {
+                                log::info!("live: carrying on with the request on the fresh session");
+                                self.shared.push_feed(FeedKind::System, "Live call reconnected; carrying on.");
+                                let _ = tx.send(Input::Text(text));
+                            }
+                            None => self
+                                .shared
+                                .push_feed(FeedKind::System, "Live call reconnected. Say again what you need."),
+                        }
+                    }
+                    Ok(Output::ContextTrimmed { from, to }) => {
+                        match desk.memo() {
+                            Some(memo) => {
+                                log::info!("live: context trimmed ({from} -> {to} tokens); the request goes back with the next result");
+                                let _ = tx.send(Input::Note(memo));
+                            }
+                            None => log::info!("live: context trimmed ({from} -> {to} tokens); no request to remind it of"),
+                        }
                     }
                     Ok(Output::TurnComplete) => {
                         log::info!("live: turn complete");
