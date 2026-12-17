@@ -156,6 +156,7 @@ impl SettingsPage {
                     self.live_section(ui, pal);
                     self.decider_section(ui, pal);
                     self.behavior_section(ui, pal);
+                    self.phone_section(ui, pal);
                     self.overlay_section(ui, pal);
                     self.skills_section(ui, pal);
                     self.mcp_section(ui, pal, shared);
@@ -649,6 +650,71 @@ impl SettingsPage {
                         .to_string()
                 };
                 ui.label(RichText::new(note).size(12.0).color(pal.faint));
+            });
+        });
+    }
+
+    fn phone_section(&mut self, ui: &mut Ui, pal: &Palette) {
+        use crate::telegram::Pairing;
+        section(ui, pal, "Phone");
+        let t = &mut self.draft.telegram;
+        card(ui, pal, |ui| {
+            row(ui, pal, "", |ui| {
+                ui.checkbox(&mut t.enabled, "Take tasks from my phone through Telegram").on_hover_text(
+                    "Text or voice-note a task to your bot from anywhere; it answers with its steps, \
+                     screenshots, and Approve / Cancel for sensitive actions.",
+                );
+            });
+            row(ui, pal, "Bot token", |ui| {
+                let mut token = t.bot_token.clone().unwrap_or_default();
+                ui.add(
+                    egui::TextEdit::singleline(&mut token)
+                        .password(true)
+                        .hint_text("123456:ABC… from @BotFather")
+                        .font(body(13.5))
+                        .desired_width(260.0)
+                        .margin(Margin::symmetric(8, 5)),
+                );
+                t.bot_token = (!token.trim().is_empty()).then(|| token.trim().to_string());
+            });
+            row(ui, pal, "", |ui| {
+                ui.label(
+                    RichText::new(
+                        "In Telegram, message @BotFather, send /newbot and paste the token here, then Save.",
+                    )
+                    .size(12.0)
+                    .color(pal.faint),
+                );
+            });
+            row(ui, pal, "Status", |ui| match crate::telegram::pairing() {
+                Pairing::Off => {
+                    ui.label(RichText::new("Off").size(13.0).color(pal.muted));
+                }
+                Pairing::Connecting => {
+                    ui.label(RichText::new("Connecting…").size(13.0).color(pal.muted));
+                }
+                Pairing::Waiting { bot, code } => {
+                    ui.label(RichText::new(format!("Open {bot} in Telegram and send")).size(13.0).color(pal.text));
+                    ui.label(RichText::new(code).monospace().size(15.0).strong().color(pal.text));
+                }
+                Pairing::Paired { bot, who } => {
+                    ui.label(RichText::new(format!("{bot} takes tasks from {who}")).size(13.0).color(pal.text));
+                    if pill(ui, pal, "Unpair", false).clicked() {
+                        crate::telegram::unpair();
+                    }
+                }
+                Pairing::Error(e) => {
+                    ui.label(RichText::new(e).size(12.5).color(pal.danger));
+                }
+            });
+            row(ui, pal, "", |ui| {
+                ui.label(
+                    RichText::new(
+                        "Messages and screenshots go through Telegram's servers. Private mode applies to screenshots.",
+                    )
+                    .size(12.0)
+                    .color(pal.faint),
+                );
             });
         });
     }

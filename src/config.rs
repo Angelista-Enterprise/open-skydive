@@ -475,6 +475,19 @@ pub struct Config {
     /// Live streaming session (microphone audio and screen frames go straight
     /// into the model; it answers with speech).
     pub realtime: RealtimeConfig,
+    /// Give tasks from your phone through a Telegram bot.
+    pub telegram: TelegramConfig,
+}
+
+/// Telegram: tasks from your phone, from anywhere (see `telegram.rs`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelegramConfig {
+    /// Off by default: a paired phone can run tasks on this Mac.
+    pub enabled: bool,
+    /// The token @BotFather gave for your bot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_token: Option<String>,
 }
 
 /// Which realtime (speech-to-speech) API to stream to.

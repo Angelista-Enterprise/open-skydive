@@ -32,6 +32,57 @@ pub fn sleep_disabled(pmset: &str) -> bool {
     })
 }
 
+/// `ioreg` says the lid is closed.
+pub fn clamshell_closed(ioreg: &str) -> Option<bool> {
+    let line = ioreg.lines().find(|l| l.contains("\"AppleClamshellState\""))?;
+    Some(line.trim_end().ends_with("Yes"))
+}
+
+/// One line for `--display-probe`: the lid, the displays macOS reports, and
+/// what a capture of the main one gives (size and mean brightness, so a
+/// black frame shows as a low mean).
+pub fn display_report() -> String {
+    let ioreg = Command::new("/usr/sbin/ioreg").args(["-r", "-k", "AppleClamshellState", "-d", "4"]).output();
+    let lid = match ioreg.ok().and_then(|o| clamshell_closed(&String::from_utf8_lossy(&o.stdout))) {
+        Some(true) => "closed",
+        Some(false) => "open",
+        None => "?",
+    };
+    let displays = match xcap::Monitor::all() {
+        Ok(ms) => ms
+            .iter()
+            .map(|m| {
+                format!(
+                    "{}{} {}x{}{}",
+                    m.name().unwrap_or_default(),
+                    if m.is_builtin().unwrap_or(false) { " (built-in)" } else { "" },
+                    m.width().unwrap_or(0),
+                    m.height().unwrap_or(0),
+                    if m.is_primary().unwrap_or(false) { " main" } else { "" },
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        Err(e) => format!("error: {e}"),
+    };
+    let capture = match crate::capture::LiveFeed::primary_monitor().and_then(|m| Ok(m.capture_image()?)) {
+        Ok(img) => {
+            let (mut sum, mut n) = (0u64, 0u64);
+            for p in img.pixels().step_by(97) {
+                sum += (p[0] as u64 * 30 + p[1] as u64 * 59 + p[2] as u64 * 11) / 100;
+                n += 1;
+            }
+            format!("{}x{} mean={}", img.width(), img.height(), sum / n.max(1))
+        }
+        Err(e) => format!("failed: {e:#}"),
+    };
+    format!(
+        "{} lid={lid} sleep_off={} displays=[{displays}] capture={capture}",
+        chrono::Local::now().format("%H:%M:%S"),
+        lid_mode()
+    )
+}
+
 /// Whether the Mac keeps running with the lid closed right now.
 pub fn lid_mode() -> bool {
     Command::new("/usr/bin/pmset")
@@ -116,6 +167,13 @@ pub fn start(shared: Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_lid() {
+        assert_eq!(clamshell_closed("  | \"AppleClamshellState\" = Yes\n"), Some(true));
+        assert_eq!(clamshell_closed("  | \"AppleClamshellState\" = No\n"), Some(false));
+        assert_eq!(clamshell_closed("nothing"), None);
+    }
 
     #[test]
     fn awake_while_working_and_a_minute_after() {

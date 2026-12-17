@@ -640,6 +640,21 @@ fn transcriber(
     }
 }
 
+/// Transcribe a recorded clip (a voice note from the phone) with the
+/// speech engine set in Settings.
+pub fn transcribe_clip(cfg: &VoiceConfig, samples: &[f32], rate: u32) -> Result<String> {
+    match cfg.engine {
+        SpeechEngine::System => {
+            system::authorize()?;
+            system::transcribe(samples, rate, cfg.language.as_deref())
+        }
+        SpeechEngine::Api => {
+            let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(60)).build()?;
+            transcribe(&http, cfg, samples, rate)
+        }
+    }
+}
+
 /// Linear resample to 16 kHz mono 16-bit WAV and send to an
 /// OpenAI-compatible transcription endpoint.
 fn transcribe(

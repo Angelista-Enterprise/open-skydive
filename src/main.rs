@@ -31,6 +31,7 @@ mod reflex;
 mod shared;
 mod skills;
 mod speech;
+mod telegram;
 mod timings;
 mod tools;
 mod transcript;
@@ -68,6 +69,9 @@ OPTIONS:
                       Test aid: check a click at (X, Y) meant for TARGET the way the
                       agent does, then click (moved or refused as the check says)
     --ax-type <TEXT>  Test aid: type TEXT where the focus is and report where it went
+    --display-probe [SECONDS]
+                      Test aid: every 2 s, print the lid state, the displays and what a
+                      screen capture returns (default 60 s); close the lid while it runs
     --ax-press <X> <Y>
                       Test aid: press the button or link at (X, Y) through Accessibility
                       (the pointer stays put)
@@ -227,6 +231,16 @@ fn main() -> anyhow::Result<()> {
                 println!("press {} -> {r:?} in {:?}; pointer {before:?} -> {:?}", e.describe(), t.elapsed(), pointer());
                 return Ok(());
             }
+            "--display-probe" => {
+                // Test aid: can the screen still be seen with the lid closed?
+                let secs: u64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(60);
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+                while std::time::Instant::now() < end {
+                    println!("{}", awake::display_report());
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+                return Ok(());
+            }
             "--mcp" => {
                 // An MCP server on stdin/stdout that drives the running app.
                 return bridge::serve_stdio();
@@ -283,6 +297,7 @@ fn main() -> anyhow::Result<()> {
     awake::start(shared.clone());
     let agent = agent::spawn(shared.clone(), feed.clone(), usage.clone());
     bridge::start(shared.clone(), agent.clone());
+    telegram::start(shared.clone(), agent.clone(), feed.clone());
     if let Some(t) = task {
         let _ = agent.send(agent::AgentCmd::Message(t));
     }
