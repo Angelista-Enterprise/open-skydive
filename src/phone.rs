@@ -9,11 +9,12 @@
 //!
 //! On the socket:
 //! - to the phone: binary `01` + JPEG (a screen frame); binary `02` + rate
-//!   (u32 LE) + PCM16 mono (the model's voice); text JSON `{"t":"state"…}`,
+//!   (u32 LE) + PCM16 mono (the model's voice); binary `03` + rate + PCM16
+//!   mono (the Mac's own sound, while the page asks for it); text JSON `{"t":"state"…}`,
 //!   `{"t":"flush"}` (drop queued voice: you talked over it), `{"t":"note"…}`.
 //! - from the phone: binary `02` + PCM16 mono at 16 kHz (the microphone);
 //!   JSON `{"t":"task","text"}`, `stop`, `approve`, `cancel`,
-//!   `{"t":"call","on"}`, `{"t":"tap","x","y"}` (0..1 of the frame),
+//!   `{"t":"call","on"}`, `{"t":"sound","on"}`, `{"t":"tap","x","y"}` (0..1 of the frame),
 //!   `{"t":"scroll","dy"}`, `{"t":"type","text"}`, `{"t":"key","text"}`.
 //!
 //! One phone at a time: a newer page takes over and the older one closes.
@@ -72,6 +73,20 @@ static VOICE_OUT: AtomicU64 = AtomicU64::new(0);
 enum Out {
     Audio(Vec<u8>),
     Flush,
+}
+
+/// The page wants the Mac's sound (its speaker button is on).
+static SOUND_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// The Mac's sound as a phone message: 3, the rate (u32 LE), then 16-bit samples.
+fn sound_message(samples: &[f32], rate: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(5 + samples.len() * 2);
+    b.push(3);
+    b.extend(rate.to_le_bytes());
+    for s in samples {
+        b.extend(((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    b
 }
 
 pub fn connected() -> bool {
@@ -337,6 +352,12 @@ fn session(mut ws: WebSocket<TcpStream>, shared: &Shared, agent: &Sender<AgentCm
     let _ = ws.get_ref().set_nodelay(true);
     let (tx, rx) = crossbeam_channel::bounded::<Out>(256);
     *AUDIO.lock() = Some(tx);
+    // The Mac's sound has its own lane: music filling up can't hold back the voice.
+    let (sound_tx, sound_rx) = crossbeam_channel::bounded::<Vec<u8>>(48);
+    SOUND_WANTED.store(false, SeqCst);
+    #[cfg(target_os = "macos")]
+    let mut sound: Option<crate::macsound::MacSound> = None;
+    let mut sound_failed = false;
     CONNECTED.store(true, SeqCst);
     set_status("Phone connected");
     log::info!("phone: connected");
@@ -369,7 +390,38 @@ fn session(mut ws: WebSocket<TcpStream>, shared: &Shared, agent: &Sender<AgentCm
                 if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
             Err(_) => break "connection lost",
         }
+        #[cfg(target_os = "macos")]
+        {
+            let want = SOUND_WANTED.load(SeqCst);
+            if want && sound.is_none() && !sound_failed {
+                let tx = sound_tx.clone();
+                match crate::macsound::MacSound::start(move |x| {
+                    // A slow phone loses a little music rather than lagging behind.
+                    let _ = tx.try_send(sound_message(x, crate::macsound::RATE));
+                }) {
+                    Ok(s) => {
+                        log::info!("phone: sending the Mac's sound");
+                        sound = Some(s);
+                    }
+                    Err(e) => {
+                        log::warn!("phone: no Mac sound: {e:#}");
+                        sound_failed = true;
+                        let _ = ws.send(Message::text(
+                            json!({"t": "note", "text": format!("Can't send the Mac's sound: {e:#}")}).to_string(),
+                        ));
+                    }
+                }
+            } else if !want && sound.take().is_some() {
+                log::info!("phone: stopped the Mac's sound");
+            }
+            if !want {
+                sound_failed = false;
+            }
+        }
         let mut failed = false;
+        while let Ok(b) = sound_rx.try_recv() {
+            failed |= ws.send(Message::binary(b)).is_err();
+        }
         while let Ok(out) = rx.try_recv() {
             let msg = match out {
                 Out::Audio(b) => Message::binary(b),
@@ -519,8 +571,11 @@ fn command(v: &Value, shared: &Shared, agent: &Sender<AgentCmd>, feed: &LiveFeed
     let text = v["text"].as_str().unwrap_or("").trim().to_string();
     match v["t"].as_str()? {
         "task" if !text.is_empty() => {
+            // In a call, typed words go into the call (as if said); otherwise they start a task.
             if shared.live.load(SeqCst) {
-                return Some("A call is on: just say it.".into());
+                log::info!("phone: typed into the call");
+                let _ = agent.send(AgentCmd::Message(text));
+                return None;
             }
             log::info!("phone: task");
             PHONE_TASK.store(true, SeqCst);
@@ -536,6 +591,9 @@ fn command(v: &Value, shared: &Shared, agent: &Sender<AgentCmd>, feed: &LiveFeed
             let approve = v["t"] == "approve";
             log::info!("phone: review {}", if approve { "approved" } else { "cancelled" });
             let _ = agent.send(if approve { AgentCmd::ApproveReview } else { AgentCmd::CancelReview });
+        }
+        "sound" => {
+            SOUND_WANTED.store(v["on"].as_bool().unwrap_or(false), SeqCst);
         }
         "call" => {
             let on = v["on"].as_bool().unwrap_or(false);
@@ -746,6 +804,15 @@ mod tests {
             }
         }
         assert!(frames >= 3, "got {frames} frames");
+    }
+
+    #[test]
+    fn sound_messages_carry_rate_and_16_bit_samples() {
+        let b = sound_message(&[0.0, 1.0, -1.0, 2.0], 48_000);
+        assert_eq!(b[0], 3);
+        assert_eq!(u32::from_le_bytes(b[1..5].try_into().unwrap()), 48_000);
+        let s: Vec<i16> = b[5..].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(s, [0, 32767, -32767, 32767], "louder than full scale is clipped");
     }
 
     #[test]

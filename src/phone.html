@@ -46,6 +46,17 @@
     background: rgba(0,0,0,.55); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); font-size: 12px; color: var(--muted);
     display: flex; gap: 6px; align-items: center; }
   .screen .tag i { width: 6px; height: 6px; border-radius: 50%; background: var(--red); }
+  .screen .btns { position: absolute; top: 8px; right: 8px; display: flex; gap: 6px; }
+  .screen .btns button { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center;
+    background: rgba(0,0,0,.5); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); color: var(--muted); }
+  .screen .btns svg { width: 17px; height: 17px; }
+  .screen .btns button.on { background: var(--sky); color: #04101f; }
+  /* Full screen: the Mac fills the phone (turn it sideways for more). */
+  .screen.big { position: fixed; inset: 0; margin: 0; border-radius: 0; border: 0; max-height: none; z-index: 20;
+    display: grid; place-items: center; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  .screen.big img { max-height: 100%; height: 100%; width: 100%; }
+  .screen.big .tag { bottom: calc(14px + env(safe-area-inset-bottom)); left: calc(14px + env(safe-area-inset-left)); }
+  .screen.big .btns { top: calc(10px + env(safe-area-inset-top)); right: calc(10px + env(safe-area-inset-right)); }
   .screen .hint { position: absolute; right: 10px; bottom: 10px; padding: 4px 9px; border-radius: 999px;
     background: var(--sky); color: #04101f; font-size: 12px; font-weight: 600; display: none; }
   .screen.control .hint { display: block; }
@@ -110,16 +121,24 @@
   /* Bottom */
   .bottom { padding: 10px 14px 12px; }
   .composer { display: flex; gap: 8px; align-items: center; }
+  .composer form { flex: 1; min-width: 0; display: flex; position: relative; }
   .composer input { flex: 1; min-width: 0; font: inherit; font-size: 16px; color: var(--text); background: var(--card);
     border: 1px solid var(--line); border-radius: 22px; padding: 11px 16px; outline: none; }
   .composer input:focus { border-color: rgba(90,168,255,.6); }
+  .composer input { padding-right: 48px; }
+  .sendBtn { position: absolute; right: 5px; top: 50%; transform: translateY(-50%) scale(.6); width: 34px; height: 34px; border-radius: 50%;
+    display: grid; place-items: center; background: linear-gradient(135deg, var(--sky), var(--sky2)); color: #fff;
+    opacity: 0; pointer-events: none; transition: opacity .15s, transform .15s; }
+  .sendBtn svg { width: 18px; height: 18px; }
+  .composer.typing .sendBtn { opacity: 1; pointer-events: auto; transform: translateY(-50%) scale(1); }
   .round { width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center; background: var(--card); flex: none; }
   .round svg { width: 22px; height: 22px; }
   .round.on { background: var(--sky); color: #04101f; }
   .callBtn { background: linear-gradient(135deg, #3ddc97, #1fb47a); color: #032015; box-shadow: 0 6px 22px rgba(52,211,153,.35); }
   .controls { display: none; justify-content: center; align-items: center; gap: 22px; }
   body.calling .controls { display: flex; }
-  body.calling .composer { display: none; }
+  body.calling .composer { margin-bottom: 14px; }
+  body.calling .composer > .round { display: none; }
   .controls .round { width: 60px; height: 60px; }
   .controls .round svg { width: 26px; height: 26px; }
   .controls label { display: block; text-align: center; font-size: 11px; color: var(--faint); margin-top: 6px; }
@@ -137,6 +156,10 @@
   <img id="img" alt="">
   <div class="empty" id="empty">Waiting for your Mac's screen…</div>
   <div class="tag" id="tag" style="display:none"><i></i><span id="age">Live</span></div>
+  <div class="btns">
+    <button id="snd" title="Play the Mac's sound here"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path class="w" d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/><path class="x" d="M16 9.5l5 5m0-5l-5 5" style="display:none"/></svg></button>
+    <button id="big" title="Full screen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+  </div>
   <div class="hint">Tap to click</div>
 </div>
 
@@ -163,11 +186,12 @@
 </div>
 
 <div class="bottom">
-  <div class="composer">
+  <div class="composer" id="composer">
     <button class="round" id="ctl1" title="Control the Mac with taps">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11V5.5a1.5 1.5 0 0 1 3 0V10m0-1.5a1.5 1.5 0 0 1 3 0V11m0-1a1.5 1.5 0 0 1 3 0v4.5a6 6 0 0 1-6 6h-1a6 6 0 0 1-4.7-2.3L4.6 15a1.5 1.5 0 0 1 2.3-1.9L9 15"/></svg>
     </button>
-    <input id="text" placeholder="Ask Skydive…" autocomplete="off" enterkeyhint="send">
+    <form id="form" action="#"><input id="text" placeholder="Ask Skydive…" autocomplete="off" enterkeyhint="send">
+      <button class="sendBtn" id="sendBtn" type="submit" title="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5.5 11.5L12 5l6.5 6.5"/></svg></button></form>
     <button class="round callBtn" id="call" title="Call">
       <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6.6 10.8a15.1 15.1 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25 11.4 11.4 0 0 0 3.6.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.6a1 1 0 0 1-.25 1z"/></svg>
     </button>
@@ -199,12 +223,12 @@ function note(t) {
 function connect() {
   ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws" + location.search);
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => setStatus("Connected", "ok");
+  ws.onopen = () => { setStatus("Connected", "ok"); if (soundOn) send({ t: "sound", on: true }); };
   ws.onclose = () => { setStatus("Reconnecting…", ""); if (inCall) endCall(false); setTimeout(connect, 1500); };
   ws.onmessage = ev => {
     if (typeof ev.data === "string") return onText(JSON.parse(ev.data));
     const b = new Uint8Array(ev.data);
-    if (b[0] === 1) showFrame(ev.data); else if (b[0] === 2) playVoice(ev.data);
+    if (b[0] === 1) showFrame(ev.data); else if (b[0] === 2) playVoice(ev.data); else if (b[0] === 3) playSound(ev.data);
   };
 }
 function setStatus(t, cls) { $("status").textContent = t; $("dot").className = "dot " + (cls || ""); }
@@ -255,11 +279,18 @@ function setControl(on) {
   document.body.classList.toggle("control", on);
   $("screen").classList.toggle("control", on);
   $("ctl1").classList.toggle("on", on); $("ctl2").classList.toggle("on", on);
-  $("text").placeholder = on ? "Type on your Mac…" : "Ask Skydive…";
+  placeholder();
 }
 $("ctl1").onclick = $("ctl2").onclick = () => setControl(!control);
+function placeholder() {
+  $("text").placeholder = inCall ? "Type to Skydive…" : control ? "Type on your Mac…" : "Ask Skydive…";
+}
+
+// ---- Full screen ----
+$("big").onclick = e => { e.stopPropagation(); $("screen").classList.toggle("big"); };
+$("img").addEventListener("dblclick", () => { if (!control) $("screen").classList.toggle("big"); });
 $("img").addEventListener("click", e => {
-  if (!control) return;
+  if (!control) { if (!$("screen").classList.contains("big")) $("screen").classList.add("big"); return; }
   const img = e.target, r = img.getBoundingClientRect();
   const s = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
   const w = img.naturalWidth * s, h = img.naturalHeight * s;
@@ -276,15 +307,64 @@ $("img").addEventListener("click", e => {
 document.querySelectorAll("#keys button").forEach(b => b.onclick = () => {
   if (b.dataset.k) send({ t: "key", text: b.dataset.k }); else send({ t: "scroll", dy: -Number(b.dataset.sc) });
 });
-$("text").addEventListener("keydown", e => {
-  if (e.key !== "Enter") return;
-  const t = e.target.value.trim(); if (!t) return;
-  send(control ? { t: "type", text: t } : { t: "task", text: t });
-  e.target.value = "";
+// Send with the button or the keyboard's Send key (both submit the form).
+$("form").addEventListener("submit", e => {
+  e.preventDefault();
+  const box = $("text"), t = box.value.trim();
+  if (!t) return;
+  if (!ws || ws.readyState !== 1) return note("Not connected to your Mac yet. It'll reconnect in a moment.");
+  send(control && !inCall ? { t: "type", text: t } : { t: "task", text: t });
+  box.value = ""; $("composer").classList.remove("typing");
+  if (!inCall) box.blur();
+  navigator.vibrate?.(8);
 });
+$("text").addEventListener("input", e => $("composer").classList.toggle("typing", e.target.value.trim() !== ""));
 $("approve").onclick = () => send({ t: "approve" });
 $("cancel").onclick = () => send({ t: "cancel" });
 $("stop").onclick = () => send({ t: "stop" });
+
+// ---- Audio: made and resumed inside a tap (iOS only starts audio from a gesture) ----
+function audio(kind) {
+  // "playback" plays even with the ringer switch on silent; a call needs the microphone too.
+  try { if (navigator.audioSession) navigator.audioSession.type = kind; } catch (_) {}
+  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+  ctx.resume().catch(() => {});
+  return ctx;
+}
+
+// ---- The Mac's sound (songs, videos) ----
+let soundOn = localStorage.getItem("skydive.sound") === "1", soundAt = 0;
+function showSound() {
+  $("snd").classList.toggle("on", soundOn);
+  $("snd").querySelector(".w").style.display = soundOn ? "" : "none";
+  $("snd").querySelector(".x").style.display = soundOn ? "none" : "";
+}
+$("snd").onclick = e => {
+  e.stopPropagation();
+  soundOn = !soundOn;
+  localStorage.setItem("skydive.sound", soundOn ? "1" : "0");
+  if (soundOn) audio(inCall ? "play-and-record" : "playback");
+  soundAt = 0;
+  send({ t: "sound", on: soundOn });
+  showSound();
+};
+// A page reloaded with sound on needs one tap anywhere before iOS lets it play.
+document.addEventListener("touchend", () => { if (soundOn && (!ctx || ctx.state !== "running")) audio(inCall ? "play-and-record" : "playback"); }, { passive: true });
+showSound();
+function playSound(buf) {
+  if (!ctx || !soundOn || ctx.state !== "running") return;
+  const rate = new DataView(buf).getUint32(1, true);
+  const pcm = new Int16Array(buf.slice(5));
+  if (!pcm.length) return;
+  const ab = ctx.createBuffer(1, pcm.length, rate), ch = ab.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+  const s = ctx.createBufferSource();
+  s.buffer = ab; s.connect(ctx.destination);
+  const now = ctx.currentTime;
+  // Keep about 0.2 s queued: enough for Wi-Fi hiccups; if it falls far behind, catch up.
+  if (soundAt < now + 0.02 || soundAt > now + 1.0) soundAt = now + 0.2;
+  s.start(soundAt); soundAt += ab.duration;
+}
 
 // ---- The call: the phone is the microphone and the speaker ----
 let ctx, micStream, micNode, playAt = 0, playing = [], wake = null, callAt = 0;
@@ -293,8 +373,7 @@ let micLevel = 0, voiceLevel = 0, voiceUntil = 0, micSent = 0, micWatch = null;
 async function startCall() {
   if (!window.isSecureContext || !navigator.mediaDevices) return note("The call needs the HTTPS link (Tailscale).");
   // Made and resumed inside the tap: iOS only starts audio from a gesture.
-  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
-  ctx.resume().catch(() => {});
+  audio("play-and-record");
   try {
     micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
   } catch (e) { return note("Microphone: " + e.message); }
@@ -319,7 +398,7 @@ async function startCall() {
   };
   src.connect(micNode); micNode.connect(ctx.destination);
   inCall = true; callAt = Date.now(); muted = false; $("mute").classList.remove("muted");
-  document.body.classList.add("calling");
+  document.body.classList.add("calling"); placeholder();
   try { wake = await navigator.wakeLock?.request("screen"); } catch (_) {}
   send({ t: "call", on: true });
   clearInterval(micWatch);
@@ -337,7 +416,8 @@ function endCall(tell) {
   if (micNode) { micNode.disconnect(); micNode.onaudioprocess = null; micNode = null; }
   if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
   if (wake) { wake.release().catch(() => {}); wake = null; }
-  document.body.classList.remove("calling");
+  document.body.classList.remove("calling"); placeholder();
+  if (soundOn) audio("playback");
 }
 
 function playVoice(buf) {
