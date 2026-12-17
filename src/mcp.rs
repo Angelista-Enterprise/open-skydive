@@ -661,11 +661,11 @@ impl HttpConn {
         }
         let status = resp.status();
         if !status.is_success() {
-            let body: String = resp.text().unwrap_or_default().chars().take(200).collect();
+            let body: String = crate::redact::redact(&resp.text().unwrap_or_default()).chars().take(200).collect();
             if status.as_u16() == 401 || status.as_u16() == 403 {
                 bail!("the server needs authorisation ({status}); add an Authorization header");
             }
-            bail!("{status}: {}", crate::redact::redact(&body));
+            bail!("{status}: {body}");
         }
         Ok(resp)
     }

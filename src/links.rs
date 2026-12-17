@@ -133,7 +133,10 @@ pub fn web_link(name: &str) -> Option<String> {
     let lower = domain.to_ascii_lowercase();
     // Bundle ids and file names, not web addresses (.md and .app are real TLDs).
     let local = (["com.", "org.", "net.", "io."].iter().any(|p| lower.starts_with(p)) && lower.matches('.').count() >= 2)
-        || [".app", ".exe", ".txt", ".md", ".pdf", ".docx", ".xlsx", ".csv", ".zip", ".png", ".jpg"]
+        || [
+            ".app", ".exe", ".txt", ".md", ".pdf", ".docx", ".xlsx", ".csv", ".zip", ".png", ".jpg", ".py", ".sh", ".rs",
+            ".pl", ".java", ".mov", ".run", ".so", ".dmg", ".pkg", ".json", ".log",
+        ]
             .iter()
             .any(|s| lower.ends_with(s));
     let labels: Vec<&str> = lower.split('.').collect();
@@ -198,7 +201,7 @@ mod tests {
         assert_eq!(web_link("YouTube.com/watch?v=Ab1").as_deref(), Some("https://YouTube.com/watch?v=Ab1"));
         assert_eq!(web_link("localhost.dev:3000").as_deref(), Some("https://localhost.dev:3000"));
         assert_eq!(web_link("https://x.com/home").as_deref(), Some("https://x.com/home"));
-        for name in ["notes.app", "budget.csv", "readme.md", "com.apple.Notes", "slack", "foo.notatld", "file:///x", "a..com"] {
+        for name in ["notes.app", "budget.csv", "readme.md", "main.py", "run.sh", "lib.rs", "com.apple.Notes", "slack", "foo.notatld", "file:///x", "a..com"] {
             assert_eq!(web_link(name), None, "{name}");
         }
     }

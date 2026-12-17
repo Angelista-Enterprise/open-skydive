@@ -87,12 +87,12 @@ static LAST_TASK: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::
 /// One agent acts at a time. Another app's task never joins a live call
 /// (it would reach the model as if the user had said it) or a task that is
 /// already running (two agents typing into the same screen).
-fn busy(shared: &Shared) -> Option<&'static str> {
+fn busy(shared: &Shared, last: Option<std::time::Instant>) -> Option<&'static str> {
     use std::sync::atomic::Ordering::SeqCst;
     if shared.live.load(SeqCst) {
         return Some("Open Skydive is in a live call with its user; it takes no tasks from other apps until the call ends");
     }
-    if shared.running.load(SeqCst) || LAST_TASK.lock().is_some_and(|t| t.elapsed() < TASK_GAP) {
+    if shared.running.load(SeqCst) || last.is_some_and(|t| t.elapsed() < TASK_GAP) {
         return Some("Open Skydive is already doing a task; poll skydive_status and try again when working is false");
     }
     None
@@ -110,13 +110,17 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             if text.is_empty() {
                 return json!({"error": "give the task as text"});
             }
-            if let Some(why) = busy(shared) {
+            // Checked and claimed under one lock: two connections at once
+            // can't both get through.
+            let mut last = LAST_TASK.lock();
+            if let Some(why) = busy(shared, *last) {
                 log::info!("bridge: run_task refused: {why}");
                 return json!({"error": why});
             }
-            *LAST_TASK.lock() = Some(std::time::Instant::now());
+            *last = Some(std::time::Instant::now());
+            drop(last);
             shared.push_feed(crate::shared::FeedKind::System, format!("From another app: {text}"));
-            let _ = agent.send(AgentCmd::Message(text));
+            let _ = agent.send(AgentCmd::FromApp(text));
             json!({"ok": true, "note": "started; poll skydive_status"})
         }
         "status" => {
@@ -282,7 +286,7 @@ mod tests {
 
         shared.running.store(false, SeqCst);
         assert_eq!(handle(&shared, &tx, &task)["ok"], true);
-        assert!(matches!(rx.try_recv(), Ok(AgentCmd::Message(t)) if t == "open LinkedIn"));
+        assert!(matches!(rx.try_recv(), Ok(AgentCmd::FromApp(t)) if t == "open LinkedIn"));
         // Handed over but not picked up yet: a second one waits.
         assert!(handle(&shared, &tx, &task)["error"].is_string());
         // Stop always goes through.

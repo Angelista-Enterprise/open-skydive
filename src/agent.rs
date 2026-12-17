@@ -28,6 +28,9 @@ mod live;
 pub enum AgentCmd {
     /// Text from the user (typed, or a transcribed voice phrase).
     Message(String),
+    /// A task from another app (MCP): always goes to the model, whose steps
+    /// pass the guard; never run as an instant command.
+    FromApp(String),
     Stop,
     /// Continue after a takeover.
     Resume,
@@ -266,10 +269,8 @@ impl Agent {
     fn main_loop(&mut self) {
         while let Ok(cmd) = self.rx.recv() {
             match cmd {
-                AgentCmd::Message(t) => {
-                    if self.instant(&t) {
-                        continue;
-                    }
+                AgentCmd::Message(t) if self.instant(&t) => {}
+                AgentCmd::Message(t) | AgentCmd::FromApp(t) => {
                     self.repeats.user_asked(&t);
                     self.pending.push(t);
                     // Let quick follow-up phrases arrive in the same turn.
@@ -326,6 +327,13 @@ impl Agent {
         };
         let last = self.last_instant.as_ref().map(|(at, c)| (*at, c));
         let Some(mut cmd) = crate::instant::parse(text, front.as_deref(), last) else { return false };
+        // The pointer is read through it, so it must exist before the check below.
+        if self.ctl.is_none() {
+            match Controller::new(self.shared.clone()) {
+                Ok(c) => self.ctl = Some(c),
+                Err(_) => return false,
+            }
+        }
         // At the pointer: not when it's on our own window (the user just
         // typed there).
         if let crate::instant::Cmd::Click { .. } = &cmd {
@@ -341,12 +349,6 @@ impl Agent {
             match crate::apps::pick_app(&crate::apps::installed(), name) {
                 Some(app) => cmd = crate::instant::Cmd::Open(app),
                 None => return false,
-            }
-        }
-        if self.ctl.is_none() {
-            match Controller::new(self.shared.clone()) {
-                Ok(c) => self.ctl = Some(c),
-                Err(_) => return false,
             }
         }
         let started = Instant::now();
@@ -377,8 +379,9 @@ impl Agent {
                 self.ctl_mut().and_then(|c| c.click(x, y, b, *count))
             }
             crate::instant::Cmd::Type(text) => self.focus_for_keys().and_then(|_| self.ctl_mut()?.type_text(text)),
-            crate::instant::Cmd::Link(url) => match crate::apps::front().filter(|f| crate::apps::is_browser(f)) {
-                Some(b) => open_url_in(url, &b),
+            // The app the user was in (not Open Skydive, where they typed this).
+            crate::instant::Cmd::Link(url) => match front.as_deref().filter(|f| crate::apps::is_browser(f)) {
+                Some(b) => open_url_in(url, b),
                 None => open_target(url),
             },
             crate::instant::Cmd::Open(app) => {
@@ -1264,7 +1267,10 @@ impl Agent {
         let on_screen = |t: &str| -> Vec<ax::Element> {
             ax::labelled_near(middle, 0.0, t).into_iter().filter(|e| ax::on_display(e, display)).collect()
         };
-        if matches!(ax::best_named(target, &on_screen(target)), (true, ref v) if !v.is_empty()) {
+        // A label that itself carries the word ("Last name (optional)" for
+        // "Last name") is that control, not a position.
+        let (_, whole) = ax::best_named(target, &on_screen(target));
+        if whole.iter().any(|e| ax::label_says_ordinal(&e.label, target)) {
             return None;
         }
         let (_, named) = ax::best_named(&label, &on_screen(&label));
@@ -2104,6 +2110,9 @@ impl Agent {
                 }
                 AgentCmd::Resume => self.shared.takeover.store(false, Ordering::SeqCst),
                 AgentCmd::ApproveReview | AgentCmd::CancelReview | AgentCmd::Live(_) => {}
+                // Another app's task never joins the user's (the bridge
+                // refuses while one runs; this covers a race).
+                AgentCmd::FromApp(t) => log::info!("bridge: dropped a task from another app during a task: {t:?}"),
             }
         }
     }
