@@ -2332,6 +2332,9 @@ fn mailto_url(to: &str, subject: &str, body: &str) -> String {
 fn open_url_in(url: &str, browser: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        if crate::page::show_open_tab(browser, url) {
+            return Ok(());
+        }
         let st = std::process::Command::new("open").args(["-a", browser, url]).status()?;
         if !st.success() {
             anyhow::bail!("no browser named {browser:?}");
