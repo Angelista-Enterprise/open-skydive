@@ -293,6 +293,7 @@ fn main() -> anyhow::Result<()> {
              Privacy & Security → Screen Recording, then reopen the app.",
         );
     }
+    log::info!("accessibility: trusted={}", ax::trusted());
     let feed = capture::LiveFeed::start(shared.clone());
     watch::start(shared.clone());
     awake::start(shared.clone());

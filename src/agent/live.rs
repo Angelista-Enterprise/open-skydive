@@ -135,7 +135,9 @@ impl Agent {
         let mut last_frame_at = Instant::now() - Duration::from_secs(10);
         // The capture time of the last frame sent: a still screen is not
         // sent again (each frame costs the model context).
-        let mut last_captured = Instant::now() - Duration::from_secs(10);
+        // Just before the first frame, so it goes out however old it is: a
+        // still screen (one the phone page kept the feed on) has no newer one.
+        let mut last_captured = first.captured.checked_sub(Duration::from_millis(1)).unwrap_or(first.captured);
         let mut last_frame_sent = Instant::now() - Duration::from_secs(10);
         let mut user_text = String::new();
         let mut model_text = String::new();

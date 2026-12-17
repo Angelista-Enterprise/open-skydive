@@ -131,6 +131,11 @@ impl LiveFeed {
             let _g = self.wake_lock.lock();
             self.wake.notify_all();
         }
+        // The phone page is watching: keep streaming, and keep the last
+        // frame (a still screen sends no new one).
+        if !on && crate::phone::connected() {
+            return;
+        }
         if !on {
             *self.warm_until.lock() = None;
             let mut b = self.buffers.lock();

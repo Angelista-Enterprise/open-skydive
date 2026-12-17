@@ -98,7 +98,8 @@ function onText(m) {
   if (m.t === "note") return note(m.text);
   if (m.t === "flush") return flushVoice();
   if (m.t !== "state") return;
-  $("status").textContent = m.status;
+  $("status").textContent = m.status + (m.screen_age > 5 ? " · screen still " + m.screen_age + " s" : "");
+  if (inCall) $("call").textContent = "End · 🎙" + m.mic_in + " 🔊" + m.voice_out;
   $("dot").className = "dot " + (m.review ? "wait" : m.working ? "busy" : "on");
   const r = $("review");
   if (m.review) { $("rwhat").textContent = m.review.what; $("rwhy").textContent = m.review.why; r.style.display = "block"; }

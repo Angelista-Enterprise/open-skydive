@@ -61,6 +61,9 @@ static AUDIO: Mutex<Option<Sender<Out>>> = Mutex::new(None);
 static PLAY_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 /// What Settings shows.
 static STATUS: Mutex<String> = Mutex::new(String::new());
+/// Call audio counters: microphone chunks in, voice chunks out.
+static MIC_IN: AtomicU64 = AtomicU64::new(0);
+static VOICE_OUT: AtomicU64 = AtomicU64::new(0);
 
 enum Out {
     Audio(Vec<u8>),
@@ -94,7 +97,9 @@ pub fn play(pcm: &[i16], rate: u32) -> bool {
         b.extend(s.to_le_bytes());
     }
     // A stuck connection drops the voice rather than blocking the call.
-    let _ = tx.try_send(Out::Audio(b));
+    if tx.try_send(Out::Audio(b)).is_ok() {
+        VOICE_OUT.fetch_add(1, SeqCst);
+    }
     let now = Instant::now();
     let dur = Duration::from_secs_f64(pcm.len() as f64 / rate.max(1) as f64);
     let mut until = PLAY_UNTIL.lock();
@@ -310,6 +315,7 @@ fn session(mut ws: WebSocket<TcpStream>, shared: &Shared, agent: &Sender<AgentCm
     let mut last_state = String::new();
     let mut state_at = Instant::now() - Duration::from_secs(1);
     let mut was_running = false;
+    let mut audio_log_at = Instant::now();
     let end = loop {
         if SESSION.load(SeqCst) != id {
             break "a newer phone page took over";
@@ -361,9 +367,20 @@ fn session(mut ws: WebSocket<TcpStream>, shared: &Shared, agent: &Sender<AgentCm
         {
             PHONE_CALL.store(false, SeqCst);
         }
+        if PHONE_CALL.load(SeqCst) && audio_log_at.elapsed() >= Duration::from_secs(5) {
+            audio_log_at = Instant::now();
+            log::info!(
+                "phone: call audio: {} microphone chunks in, {} voice chunks out; screen last changed {:.1} s ago",
+                MIC_IN.load(SeqCst),
+                VOICE_OUT.load(SeqCst),
+                feed.latest().map(|f| f.captured.elapsed().as_secs_f32()).unwrap_or(-1.0)
+            );
+        }
         if state_at.elapsed() >= Duration::from_millis(250) {
             state_at = Instant::now();
-            let s = state(shared).to_string();
+            let mut st = state(shared);
+            st["screen_age"] = json!(feed.latest().map(|f| f.captured.elapsed().as_secs()).unwrap_or(0));
+            let s = st.to_string();
             if s != last_state {
                 failed |= ws.send(Message::text(s.clone())).is_err();
                 last_state = s;
@@ -394,8 +411,12 @@ fn mic(b: &[u8], shared: &Shared) {
         return;
     }
     let samples: Vec<f32> = b[1..].as_chunks::<2>().0.iter().map(|s| i16::from_le_bytes(*s) as f32 / 32768.0).collect();
-    if let Some(tap) = shared.mic_tap.lock().clone() {
-        let _ = tap.try_send((samples, MIC_RATE));
+    MIC_IN.fetch_add(1, SeqCst);
+    match shared.mic_tap.lock().clone() {
+        Some(tap) => {
+            let _ = tap.try_send((samples, MIC_RATE));
+        }
+        None => log::info!("phone: microphone audio but no call to take it"),
     }
 }
 
@@ -441,6 +462,8 @@ fn state(shared: &Shared) -> Value {
         "working": shared.running.load(SeqCst),
         "live": shared.live.load(SeqCst),
         "phone_call": PHONE_CALL.load(SeqCst),
+        "mic_in": MIC_IN.load(SeqCst),
+        "voice_out": VOICE_OUT.load(SeqCst),
         "review": review,
         "feed": feed,
     })
@@ -481,6 +504,8 @@ fn command(v: &Value, shared: &Shared, agent: &Sender<AgentCmd>, feed: &LiveFeed
                 log::info!("phone: call");
                 *CALL_SINCE.lock() = Some(Instant::now());
                 *PLAY_UNTIL.lock() = None;
+                MIC_IN.store(0, SeqCst);
+                VOICE_OUT.store(0, SeqCst);
                 PHONE_CALL.store(true, SeqCst);
                 let _ = agent.send(AgentCmd::Live(true));
             } else if PHONE_CALL.swap(false, SeqCst) {
@@ -499,9 +524,14 @@ fn command(v: &Value, shared: &Shared, agent: &Sender<AgentCmd>, feed: &LiveFeed
                 e.main_display().unwrap_or((1440, 900))
             };
             let (px, py) = ((x * w as f64).round() as i32, (y * h as f64).round() as i32);
-            log::info!("phone: tap at ({px}, {py})");
             if let Err(err) = crate::control::fast::click(&mut e, px, py, enigo::Button::Left, 1) {
                 return Some(format!("Couldn't click: {err:#}"));
+            }
+            use enigo::Mouse;
+            let at = e.location().ok();
+            log::info!("phone: tap at ({px}, {py}) of {w}x{h}; pointer now {at:?}");
+            if !crate::ax::trusted() {
+                return Some("The Mac ignored the click: turn on Open Skydive in System Settings → Privacy & Security → Accessibility.".into());
             }
         }
         "scroll" => {
