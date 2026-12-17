@@ -29,7 +29,10 @@
 //!   `{"t":"call","on"}`, `{"t":"interrupt"}`, `{"t":"sound","on"}`, `{"t":"tap","x","y"}` (0..1 of the frame),
 //!   `{"t":"scroll","dy"}`, `{"t":"type","text"}`, `{"t":"key","text"}`.
 //!
-//! One phone at a time: a newer page takes over and the older one closes.
+//! One page at a time: a page that asks to take over (`?take=1`, sent when it
+//! is opened or "Use here" is tapped) replaces the current one, which is
+//! closed with code 4000 and waits for a tap; a replaced page that comes back
+//! by itself is turned away (see `BOUNCE`).
 //! The model's voice goes to the phone only during a call started there,
 //! and taps, scrolls and typing are your input, so the agent pauses for them
 //! as it does when you move the real mouse.
