@@ -147,6 +147,34 @@ pub fn new_token() -> String {
     out
 }
 
+/// This Mac's name on the tailnet, as last looked up (see `watch_tailnet`).
+static TAILNET: Mutex<Option<String>> = Mutex::new(None);
+
+/// This Mac's name on the tailnet, for the phone link; None until Tailscale
+/// answers. Cheap: Settings asks every frame.
+pub fn tailnet() -> Option<String> {
+    TAILNET.lock().clone()
+}
+
+/// Look the name up now and every 15 s after. Tailscale may start after the
+/// app, or reconnect later; a single lookup at launch would leave the link on
+/// the local address for good.
+fn watch_tailnet() {
+    let _ = std::thread::Builder::new().name("tailnet".into()).spawn(|| loop {
+        let now = tailscale_name();
+        let mut cur = TAILNET.lock();
+        if *cur != now {
+            match &now {
+                Some(n) => log::info!("phone: Tailscale name {n}"),
+                None => log::info!("phone: Tailscale isn't answering; the link is local only"),
+            }
+            *cur = now;
+        }
+        drop(cur);
+        std::thread::sleep(Duration::from_secs(15));
+    });
+}
+
 /// This Mac's name on the tailnet ("mac.tail1234.ts.net"), if Tailscale runs.
 pub fn tailscale_name() -> Option<String> {
     let cli = ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
@@ -163,6 +191,7 @@ fn set_status(s: impl Into<String>) {
 }
 
 pub fn start(shared: Arc<Shared>, agent: Sender<AgentCmd>, feed: Arc<LiveFeed>) {
+    watch_tailnet();
     let _ = std::thread::Builder::new().name("phone".into()).spawn(move || listen(shared, agent, feed));
 }
 

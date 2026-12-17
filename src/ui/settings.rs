@@ -54,8 +54,6 @@ pub struct SettingsPage {
     /// the result of the last switch (runs off the UI thread: macOS asks
     /// for a password).
     lid: Arc<parking_lot::Mutex<LidState>>,
-    /// This Mac's Tailscale name, for the phone link (read when Settings opens).
-    tailnet: Option<String>,
 }
 
 #[derive(Default)]
@@ -115,7 +113,6 @@ impl SettingsPage {
             jev_key: String::new(),
             jev_test: Default::default(),
             lid: Arc::new(parking_lot::Mutex::new(LidState { on: Some(crate::awake::lid_mode()), ..Default::default() })),
-            tailnet: crate::phone::tailscale_name(),
         }
     }
 
@@ -661,7 +658,7 @@ impl SettingsPage {
         use crate::telegram::Pairing;
         section(ui, pal, "Phone");
         let p = &mut self.draft.phone;
-        let tailnet = self.tailnet.clone();
+        let tailnet = crate::phone::tailnet();
         card(ui, pal, |ui| {
             row(ui, pal, "", |ui| {
                 let resp = ui.checkbox(&mut p.enabled, "Show this Mac's screen on my phone, with a live call").on_hover_text(
