@@ -69,6 +69,11 @@ const MIC_RATE: u32 = 16_000;
 
 /// The newest phone page; older ones close.
 static SESSION: AtomicU64 = AtomicU64::new(0);
+/// Why a session ended when a newer page replaced it.
+const TOOK_OVER: &str = "a newer phone page took over";
+/// The WebSocket close code that tells a replaced page not to reconnect by
+/// itself: two open pages would otherwise keep pushing each other off.
+const TAKEN_OVER: u16 = 4000;
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 /// A live call started from the phone is on.
 static PHONE_CALL: AtomicBool = AtomicBool::new(false);
@@ -494,7 +499,7 @@ fn session(mut ws: WebSocket<TcpStream>, shared: &Shared, agent: &Sender<AgentCm
     let mut audio_log_at = Instant::now();
     let end = loop {
         if SESSION.load(SeqCst) != id {
-            break "a newer phone page took over";
+            break TOOK_OVER;
         }
         feed.warm(Duration::from_secs(3));
         match ws.read() {
@@ -616,7 +621,12 @@ fn session(mut ws: WebSocket<TcpStream>, shared: &Shared, agent: &Sender<AgentCm
         }
         shared.push_feed(FeedKind::System, "Phone disconnected.");
     }
-    let _ = ws.close(None);
+    let frame = (end == TOOK_OVER).then(|| tungstenite::protocol::CloseFrame {
+        code: tungstenite::protocol::frame::coding::CloseCode::Library(TAKEN_OVER),
+        reason: "taken over".into(),
+    });
+    let _ = ws.close(frame);
+    let _ = ws.flush();
 }
 
 /// The phone's microphone, during its call.
@@ -989,6 +999,18 @@ mod tests {
         assert_eq!(MIC_IN.load(SeqCst), 1, "binary audio counts, JSON text doesn't");
         ws.send(Message::text(r#"{"t":"call","on":false}"#)).unwrap();
         assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentCmd::Live(false)));
+        // A second page takes over, and the first is told so, so it doesn't
+        // reconnect and push the second one off in turn.
+        let (ws2, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}/ws?k=secret123")).unwrap();
+        let code = loop {
+            match ws.read() {
+                Ok(Message::Close(f)) => break f.map(|f| f.code),
+                Ok(_) => {}
+                Err(e) => panic!("expected a close frame: {e}"),
+            }
+        };
+        assert_eq!(code, Some(tungstenite::protocol::frame::coding::CloseCode::Library(TAKEN_OVER)));
+        let mut ws = ws2;
         ws.close(None).unwrap();
         let t = Instant::now();
         while connected() && t.elapsed() < Duration::from_secs(3) {

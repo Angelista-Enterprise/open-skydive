@@ -119,6 +119,7 @@
   .lidtip b { color: var(--text, #e8edf5); font-weight: 600; }
   .lidtip.show { display: block; }
   .note { display: none; margin: 6px 16px 0; padding: 8px 12px; border-radius: 12px; background: rgba(255,181,71,.12); color: var(--amber); font-size: 13px; }
+  .away button { margin-left: 8px; padding: 5px 14px; border-radius: 999px; background: var(--card); color: var(--text); font-weight: 600; }
 
   /* Keys (control mode) */
   .keys { display: none; gap: 8px; padding: 8px 14px 0; overflow-x: auto; scrollbar-width: none; }
@@ -180,6 +181,7 @@
   <div class="row"><button class="no" id="cancel">Cancel</button><button class="ok" id="approve">Approve</button></div>
 </div>
 <div class="note" id="note"></div>
+<div class="note away" id="away">Open on another page or phone.<button id="usehere">Use here</button></div>
 
 <div class="stage">
   <div class="orbWrap" id="orbWrap"><div class="halo"></div><div class="halo b"></div><div class="orb idle" id="orb"></div></div>
@@ -234,7 +236,13 @@ function connect() {
   ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws" + location.search);
   ws.binaryType = "arraybuffer";
   ws.onopen = () => { setStatus("Connected", "ok"); if (soundOn) send({ t: "sound", on: true }); };
-  ws.onclose = () => { setStatus("Reconnecting…", ""); if (inCall) endCall(false); setTimeout(connect, 1500); };
+  ws.onclose = ev => {
+    if (inCall) endCall(false);
+    // Another page took over: wait for a tap, or the two pages would keep
+    // pushing each other off.
+    if (ev.code === 4000) { setStatus("Open elsewhere", ""); $("away").style.display = "block"; return; }
+    setStatus("Reconnecting…", ""); setTimeout(connect, 1500);
+  };
   ws.onmessage = ev => {
     if (typeof ev.data === "string") return onText(JSON.parse(ev.data));
     const b = new Uint8Array(ev.data);
@@ -521,6 +529,7 @@ function frame() {
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
+$("usehere").onclick = () => { $("away").style.display = "none"; setStatus("Connecting…", ""); connect(); };
 connect();
 </script>
 </body>
