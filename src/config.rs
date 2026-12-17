@@ -475,6 +475,43 @@ pub struct Config {
     /// Live streaming session (microphone audio and screen frames go straight
     /// into the model; it answers with speech).
     pub realtime: RealtimeConfig,
+    /// Give tasks from your phone through a Telegram bot.
+    pub telegram: TelegramConfig,
+    /// This Mac's screen and a live call on your phone (see `phone.rs`).
+    pub phone: PhoneConfig,
+}
+
+/// The phone page: the screen live, a live call, a chat box.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhoneConfig {
+    /// Off by default: the page shows the screen and can click and type.
+    pub enabled: bool,
+    /// Served on 127.0.0.1 at this port (`tailscale serve` reaches it).
+    pub port: u16,
+    /// Also listen on the local network (plain HTTP: the screen works, but
+    /// phones only allow the microphone over HTTPS, such as Tailscale's).
+    pub on_network: bool,
+    /// The secret in the page link. Made when the page is first turned on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl Default for PhoneConfig {
+    fn default() -> Self {
+        Self { enabled: false, port: 8787, on_network: false, token: None }
+    }
+}
+
+/// Telegram: tasks from your phone, from anywhere (see `telegram.rs`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelegramConfig {
+    /// Off by default: a paired phone can run tasks on this Mac.
+    pub enabled: bool,
+    /// The token @BotFather gave for your bot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_token: Option<String>,
 }
 
 /// Which realtime (speech-to-speech) API to stream to.

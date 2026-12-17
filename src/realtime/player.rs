@@ -70,6 +70,10 @@ impl Player {
         if pcm.is_empty() || rate == 0 {
             return;
         }
+        // A call from the phone: the voice plays there.
+        if crate::phone::play(pcm, rate) {
+            return;
+        }
         let input: Vec<f32> = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
         let to = self.shared.device_rate;
         // Resample outside the lock the audio callback takes.
@@ -91,6 +95,7 @@ impl Player {
 
     /// Drop everything queued, immediately.
     pub fn flush(&self) {
+        crate::phone::flush_audio();
         let mut q = self.shared.queue.lock();
         q.samples.clear();
         q.resampler = None;
@@ -101,6 +106,9 @@ impl Player {
     /// Whether the speaker is still playing: audio is queued, or the
     /// device hasn't finished what it was given.
     pub fn is_playing(&self) -> bool {
+        if crate::phone::audio_playing() {
+            return true;
+        }
         let q = self.shared.queue.lock();
         !q.samples.is_empty() || q.audible_until.is_some_and(|t| Instant::now() < t)
     }

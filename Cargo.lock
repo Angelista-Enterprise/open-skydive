@@ -3180,6 +3180,7 @@ dependencies = [
  "crossbeam-channel",
  "device_query",
  "dirs",
+ "dispatch2",
  "eframe",
  "egui",
  "enigo",
@@ -3190,10 +3191,13 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-avf-audio",
+ "objc2-core-media",
  "objc2-foundation 0.3.2",
+ "objc2-screen-capture-kit",
  "objc2-speech",
  "parking_lot 0.13.0",
  "percent-encoding",
+ "qrcode",
  "reqwest",
  "serde",
  "serde_json",
@@ -3520,6 +3524,12 @@ checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
 dependencies = [
  "bytemuck",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quick-error"

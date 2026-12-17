@@ -156,6 +156,7 @@ impl SettingsPage {
                     self.live_section(ui, pal);
                     self.decider_section(ui, pal);
                     self.behavior_section(ui, pal);
+                    self.phone_section(ui, pal);
                     self.overlay_section(ui, pal);
                     self.skills_section(ui, pal);
                     self.mcp_section(ui, pal, shared);
@@ -649,6 +650,127 @@ impl SettingsPage {
                         .to_string()
                 };
                 ui.label(RichText::new(note).size(12.0).color(pal.faint));
+            });
+        });
+    }
+
+    fn phone_section(&mut self, ui: &mut Ui, pal: &Palette) {
+        use crate::telegram::Pairing;
+        section(ui, pal, "Phone");
+        let p = &mut self.draft.phone;
+        let tailnet = crate::phone::tailnet();
+        card(ui, pal, |ui| {
+            row(ui, pal, "", |ui| {
+                let resp = ui.checkbox(&mut p.enabled, "Show this Mac's screen on my phone, with a live call").on_hover_text(
+                    "A page for your phone: the screen live, a call with the agent through the phone's \
+                     microphone and speaker, a chat box, and taps that click on the Mac.",
+                );
+                if resp.changed() && p.enabled && p.token.is_none() {
+                    p.token = Some(crate::phone::new_token());
+                }
+            });
+            if p.enabled {
+                let token = p.token.clone().unwrap_or_default();
+                let link = match &tailnet {
+                    Some(name) => format!("https://{name}/?k={token}"),
+                    None => format!("http://127.0.0.1:{}/?k={token}", p.port),
+                };
+                row(ui, pal, "Phone link", |ui| {
+                    ui.label(RichText::new(&link).monospace().size(12.0).color(pal.text));
+                    if pill(ui, pal, "Copy", false).clicked() {
+                        ui.ctx().copy_text(link.clone());
+                    }
+                });
+                row(ui, pal, "Scan", |ui| {
+                    qr(ui, &link, 200.0);
+                    ui.label(
+                        RichText::new("Point your phone's camera here to open the page.")
+                            .size(12.0)
+                            .color(pal.faint),
+                    );
+                });
+                row(ui, pal, "", |ui| {
+                    let how = match &tailnet {
+                        Some(_) => format!(
+                            "Once, in Terminal: tailscale serve --bg {}  ·  then open the link on your phone (Tailscale on, same account). Keep it secret: it opens your screen.",
+                            p.port
+                        ),
+                        None => "Install Tailscale on this Mac and your phone (same account), reopen Settings, \
+                                 and the link becomes one your phone can open from anywhere."
+                            .to_string(),
+                    };
+                    ui.label(RichText::new(how).size(12.0).color(pal.faint));
+                });
+                row(ui, pal, "", |ui| {
+                    ui.checkbox(&mut p.on_network, "Also on this Wi-Fi without Tailscale (screen only, unencrypted)");
+                    if pill(ui, pal, "New link", false).on_hover_text("The old link stops working").clicked() {
+                        p.token = Some(crate::phone::new_token());
+                    }
+                });
+                row(ui, pal, "Status", |ui| {
+                    ui.label(RichText::new(crate::phone::status()).size(13.0).color(pal.muted));
+                });
+            }
+        });
+        section(ui, pal, "Phone: Telegram");
+        let t = &mut self.draft.telegram;
+        card(ui, pal, |ui| {
+            row(ui, pal, "", |ui| {
+                ui.checkbox(&mut t.enabled, "Take tasks from my phone through Telegram").on_hover_text(
+                    "Text or voice-note a task to your bot from anywhere; it answers with its steps, \
+                     screenshots, and Approve / Cancel for sensitive actions.",
+                );
+            });
+            row(ui, pal, "Bot token", |ui| {
+                let mut token = t.bot_token.clone().unwrap_or_default();
+                ui.add(
+                    egui::TextEdit::singleline(&mut token)
+                        .password(true)
+                        .hint_text("123456:ABC… from @BotFather")
+                        .font(body(13.5))
+                        .desired_width(260.0)
+                        .margin(Margin::symmetric(8, 5)),
+                );
+                t.bot_token = (!token.trim().is_empty()).then(|| token.trim().to_string());
+            });
+            row(ui, pal, "", |ui| {
+                ui.label(
+                    RichText::new(
+                        "In Telegram, message @BotFather, send /newbot and paste the token here, then Save.",
+                    )
+                    .size(12.0)
+                    .color(pal.faint),
+                );
+            });
+            row(ui, pal, "Status", |ui| match crate::telegram::pairing() {
+                Pairing::Off => {
+                    ui.label(RichText::new("Off").size(13.0).color(pal.muted));
+                }
+                Pairing::Connecting => {
+                    ui.label(RichText::new("Connecting…").size(13.0).color(pal.muted));
+                }
+                Pairing::Waiting { bot, code } => {
+                    ui.label(RichText::new(format!("Open {bot} in Telegram and send")).size(13.0).color(pal.text));
+                    ui.label(RichText::new(code).monospace().size(15.0).strong().color(pal.text));
+                }
+                Pairing::Paired { bot, who } => {
+                    ui.label(RichText::new(format!("{bot} takes tasks from {who}")).size(13.0).color(pal.text));
+                    if pill(ui, pal, "Unpair", false).clicked() {
+                        crate::telegram::unpair();
+                    }
+                }
+                Pairing::Error(e) => {
+                    ui.label(RichText::new(e).size(12.5).color(pal.danger));
+                }
+            });
+            row(ui, pal, "", |ui| {
+                ui.label(
+                    RichText::new(
+                        "Messages and screenshots go through Telegram's servers. Private mode applies to screenshots.",
+                    )
+                    .size(12.0)
+                    .color(pal.faint),
+                );
             });
         });
     }
@@ -1475,6 +1597,30 @@ fn row(ui: &mut Ui, pal: &Palette, label: &str, add: impl FnOnce(&mut Ui)) {
         });
         add(ui);
     });
+}
+
+/// A QR code of `data`, `size` points square, dark on white with the
+/// quiet zone scanners need.
+fn qr(ui: &mut Ui, data: &str, size: f32) {
+    let Ok(code) = qrcode::QrCode::new(data.as_bytes()) else {
+        ui.label("(link too long for a QR code)");
+        return;
+    };
+    let n = code.width();
+    let colors = code.to_colors();
+    let quiet = 4;
+    let cell = size / (n + 2 * quiet) as f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, Color32::WHITE);
+    for (i, c) in colors.iter().enumerate() {
+        if *c == qrcode::Color::Dark {
+            let (x, y) = ((i % n + quiet) as f32, (i / n + quiet) as f32);
+            let min = rect.min + vec2(x * cell, y * cell);
+            // A hair of overlap so no seams show between modules.
+            painter.rect_filled(egui::Rect::from_min_size(min, vec2(cell + 0.3, cell + 0.3)), 0.0, Color32::BLACK);
+        }
+    }
 }
 
 fn text(ui: &mut Ui, value: &mut String, hint: &str, width: f32) {

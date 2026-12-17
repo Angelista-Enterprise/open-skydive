@@ -63,6 +63,9 @@ const RECENT_KEEP: Duration = Duration::from_secs(2);
 const HISTORY_EVERY: Duration = Duration::from_millis(900);
 const HISTORY_LEN: usize = 15;
 
+/// Logged once per stretch without any display.
+static NO_DISPLAY: AtomicBool = AtomicBool::new(false);
+
 pub struct LiveFeed {
     shared: Arc<Shared>,
     active: AtomicBool,
@@ -73,7 +76,23 @@ pub struct LiveFeed {
     new_frame: Condvar,
     wake: Condvar,
     wake_lock: Mutex<()>,
+    /// A sharper copy of the newest frame for the phone, whose user zooms in
+    /// to read: made only while `sharp_wanted` is on.
+    sharp: Mutex<Option<Sharp>>,
+    sharp_wanted: AtomicBool,
 }
+
+/// A sharper copy of a frame (see `LiveFeed::sharp`).
+#[derive(Clone)]
+pub struct Sharp {
+    pub jpeg: Arc<Vec<u8>>,
+    pub captured: Instant,
+}
+
+/// The phone's copy: wide enough to read 11 pt text once zoomed in.
+const SHARP_WIDTH: u32 = 1920;
+const SHARP_QUALITY: u8 = 78;
+
 
 impl LiveFeed {
     /// Whether this process may record the screen. On macOS a process without
@@ -115,6 +134,8 @@ impl LiveFeed {
             new_frame: Condvar::new(),
             wake: Condvar::new(),
             wake_lock: Mutex::new(()),
+            sharp: Mutex::new(None),
+            sharp_wanted: AtomicBool::new(false),
         });
         let f = feed.clone();
         std::thread::Builder::new()
@@ -130,6 +151,11 @@ impl LiveFeed {
         if on && !was {
             let _g = self.wake_lock.lock();
             self.wake.notify_all();
+        }
+        // The phone page is watching: keep streaming, and keep the last
+        // frame (a still screen sends no new one).
+        if !on && crate::phone::connected() {
+            return;
         }
         if !on {
             *self.warm_until.lock() = None;
@@ -188,6 +214,19 @@ impl LiveFeed {
     }
 
     /// The newest frame, if any.
+    /// Make (or stop making) the sharper copy for the phone.
+    pub fn want_sharp(&self, on: bool) {
+        self.sharp_wanted.store(on, Ordering::SeqCst);
+        if !on {
+            *self.sharp.lock() = None;
+        }
+    }
+
+    /// The sharper copy of the newest frame, if one is being made.
+    pub fn latest_sharp(&self) -> Option<Sharp> {
+        self.sharp.lock().clone()
+    }
+
     pub fn latest(&self) -> Option<Frame> {
         self.buffers.lock().recent.back().cloned()
     }
@@ -282,6 +321,13 @@ impl LiveFeed {
         }
     }
 
+    /// The main display changed from `id` (a monitor plugged or unplugged,
+    /// the lid closed onto a virtual display): the feed must follow it.
+    fn main_display_moved(id: Option<u32>) -> bool {
+        let now = Self::primary_monitor().ok().and_then(|m| m.id().ok());
+        now.is_some() && now != id
+    }
+
     pub(crate) fn primary_monitor() -> anyhow::Result<xcap::Monitor> {
         let monitors = xcap::Monitor::all()?;
         let mut primary = None;
@@ -300,6 +346,7 @@ impl LiveFeed {
     fn stream_session(&self) -> anyhow::Result<()> {
         use xcap::{OutputSize, VideoRecorderOptions};
         let monitor = Self::primary_monitor()?;
+        let id = monitor.id().ok();
         let fps = self.shared.config.read().capture.fps.max(1);
         let opts = VideoRecorderOptions::default()
             .fps(fps)
@@ -312,7 +359,17 @@ impl LiveFeed {
         log::info!("live feed started at {fps} fps");
         let mut got_any = false;
         let started = Instant::now();
+        let mut checked = Instant::now();
         while self.wanted() {
+            if checked.elapsed() > Duration::from_secs(2) {
+                checked = Instant::now();
+                if Self::main_display_moved(id) {
+                    // Keep the last frames: the phone and the call see no gap.
+                    let _ = recorder.stop();
+                    log::info!("live feed: the main display changed, following it");
+                    return Ok(());
+                }
+            }
             match rx.recv_timeout(Duration::from_millis(300)) {
                 Ok(frame) => {
                     if frame.hdr.is_some() || frame.raw.is_empty() {
@@ -356,16 +413,25 @@ impl LiveFeed {
         let monitor = match Self::primary_monitor() {
             Ok(m) => m,
             Err(e) => {
-                self.shared
-                    .notice(format!("Screen capture failed: {e:#}. Grant Screen Recording permission."));
-                self.active.store(false, Ordering::SeqCst);
+                // No display at all: the lid just closed, and a virtual
+                // display is on its way. Wait for it rather than give up.
+                if !NO_DISPLAY.swap(true, Ordering::SeqCst) {
+                    log::warn!("live feed: no display ({e:#}); waiting for one");
+                }
+                std::thread::sleep(Duration::from_secs(1));
                 return;
             }
         };
+        NO_DISPLAY.store(false, Ordering::SeqCst);
+        let id = monitor.id().ok();
         while self.wanted() {
             let t = Instant::now();
             match monitor.capture_image() {
                 Ok(img) => self.ingest(img),
+                Err(_) if Self::main_display_moved(id) => {
+                    log::info!("live feed: the main display changed, following it");
+                    return;
+                }
                 Err(e) => {
                     self.shared.notice(format!(
                         "Screen capture failed: {e}. Grant Screen Recording permission."
@@ -406,6 +472,13 @@ impl LiveFeed {
             };
             (w.max(320), c.capture.jpeg_quality.clamp(20, 95))
         };
+        // The phone's sharp copy (never in private mode: masking works on the small frame).
+        // New frames come only when the screen changes (at most 10 a second),
+        // so each one is encoded: the phone never shows a stale sharp copy.
+        if !private && self.sharp_wanted.load(Ordering::SeqCst) {
+            let f = encode_frame(&img, SHARP_WIDTH, SHARP_QUALITY);
+            *self.sharp.lock() = Some(Sharp { jpeg: f.jpeg, captured: f.captured });
+        }
         let frame = if private {
             // Shrink first: masking a 1280-wide frame is a fifth of the work.
             let mut small = if img.width() > width {
@@ -789,6 +862,8 @@ mod tests {
             new_frame: Condvar::new(),
             wake: Condvar::new(),
             wake_lock: Mutex::new(()),
+            sharp: Mutex::new(None),
+            sharp_wanted: AtomicBool::new(false),
         })
     }
 

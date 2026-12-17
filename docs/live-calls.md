@@ -237,6 +237,10 @@ There is also a bundled skill, [`recovering`](../skills/recovering/SKILL.md).
 It tells the model what to do when an action didn't work: look again, try
 another way, and don't repeat what failed.
 
+## From your phone
+
+A call can also run from your phone: the phone's microphone and speaker take the place of the Mac's, and the screen shows on the phone. While the agent talks, the phone's microphone is held back so its own voice doesn't cut it off; tap the orb to cut in. See [phone.md](phone.md).
+
 ## Away from the Mac: staying awake, lid closed
 
 While a task or a live call runs, the app keeps the Mac from sleeping (`caffeinate`, tied to the app so it can't outlive it). It lets go a minute after the work ends. Settings → Behavior → *Keep the Mac awake while it works* turns this off.
@@ -245,6 +249,8 @@ A closed lid puts a Mac to sleep whatever an app holds. **Settings → Behavior 
 
 - the Mac doesn't sleep at all, even closed in a bag, until you switch it off: keep it on power;
 - if the Mac locks when the display turns off (System Settings → Lock Screen), the agent can't get past the lock screen.
+
+With the lid closed and no monitor plugged in, macOS has no display left. So while the lid is closed and the agent is working (or a phone is connected), the app adds a virtual display in software, the size of the built-in one. macOS moves the desktop onto it, and the live feed and the phone follow it. It goes away when the lid opens. It uses a private macOS API (`CGVirtualDisplay`, as DeskPad and BetterDisplay do). If a macOS update removes that API, the log says so, and an HDMI dummy plug does the same job.
 
 ## Long calls: keeping the request in view
 

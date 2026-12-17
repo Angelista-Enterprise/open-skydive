@@ -11,7 +11,7 @@
 
 use std::process::{Child, Command};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::shared::Shared;
@@ -30,6 +30,57 @@ pub fn sleep_disabled(pmset: &str) -> bool {
         let mut w = l.split_whitespace();
         w.next() == Some("SleepDisabled") && w.next() == Some("1")
     })
+}
+
+/// `ioreg` says the lid is closed.
+pub fn clamshell_closed(ioreg: &str) -> Option<bool> {
+    let line = ioreg.lines().find(|l| l.contains("\"AppleClamshellState\""))?;
+    Some(line.trim_end().ends_with("Yes"))
+}
+
+/// One line for `--display-probe`: the lid, the displays macOS reports, and
+/// what a capture of the main one gives (size and mean brightness, so a
+/// black frame shows as a low mean).
+pub fn display_report() -> String {
+    let ioreg = Command::new("/usr/sbin/ioreg").args(["-r", "-k", "AppleClamshellState", "-d", "4"]).output();
+    let lid = match ioreg.ok().and_then(|o| clamshell_closed(&String::from_utf8_lossy(&o.stdout))) {
+        Some(true) => "closed",
+        Some(false) => "open",
+        None => "?",
+    };
+    let displays = match xcap::Monitor::all() {
+        Ok(ms) => ms
+            .iter()
+            .map(|m| {
+                format!(
+                    "{}{} {}x{}{}",
+                    m.name().unwrap_or_default(),
+                    if m.is_builtin().unwrap_or(false) { " (built-in)" } else { "" },
+                    m.width().unwrap_or(0),
+                    m.height().unwrap_or(0),
+                    if m.is_primary().unwrap_or(false) { " main" } else { "" },
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        Err(e) => format!("error: {e}"),
+    };
+    let capture = match crate::capture::LiveFeed::primary_monitor().and_then(|m| Ok(m.capture_image()?)) {
+        Ok(img) => {
+            let (mut sum, mut n) = (0u64, 0u64);
+            for p in img.pixels().step_by(97) {
+                sum += (p[0] as u64 * 30 + p[1] as u64 * 59 + p[2] as u64 * 11) / 100;
+                n += 1;
+            }
+            format!("{}x{} mean={}", img.width(), img.height(), sum / n.max(1))
+        }
+        Err(e) => format!("failed: {e:#}"),
+    };
+    format!(
+        "{} lid={lid} sleep_off={} displays=[{displays}] capture={capture}",
+        chrono::Local::now().format("%H:%M:%S"),
+        lid_mode()
+    )
 }
 
 /// Whether the Mac keeps running with the lid closed right now.
@@ -90,15 +141,101 @@ impl Drop for Hold {
     }
 }
 
+/// Whether closing the lid keeps the Mac running (system sleep is off), as
+/// last checked. The phone page warns when it isn't.
+static LID_READY: AtomicBool = AtomicBool::new(false);
+
+pub fn lid_ready() -> bool {
+    LID_READY.load(Ordering::Relaxed)
+}
+
+fn lid_closed() -> Option<bool> {
+    let o = Command::new("/usr/sbin/ioreg").args(["-r", "-k", "AppleClamshellState", "-d", "4"]).output().ok()?;
+    clamshell_closed(&String::from_utf8_lossy(&o.stdout))
+}
+
+/// Keeps a display for the desktop while the lid is closed (see `vdisplay`).
+#[derive(Default)]
+struct Lid {
+    #[cfg(target_os = "macos")]
+    display: Option<crate::vdisplay::VirtualDisplay>,
+    /// The built-in display's size in points, read while the lid is open.
+    #[cfg(target_os = "macos")]
+    size: Option<(u32, u32)>,
+    #[cfg(target_os = "macos")]
+    failed: bool,
+}
+
+impl Lid {
+    /// `closed`: the lid now. `wanted`: the Mac is kept running for work.
+    #[cfg(target_os = "macos")]
+    fn update(&mut self, closed: bool, wanted: bool) {
+        if !closed {
+            self.failed = false;
+            if self.display.take().is_some() {
+                std::thread::sleep(Duration::from_secs(1));
+                log::info!("awake: lid open, desktop back on the built-in screen; {}", crate::vdisplay::report());
+            }
+            if self.size.is_none() {
+                self.size = crate::capture::LiveFeed::primary_monitor()
+                    .ok()
+                    .and_then(|m| Some((m.width().ok()?, m.height().ok()?)));
+            }
+            return;
+        }
+        if self.display.is_some() || !wanted || self.failed {
+            return;
+        }
+        let (w, h) = self.size.unwrap_or((1470, 956));
+        match crate::vdisplay::VirtualDisplay::new(w, h) {
+            Ok(mut d) => {
+                // Give macOS a moment to bring the new display up before handing it the desktop.
+                std::thread::sleep(Duration::from_millis(1500));
+                match d.take_over() {
+                    Ok(()) => log::info!("awake: lid closed, desktop moved to a virtual display"),
+                    Err(e) => log::warn!("awake: lid closed, but the desktop stayed on the dark screen: {e:#}"),
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                log::info!("awake: {}", crate::vdisplay::report());
+                self.display = Some(d);
+            }
+            Err(e) => {
+                log::warn!("awake: lid closed and no display to show: {e:#}");
+                self.failed = true;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn update(&mut self, _closed: bool, _wanted: bool) {}
+
+    /// A virtual display is up (keep watching the lid to take it down).
+    fn active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.display.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+}
+
 /// Watch for work and hold the Mac awake during it.
 pub fn start(shared: Arc<Shared>) {
     std::thread::Builder::new()
         .name("awake".into())
         .spawn(move || {
             let mut hold = Hold(None);
+            let mut lid = Lid::default();
             let mut idle_since: Option<Instant> = None;
+            let mut tick = 0u64;
             loop {
-                let working = shared.running.load(Ordering::Relaxed) || shared.live.load(Ordering::Relaxed);
+                if tick.is_multiple_of(10) {
+                    LID_READY.store(lid_mode(), Ordering::Relaxed);
+                }
+                tick += 1;
+                // A phone watching the screen counts as work: the Mac mustn't sleep under it.
+                let working = shared.running.load(Ordering::Relaxed)
+                    || shared.live.load(Ordering::Relaxed)
+                    || crate::phone::connected();
                 let now = Instant::now();
                 if working {
                     idle_since = None;
@@ -107,6 +244,12 @@ pub fn start(shared: Arc<Shared>) {
                 }
                 let enabled = shared.config.read().behavior.stay_awake;
                 hold.set(want(enabled, working, idle_since, now));
+                // The lid only matters while the Mac is kept running.
+                if (lid.active() || (working && lid_ready()))
+                    && let Some(closed) = lid_closed()
+                {
+                    lid.update(closed, working && lid_ready());
+                }
                 std::thread::sleep(Duration::from_secs(1));
             }
         })
@@ -116,6 +259,13 @@ pub fn start(shared: Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_lid() {
+        assert_eq!(clamshell_closed("  | \"AppleClamshellState\" = Yes\n"), Some(true));
+        assert_eq!(clamshell_closed("  | \"AppleClamshellState\" = No\n"), Some(false));
+        assert_eq!(clamshell_closed("nothing"), None);
+    }
 
     #[test]
     fn awake_while_working_and_a_minute_after() {

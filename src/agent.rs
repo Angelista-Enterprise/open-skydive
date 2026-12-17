@@ -1068,7 +1068,7 @@ fn instructions(
     text_only: bool,
     live: bool,
 ) -> String {
-    let guide = if cfg.behavior.guide_mode && !text_only { GUIDE_PROMPT } else { "" };
+    let guide = if guiding(cfg) && !text_only { GUIDE_PROMPT } else { "" };
     {
         let os = std::env::consts::OS;
         let os_name = match os {
@@ -1612,7 +1612,7 @@ impl Agent {
             );
         }
 
-        if self.shared.config.read().behavior.guide_mode && guided(&planned.action) {
+        if guiding(&self.shared.config.read()) && guided(&planned.action) {
             let shown = self.show_step(&planned.action);
             log::info!("guide: showed {desc} instead of doing it{}", shown.as_deref().map(|w| format!(" ({w})")).unwrap_or_default());
             self.shared.push_feed(FeedKind::Action, format!("Guide: {desc}"));
@@ -2281,7 +2281,9 @@ impl Agent {
             if self.shared.stop_requested() {
                 return ReviewOutcome::Stopped;
             }
-            if review.remaining().is_zero() {
+            // A task from the phone waits for an answer there: the phone
+            // may not be looked at within the countdown.
+            if review.remaining().is_zero() && !(secs > 0.0 && (crate::telegram::hold_reviews() || crate::phone::hold_reviews())) {
                 return ReviewOutcome::Approved;
             }
             match self.rx.recv_timeout(Duration::from_millis(30)) {
@@ -2333,6 +2335,13 @@ fn guide_line(action: &Action, shown_at: Option<&str>) -> String {
     };
     let at = shown_at.map(|w| format!(" (circled {w})")).unwrap_or_default();
     format!("shown, not done (guide mode): tell the user to {step}{at}, in one short line, then wait for them to do it.")
+}
+
+/// Guide mode is on and someone is at the Mac to follow it. From the phone
+/// (the Mac may be closed in a bag) there is no one to do the steps, so the
+/// agent does them.
+fn guiding(cfg: &crate::config::Config) -> bool {
+    cfg.behavior.guide_mode && !crate::phone::connected()
 }
 
 /// Whether guide mode shows `action` instead of doing it.
