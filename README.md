@@ -24,7 +24,7 @@ Talk or type. It sees your screen, clicks, types and talks back, and you can run
 Open one link on your phone and you have your Mac: the whole screen live, a voice call with the agent, a chat box for tasks, Approve / Cancel for risky steps, taps that click, and the Mac's sound. It runs in the phone's browser with nothing to install, reaches your Mac over your own [Tailscale](https://tailscale.com) network from anywhere, and keeps working with the lid closed.
 
 ```sh
-tailscale serve --bg 8787     # once; then Settings → Phone → scan the QR code
+tailscale serve --bg 8787     # once; then Settings → Phone → scan the QR code (no key needed on your own Tailscale account)
 ```
 
 Setup, privacy and troubleshooting: **[docs/phone.md](docs/phone.md)**. How it works: [below](#how-the-phone-works).
@@ -107,7 +107,7 @@ Things to try:
 
 - **Wait for your OK before it sends, posts, pays or deletes.** Clicking Send, Post, Buy, Delete and the like waits until you approve (Approve, say “go ahead”, or tap Approve on your phone). The check reads the button the click really lands on, not only what the model calls it. Pressing Return in a message box, ⌘Return in any text box, and Reply, Comment or Share after it typed something count too; search and address bars don't. Turn it off in **Settings › Behavior** to get the old countdown back.
 - **Review before other risky steps.** Typing into a password, card-number, security-code or one-time-code field, judged from the field in focus, not from what the model says, pauses with a countdown. Destructive commands are blocked.
-- **What leaves your Mac.** With a local model, your screen stays on your Mac. With a hosted model, screenshots go to that provider, and live calls also send microphone audio. The phone page is off by default; when on, it is reached only through your own Tailscale network with a secret link (see [docs/phone.md](docs/phone.md#privacy-and-security)).
+- **What leaves your Mac.** With a local model, your screen stays on your Mac. With a hosted model, screenshots go to that provider, and live calls also send microphone audio. The phone page is off by default; when on, it is reached only through your own Tailscale network, and opens for your own Tailscale account or with a secret key link (see [docs/phone.md](docs/phone.md#who-can-open-it)).
 - **What is saved.** Your settings, text transcripts and weekly active time, all on your Mac. Turn transcripts off in **Settings → Usage & privacy**.
 
 These checks are a safety net, not a guarantee. Watch what it does, especially at first.
@@ -335,7 +335,7 @@ flowchart LR
     end
     TS{{"tailscale serve<br/>HTTPS, your tailnet only"}}
     subgraph Mac["Mac: phone.rs on 127.0.0.1:8787"]
-        WS["WebSocket session<br/>secret link"]
+        WS["WebSocket session<br/>your Tailscale account or key"]
         CAPT["capture<br/>1920 px sharp copy"]
         LV["live call<br/>Gemini Live · OpenAI Realtime"]
         AG[agent loop]
@@ -353,7 +353,7 @@ flowchart LR
     VD -- "lid closed: desktop on a virtual display" --> CAPT
 ```
 
-- **Reaching it.** The server listens on 127.0.0.1:8787 only (unless you turn on the plain-Wi-Fi option, which has no calls). `tailscale serve --bg 8787` puts HTTPS in front of it on your own tailnet, so the page works on Wi-Fi, on mobile data and away from home, with no port opened to the internet and no relay of ours in between. The link carries a secret; Settings › Phone shows it as a QR code and can make a new one. One phone at a time: a newer page takes over.
+- **Reaching it.** The server listens on 127.0.0.1:8787 only (unless you turn on the plain-Wi-Fi option, which has no calls). `tailscale serve --bg 8787` puts HTTPS in front of it on your own tailnet, so the page works on Wi-Fi, on mobile data and away from home, with no port opened to the internet and no relay of ours in between. A phone signed in to the Mac's own Tailscale account opens the plain link: `tailscale serve` names the visitor's account, and the app believes it only on connections from the Mac itself. Anyone else needs the secret key link. Settings › Phone shows the link as a QR code, can require the key as well, and can make a new key. One phone at a time: a newer page takes over.
 - **The screen.** While a phone is connected, each frame of the live feed also gets a sharp copy (1920 px wide), sent only when the screen changed and at most 6 a second. Full screen with pinch, pan and double-tap zoom up to 6×.
 - **The call.** The phone's microphone streams 16 kHz audio into the same realtime session as the Mac's microphone, and the agent's voice plays on the phone. The phone's mic is held back while that voice plays and for 600 ms after, so the agent doesn't hear itself and stop mid-sentence; tap the orb to cut in.
 - **The chat.** A typed task goes to the agent loop, or into the call when one is on. A step that needs a review waits for Approve / Cancel on the phone instead of counting down. Guide mode is skipped while a phone is connected, since no one is at the Mac.

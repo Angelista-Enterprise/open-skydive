@@ -7,7 +7,7 @@ use super::theme::{body, Palette};
 use super::{host_of, open_path, pill, section, segmented};
 use crate::config::{
     parse_hex_color, to_hex_color, CoordinateSpace, Config, McpServerConfig, ModelConfig, MouseSpeed, Provider,
-    RealtimeProvider, SpeechEngine, SpeedTier, ToolProtocol,
+    PhoneAccess, RealtimeProvider, SpeechEngine, SpeedTier, ToolProtocol,
 };
 use crate::mcp::{self, ServerStatus};
 use crate::shared::Shared;
@@ -677,10 +677,37 @@ impl SettingsPage {
             });
             if p.enabled {
                 let token = p.token.clone().unwrap_or_default();
-                let link = match &tailnet {
+                let key_link = match &tailnet {
                     Some(name) => format!("https://{name}/?k={token}"),
                     None => format!("http://127.0.0.1:{}/?k={token}", p.port),
                 };
+                // Through Tailscale, a phone on this Mac's account needs no key.
+                let sign_in = tailnet.is_some() && !p.access.link_has_key();
+                let link = match &tailnet {
+                    Some(name) if sign_in => format!("https://{name}/"),
+                    _ => key_link.clone(),
+                };
+                row(ui, pal, "Who can open it", |ui| {
+                    segmented(
+                        ui,
+                        pal,
+                        &mut p.access,
+                        &[
+                            (
+                                PhoneAccess::SignIn,
+                                "Tailscale sign-in",
+                                "A phone signed in to Tailscale with this Mac's account opens the plain link. \
+                                 Anyone else needs the key link.",
+                            ),
+                            (
+                                PhoneAccess::SignInAndKey,
+                                "Sign-in and key",
+                                "The key link, always; and through Tailscale it must be this Mac's account too.",
+                            ),
+                            (PhoneAccess::Key, "Key only", "Only the key link opens the page."),
+                        ],
+                    );
+                });
                 row(ui, pal, "Phone link", |ui| {
                     ui.label(RichText::new(&link).monospace().size(12.0).color(pal.text));
                     if pill(ui, pal, "Copy", false).clicked() {
@@ -689,16 +716,24 @@ impl SettingsPage {
                 });
                 row(ui, pal, "Scan", |ui| {
                     qr(ui, &link, 200.0);
-                    ui.label(
-                        RichText::new("Point your phone's camera here to open the page.")
-                            .size(12.0)
-                            .color(pal.faint),
-                    );
+                    let note = if sign_in {
+                        "Point your phone's camera here. It opens on a phone signed in to Tailscale \
+                         with this Mac's account; there's no key in it."
+                    } else {
+                        "Point your phone's camera here to open the page."
+                    };
+                    ui.label(RichText::new(note).size(12.0).color(pal.faint));
                 });
                 row(ui, pal, "", |ui| {
                     let how = match &tailnet {
+                        Some(_) if sign_in => format!(
+                            "Once, in Terminal: tailscale serve --bg {}  ·  then open the link on your phone \
+                             (Tailscale on, same account). Not signed in? The page asks you to sign in.",
+                            p.port
+                        ),
                         Some(_) => format!(
-                            "Once, in Terminal: tailscale serve --bg {}  ·  then open the link on your phone (Tailscale on, same account). Keep it secret: it opens your screen.",
+                            "Once, in Terminal: tailscale serve --bg {}  ·  then open the link on your phone (Tailscale on). \
+                             Keep it secret: the key opens your screen.",
                             p.port
                         ),
                         None => "Install Tailscale on this Mac and your phone (same account), reopen Settings, \
@@ -709,7 +744,14 @@ impl SettingsPage {
                 });
                 row(ui, pal, "", |ui| {
                     ui.checkbox(&mut p.on_network, "Also on this Wi-Fi without Tailscale (screen only, unencrypted)");
-                    if pill(ui, pal, "New link", false).on_hover_text("The old link stops working").clicked() {
+                    if sign_in
+                        && pill(ui, pal, "Copy key link", false)
+                            .on_hover_text("For a device not signed in to this Mac's Tailscale account. Keep it secret.")
+                            .clicked()
+                    {
+                        ui.ctx().copy_text(key_link.clone());
+                    }
+                    if pill(ui, pal, "New key", false).on_hover_text("Links with the old key stop working").clicked() {
                         p.token = Some(crate::phone::new_token());
                     }
                 });

@@ -499,11 +499,36 @@ pub struct PhoneConfig {
     /// The secret in the page link. Made when the page is first turned on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// What opens the page: your Tailscale sign-in, the secret key, or both.
+    pub access: PhoneAccess,
 }
 
 impl Default for PhoneConfig {
     fn default() -> Self {
-        Self { enabled: false, port: 8787, on_network: false, token: None }
+        Self { enabled: false, port: 8787, on_network: false, token: None, access: PhoneAccess::default() }
+    }
+}
+
+/// What lets a phone open the page. Tailscale tells the app who is asking
+/// when the page is reached through `tailscale serve` (see `phone.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneAccess {
+    /// A phone signed in to the same Tailscale account as this Mac opens the
+    /// plain link; anything else needs the secret key in the link.
+    #[default]
+    SignIn,
+    /// The secret key, always; and when Tailscale says who is asking, it must
+    /// be this Mac's own account.
+    SignInAndKey,
+    /// Only the secret key (how it worked before sign-in was used).
+    Key,
+}
+
+impl PhoneAccess {
+    /// The page link carries the key.
+    pub fn link_has_key(self) -> bool {
+        self != PhoneAccess::SignIn
     }
 }
 
