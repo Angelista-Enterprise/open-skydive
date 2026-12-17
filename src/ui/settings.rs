@@ -571,7 +571,13 @@ impl SettingsPage {
             });
             row(ui, pal, "Review pause", |ui| {
                 ui.add(egui::Slider::new(&mut b.review_seconds, 0.0..=10.0).suffix(" s"))
-                    .on_hover_text("Countdown before sending, deleting or paying. 0 turns it off.");
+                    .on_hover_text("Countdown before other reviewed steps (admin commands, password fields). 0 turns it off.");
+            });
+            row(ui, pal, "", |ui| {
+                ui.checkbox(&mut b.confirm_sends, "Wait for my OK before it sends, posts, pays or deletes").on_hover_text(
+                    "Clicking Send, Post, Reply after typing, Buy or Delete, and pressing Return in a message box, \
+                     wait until you approve (Approve, say \"go ahead\", or the phone). Off: a countdown instead.",
+                );
             });
             row(ui, pal, "Max steps per task", |ui| {
                 ui.add(egui::DragValue::new(&mut b.max_turns).range(1..=2000));

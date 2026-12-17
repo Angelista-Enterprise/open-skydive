@@ -99,13 +99,14 @@ Things to try:
 </tr>
 <tr>
 <td><sub><b>Chat window.</b> Every thought and action appears as it happens. Pick any model at the top, including local ones.</sub></td>
-<td><sub><b>A pause before risky steps.</b> Sending messages, permanent deletes and purchases pause with a countdown: <i>Cancel</i> or Esc Esc stops it, <i>Continue</i> skips the wait.</sub></td>
+<td><sub><b>Your OK before it posts.</b> Sending, posting, paying and permanent deletes wait for you: <i>Approve</i> goes ahead, <i>Cancel</i> or Esc Esc stops it.</sub></td>
 </tr>
 </table>
 
 ### Safety and privacy
 
-- **Review before risky steps.** Sending messages, permanent deletes and purchases pause with a countdown. So does typing into a password, card-number, security-code or one-time-code field, judged from the field in focus, not from what the model says. Destructive commands are blocked.
+- **Wait for your OK before it sends, posts, pays or deletes.** Clicking Send, Post, Buy, Delete and the like waits until you approve (Approve, say “go ahead”, or tap Approve on your phone). The check reads the button the click really lands on, not only what the model calls it. Pressing Return in a message box, ⌘Return in any text box, and Reply, Comment or Share after it typed something count too; search and address bars don't. Turn it off in **Settings › Behavior** to get the old countdown back.
+- **Review before other risky steps.** Typing into a password, card-number, security-code or one-time-code field, judged from the field in focus, not from what the model says, pauses with a countdown. Destructive commands are blocked.
 - **What leaves your Mac.** With a local model, your screen stays on your Mac. With a hosted model, screenshots go to that provider, and live calls also send microphone audio. The phone page is off by default; when on, it is reached only through your own Tailscale network with a secret link (see [docs/phone.md](docs/phone.md#privacy-and-security)).
 - **What is saved.** Your settings, text transcripts and weekly active time, all on your Mac. Turn transcripts off in **Settings → Usage & privacy**.
 
