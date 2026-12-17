@@ -99,7 +99,7 @@ function onText(m) {
   if (m.t === "flush") return flushVoice();
   if (m.t !== "state") return;
   $("status").textContent = m.status + (m.screen_age > 5 ? " · screen still " + m.screen_age + " s" : "");
-  if (inCall) $("call").textContent = "End · 🎙" + m.mic_in + " 🔊" + m.voice_out;
+  if (inCall) $("call").textContent = "End · 🎙" + micSent + "/" + m.mic_in + " 🔊" + m.voice_out;
   $("dot").className = "dot " + (m.review ? "wait" : m.working ? "busy" : "on");
   const r = $("review");
   if (m.review) { $("rwhat").textContent = m.review.what; $("rwhy").textContent = m.review.why; r.style.display = "block"; }
@@ -149,35 +149,55 @@ $("text").addEventListener("keydown", e => {
 // ---- The call: the phone is the microphone and the speaker ----
 let ctx, micStream, micNode, playAt = 0, playing = [], wake = null;
 
+let micSent = 0, micWatch = null;
+
 async function startCall() {
   if (!window.isSecureContext || !navigator.mediaDevices) {
     return note("The call needs the HTTPS link (Tailscale): phones only share the microphone over HTTPS.");
   }
+  // Made and resumed inside the tap: iOS only starts audio from a gesture.
+  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+  ctx.resume().catch(() => {});
   try {
-    ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
-    await ctx.resume();
     micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
   } catch (e) { return note("Microphone: " + e.message); }
+  // Turning the microphone on pauses the audio engine on iPhone: start it again.
+  if (ctx.state !== "running") { try { await ctx.resume(); } catch (_) {} }
+  ctx.onstatechange = () => { if (inCall && ctx.state !== "running") ctx.resume().catch(() => {}); };
   const src = ctx.createMediaStreamSource(micStream);
   micNode = ctx.createScriptProcessor(2048, 1, 1);
   const ratio = ctx.sampleRate / 16000;
+  micSent = 0;
   micNode.onaudioprocess = e => {
     const inp = e.inputBuffer.getChannelData(0), n = Math.floor(inp.length / ratio);
     const out = new Uint8Array(1 + n * 2), dv = new DataView(out.buffer);
     out[0] = 2;
     for (let i = 0; i < n; i++) { const s = Math.max(-1, Math.min(1, inp[Math.floor(i * ratio)])); dv.setInt16(1 + i * 2, s * 32767, true); }
     send(out);
+    micSent++;
   };
   src.connect(micNode); micNode.connect(ctx.destination);
   inCall = true;
   $("call").classList.add("live"); $("call").textContent = "End";
   try { wake = await navigator.wakeLock?.request("screen"); } catch (_) {}
   send({ t: "call", on: true });
+  // Say so if the microphone sends nothing.
+  clearInterval(micWatch);
+  let last = 0;
+  micWatch = setInterval(() => {
+    if (!inCall) return clearInterval(micWatch);
+    if (micSent === last) {
+      ctx.resume().catch(() => {});
+      note("The microphone isn't sending (audio " + ctx.state + "). Tap End, then Call again.");
+    }
+    last = micSent;
+  }, 2000);
 }
 
 function endCall(tell) {
   if (tell) send({ t: "call", on: false });
   inCall = false;
+  clearInterval(micWatch);
   flushVoice();
   if (micNode) { micNode.disconnect(); micNode.onaudioprocess = null; micNode = null; }
   if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
