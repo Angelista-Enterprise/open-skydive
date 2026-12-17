@@ -6,11 +6,11 @@
     <title>Open Skydive: open-source computer-use agent for macOS, an OpenAI Skydive alternative</title>
     <meta
       name="description"
-      content="Open Skydive is a free, open-source, real-time computer-use agent for macOS, written in Rust. Talk or type: it sees your screen, clicks, types and talks back. Works with local models (Ollama) or OpenAI, Anthropic, Gemini Live and more."
+      content="Open Skydive is a free, open-source, real-time computer-use agent for macOS, written in Rust. Talk or type: it sees your screen, clicks, types and talks back. Control your Mac from your phone over Tailscale: live screen, voice call, chat and tap to click, even with the lid closed. Works with local models (Ollama) or OpenAI, Anthropic, Gemini Live and more."
     />
     <meta
       name="keywords"
-      content="open source Skydive alternative, computer use agent, AI desktop agent, macOS AI assistant, voice control Mac, Gemini Live, OpenAI Realtime, Ollama, MCP client, Rust"
+      content="open source Skydive alternative, computer use agent, AI desktop agent, AI agent for Mac, macOS AI assistant, voice control Mac, control Mac from phone, control Mac from iPhone, remote control Mac, Mac remote desktop from phone, see Mac screen on phone, AI voice call agent, talk to your computer, Tailscale, lid closed, clamshell mode, virtual display, Mac sound to phone, Telegram bot, decision model, Jev, TypeSafe, checked clicks, Accessibility API, screen agent, Gemini Live, OpenAI Realtime, Ollama, local LLM, MCP client, MCP server, Rust"
     />
     <link rel="canonical" href="https://rikinshah787.github.io/open-skydive/" />
     <meta property="og:type" content="website" />
@@ -18,7 +18,7 @@
     <meta property="og:title" content="Open Skydive: talk to your computer and watch it work" />
     <meta
       property="og:description"
-      content="An open-source, real-time computer-use agent for macOS. Any model, local or hosted. Live voice calls, 42 ms reflexes, skills and MCP."
+      content="An open-source, real-time computer-use agent for macOS. Any model, local or hosted. Live voice calls, your Mac on your phone (lid closed too), checked clicks with a decision model, 42 ms reflexes, skills and MCP."
     />
     <meta property="og:url" content="https://rikinshah787.github.io/open-skydive/" />
     <meta property="og:image" content="https://rikinshah787.github.io/open-skydive/hero.png" />
@@ -46,6 +46,20 @@
         "isAccessibleForFree": true,
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
         "softwareHelp": "https://github.com/Rikinshah787/open-skydive#readme",
+        "featureList": [
+          "Computer-use agent: sees the screen, clicks, types and talks back",
+          "Any model: Ollama, LM Studio, vLLM, OpenAI, Anthropic, OpenRouter",
+          "Live voice calls with Gemini Live or OpenAI Realtime",
+          "Control your Mac from your phone: live screen, voice call, chat, tap to click, the Mac's sound",
+          "Works from anywhere over Tailscale, with no app to install",
+          "Keeps working with the lid closed through a virtual display",
+          "Telegram bot for text and voice-note tasks",
+          "Every click checked with macOS Accessibility",
+          "Optional decision model (TypeSafe Jev) settles unsure clicks in about 0.1 s",
+          "42 ms local reflex engine",
+          "Skills and MCP tools; MCP server for other agents"
+        ],
+        "keywords": "computer use agent, AI agent for Mac, control Mac from phone, remote control Mac, voice call AI agent, Tailscale, lid closed, decision model, Jev, MCP, Rust",
         "sameAs": ["https://github.com/Rikinshah787/open-skydive"]
       }
     </script>
@@ -76,6 +90,26 @@
           },
           {
             "@type": "Question",
+            "name": "Can I control my Mac from my phone?",
+            "acceptedAnswer": { "@type": "Answer", "text": "Yes. Turn on Settings → Phone, run tailscale serve --bg 8787 once and scan the QR code. Your phone's browser shows the Mac's screen live, takes a voice call with the agent, has a chat box for tasks, clicks where you tap and plays the Mac's sound. It works from anywhere over Tailscale, with no app to install." }
+          },
+          {
+            "@type": "Question",
+            "name": "Does it work with the lid closed?",
+            "acceptedAnswer": { "@type": "Answer", "text": "Yes, with Keep working with the lid closed turned on. With no monitor attached, the desktop moves to a virtual display, so the agent can still see and click and your phone still shows the screen. Opening the lid gives the desktop back." }
+          },
+          {
+            "@type": "Question",
+            "name": "Is the phone link safe?",
+            "acceptedAnswer": { "@type": "Answer", "text": "By default the page is served only on your Mac's loopback address and reached through your own Tailscale network with a secret link, so no port is opened to the internet and there is no relay server in between. One phone at a time, and you can make a new link in Settings." }
+          },
+          {
+            "@type": "Question",
+            "name": "What is the decision model?",
+            "acceptedAnswer": { "@type": "Answer", "text": "An optional fast model, TypeSafe's Jev, for the choices the click rules can't make: which element a click means, where an unnamed icon is on the screen, and whether the task is really done. It answers in about a tenth of a second and never overrides a refusal. In end-to-end tests it clicked 3/3 unnamed icon buttons that missed without it." }
+          },
+          {
+            "@type": "Question",
             "name": "Does it work on Windows or Linux?",
             "acceptedAnswer": { "@type": "Answer", "text": "Not yet. It is built and tested on macOS 12.3 or later. Contributions for Linux and Windows are welcome." }
           }
@@ -88,6 +122,7 @@
       <nav>
         <a class="brand" href="./"><img src="icon.svg" width="30" height="30" alt="" />Open Skydive</a>
         <a class="wide" href="#quick-start">Quick start</a>
+        <a class="wide" href="#phone">Phone</a>
         <a class="wide" href="#models">Models</a>
         <a class="wide" href="#benchmarks">Benchmarks</a>
         <a class="wide" href="#faq">FAQ</a>
@@ -118,6 +153,7 @@
     <div class="toc" aria-label="On this page">
       <a href="#demo">Demo</a>
       <a href="#features">Features</a>
+      <a href="#phone">Phone</a>
       <a href="#quick-start">Quick start</a>
       <a href="#using-it">Using it</a>
       <a href="#safety">Safety</a>
@@ -201,6 +237,10 @@
             <p>See the screen live, call the agent, type a task, tap to click and hear the Mac's sound, from anywhere over <a href="https://github.com/Rikinshah787/open-skydive/blob/main/docs/phone.md">Tailscale</a>, even with the lid closed.</p>
           </div>
           <div>
+            <h3>Checked clicks</h3>
+            <p>Every click names its target and macOS Accessibility checks the point first. An optional decision model settles the unsure ones in about 0.1 s.</p>
+          </div>
+          <div>
             <h3>42 ms reflexes</h3>
             <p>A local engine clicks coloured targets with no model in the loop, for anything that needs a reaction.</p>
           </div>
@@ -217,6 +257,56 @@
             <p>“Stop”, “wait” and “go ahead” are recognised on your Mac and act immediately, with no round trip to a model.</p>
           </div>
         </div>
+      </section>
+
+      <section id="phone">
+        <p class="eyebrow">Your Mac on your phone</p>
+        <h2>Control your Mac from your phone, even with the lid closed</h2>
+        <p>
+          Open one link on your phone and you have your Mac: the whole screen live, a voice call
+          with the agent, a chat box for tasks, and taps that click. It works on Wi-Fi, on mobile
+          data and away from home over <a href="https://tailscale.com">Tailscale</a>. Nothing to
+          install on the phone, and no relay server in between.
+        </p>
+        <div class="grid">
+          <div>
+            <h3>See the whole screen</h3>
+            <p>A sharp live picture of the Mac, sent only when it changes. Full screen with pinch, pan and double-tap zoom.</p>
+          </div>
+          <div>
+            <h3>Call the agent</h3>
+            <p>Talk through the phone's microphone and hear it answer on the phone's speaker. Tap the orb to cut in.</p>
+          </div>
+          <div>
+            <h3>Type a task</h3>
+            <p>Send a task from the chat box, or type into a call. Risky steps wait for your Approve or Cancel on the phone.</p>
+          </div>
+          <div>
+            <h3>Tap to click</h3>
+            <p>A tap clicks that spot on the Mac; scroll and typing go through too. The agent pauses for you, as it does when you move the real mouse.</p>
+          </div>
+          <div>
+            <h3>Hear the Mac</h3>
+            <p>Music and video sound from the Mac plays on the phone, through macOS's own screen-capture audio.</p>
+          </div>
+          <div>
+            <h3>Lid closed</h3>
+            <p>Close the lid and keep working: with no monitor attached, the desktop moves to a virtual display the agent can still see and click.</p>
+          </div>
+        </div>
+        <h3>Set it up once</h3>
+        <p>
+          Install <a href="https://tailscale.com/download">Tailscale</a> on the Mac and the phone
+          and sign in to the same account. Turn on <b>Settings → Phone</b>, then once, in Terminal:
+        </p>
+        <pre><code>tailscale serve --bg 8787   # HTTPS for your own devices only</code></pre>
+        <p>
+          Scan the QR code in Settings with the phone’s camera, and add the page to your home
+          screen. Prefer texting? Pair a
+          <b>Telegram</b> bot in the same section to send text or voice-note tasks and get a
+          screenshot back. Full guide, privacy and troubleshooting:
+          <a href="https://github.com/Rikinshah787/open-skydive/blob/main/docs/phone.md">docs/phone.md</a>.
+        </p>
       </section>
 
       <section id="quick-start">
@@ -285,7 +375,7 @@ cp -R "target/Open Skydive.app" /Applications/</code></pre>
         <h2>A safety net on every action</h2>
         <ul>
           <li><b>Review before risky steps.</b> Sending messages, permanent deletes and purchases pause with a countdown. Destructive commands are blocked.</li>
-          <li><b>What leaves your Mac.</b> With a local model, your screen stays on your Mac. With a hosted model, screenshots go to that provider, and live calls also send microphone audio.</li>
+          <li><b>What leaves your Mac.</b> With a local model, your screen stays on your Mac. With a hosted model, screenshots go to that provider, and live calls also send microphone audio. The phone page is off by default; when on, it is reached only through your own Tailscale network with a secret link.</li>
           <li><b>What is saved.</b> Your settings, text transcripts and weekly active time, all on your Mac. Turn transcripts off in <b>Settings → Usage &amp; privacy</b>.</li>
         </ul>
         <p>These checks are a safety net, not a guarantee. Watch what it does, especially at first.</p>
@@ -295,7 +385,7 @@ cp -R "target/Open Skydive.app" /Applications/</code></pre>
           <table>
             <thead><tr><th>Permission</th><th>Why</th></tr></thead>
             <tbody>
-              <tr><td>Screen Recording</td><td>To see the screen</td></tr>
+              <tr><td>Screen Recording</td><td>To see the screen (and, for the phone, to hear the Mac’s sound)</td></tr>
               <tr><td>Accessibility</td><td>To move the mouse, click and type</td></tr>
               <tr><td>Microphone</td><td>Voice input</td></tr>
               <tr><td>Speech Recognition</td><td>On-device transcription</td></tr>
@@ -432,6 +522,20 @@ url = "https://example.com/mcp"</code></pre>
             </tbody>
           </table>
         </div>
+        <h3>Decision model (Jev), end to end in the real app</h3>
+        <p>
+          Clicks on a test page, each aimed off target on purpose, judged by the page’s own log.
+        </p>
+        <div class="table">
+          <table>
+            <thead><tr><th></th><th>Without Jev</th><th>With Jev</th></tr></thead>
+            <tbody>
+              <tr><td>Unnamed icon buttons (like, save, comment)</td><td class="num">0/3</td><td class="num"><b>3/3</b>, 357–434 ms</td></tr>
+              <tr><td>Clicks that went wrong in real calls, replayed</td><td class="num"></td><td class="num">3/4, 57–138 ms</td></tr>
+              <tr><td>“Close” aimed 60 pt from a tab’s ×</td><td class="num"></td><td class="num">no tab closed</td></tr>
+            </tbody>
+          </table>
+        </div>
         <p>Measured on an Apple M5 MacBook (macOS 27), release build. Run them yourself:</p>
         <pre><code>cargo run --release -- --bench-reflex --seconds 30          # needs Screen Recording + Accessibility
 cargo test --release live_gemini -- --ignored --nocapture   # needs a Gemini key</code></pre>
@@ -443,7 +547,8 @@ cargo test --release live_gemini -- --ignored --nocapture   # needs a Gemini key
         <p>
           Open Skydive is built around a shared screen feed and a single action executor. Three
           engines sit on top of it, chosen by how fast the task needs to react. All of them go
-          through the same safety checks.
+          through the same click checks and safety checks, whether you ask from the Mac, your
+          phone or Telegram.
         </p>
         <div class="table">
           <table>
@@ -455,6 +560,27 @@ cargo test --release live_gemini -- --ignored --nocapture   # needs a Gemini key
             </tbody>
           </table>
         </div>
+        <h3>The phone</h3>
+        <p>
+          The phone page is a second way into the same agent, not a separate product. The Mac
+          serves it on its loopback address; <code>tailscale serve</code> puts HTTPS in front of it
+          on your own tailnet. One WebSocket carries everything: screen frames (a 1920 px copy, at
+          most 6 a second, only on change), the agent’s voice, the phone’s microphone at 16 kHz,
+          the Mac’s sound, and the phone’s tasks, approvals and taps. The phone’s microphone is
+          held back while the agent’s voice plays, so it doesn’t interrupt itself. With the lid
+          closed and no monitor, a virtual display takes over the desktop and the live feed
+          follows it.
+        </p>
+        <h3>The decision model</h3>
+        <p>
+          Every click names its target, and macOS Accessibility checks the point before the mouse
+          moves. When those rules are unsure, an optional decision model, TypeSafe’s
+          <a href="https://docs.typesafe.ai/introduction">Jev</a>, answers typed questions with
+          probabilities in about a tenth of a second: which element the click means, where an
+          unnamed icon is on the screenshot, whether the screen shows the task done, and whether
+          a phrase it heard was meant for it. Its answers are used only when it is sure, and it
+          never overrides a refusal.
+        </p>
         <h3>The agent loop</h3>
         <p>
           Each turn is built from the newest instruction and the newest frames of the live feed
@@ -513,6 +639,32 @@ cargo test --release live_gemini -- --ignored --nocapture   # needs a Gemini key
           With a local model, your screen stays on your Mac. With a hosted model, screenshots go to
           that provider, and live calls also send microphone audio. Screenshots, video and audio
           are never written to disk.
+        </p>
+        <h3>Can I control my Mac from my phone?</h3>
+        <p>
+          Yes. Turn on <b>Settings → Phone</b>, run <code>tailscale serve --bg 8787</code> once and
+          scan the QR code. Your phone’s browser shows the screen live, takes a voice call with the
+          agent, has a chat box for tasks, clicks where you tap and plays the Mac’s sound, from
+          anywhere, with no app to install.
+        </p>
+        <h3>Does it work with the lid closed?</h3>
+        <p>
+          Yes, with <b>Keep working with the lid closed</b> turned on. With no monitor attached,
+          the desktop moves to a virtual display, so the agent can still see and click and your
+          phone still shows the screen. Opening the lid gives the desktop back.
+        </p>
+        <h3>Is the phone link safe?</h3>
+        <p>
+          By default the page is served only on your Mac’s loopback address and reached through your own
+          Tailscale network with a secret link: no port is opened to the internet and there is no
+          relay server in between. One phone at a time, and you can make a new link in Settings.
+        </p>
+        <h3>What is the decision model?</h3>
+        <p>
+          An optional fast model, TypeSafe’s Jev, for the choices the click rules can’t make:
+          which element a click means, where an unnamed icon is, and whether the task is really
+          done. It answers in about a tenth of a second and never overrides a refusal. In
+          end-to-end tests it clicked 3/3 unnamed icon buttons that missed without it.
         </p>
         <h3>Does it work on Windows or Linux?</h3>
         <p>
