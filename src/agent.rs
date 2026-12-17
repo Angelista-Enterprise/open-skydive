@@ -47,6 +47,9 @@ pub enum AgentCmd {
     Live(bool),
 }
 
+/// How a click result says it was a press through Accessibility.
+pub(crate) const PRESSED: &str = "(pressed without moving the pointer)";
+
 /// Messages kept in context (older ones are dropped, the task is kept).
 const HISTORY_TAIL: usize = 30;
 /// Most model calls for one chat reply when it uses skills/MCP tools.
@@ -90,6 +93,10 @@ pub struct Agent {
     /// click on it soon after means the press didn't take, so it gets a
     /// real pointer click.
     last_press: Option<(ax::Element, Instant)>,
+    /// Where the last click landed (screen points).
+    last_clicked: Option<(i32, i32)>,
+    /// Recent clicks that changed nothing, where they landed.
+    dead_spots: Vec<((i32, i32), Instant)>,
     /// The last instant command and when it ran (for "again").
     last_instant: Option<(Instant, crate::instant::Cmd)>,
     transcript: Transcript,
@@ -218,6 +225,8 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 pending: Vec::new(),
                 last_via: None,
                 last_press: None,
+                last_clicked: None,
+                dead_spots: Vec::new(),
                 last_instant: None,
                 transcript: Transcript::new(save),
                 ctl: None,
@@ -1245,6 +1254,55 @@ impl Agent {
     }
 
     /// The main display's size in points: all the model sees and acts on.
+    /// Whether the last click changed the screen. Clicks that didn't are
+    /// kept for a while, so a third click on the same dead spot is held.
+    pub(crate) fn note_click(&mut self, changed: bool) {
+        if changed {
+            self.dead_spots.clear();
+        } else if let Some(p) = self.last_clicked {
+            self.dead_spots.retain(|(_, at)| at.elapsed() < ax::DEAD_FOR);
+            self.dead_spots.push((p, Instant::now()));
+        }
+    }
+
+    /// A spot found on the screenshot that is a caption under a card or
+    /// icon (Chrome's profile picker: "Work" under its card): the card is
+    /// what takes the click, so move there.
+    fn caption_to_tile(&self, check: ax::Check) -> ax::Check {
+        let found = match &check {
+            ax::Check::Moved { to, .. } | ax::Check::Hit(to) if to.role == "AXFound" => to.clone(),
+            _ => return check,
+        };
+        let c = found.center();
+        if ax::element_at(c.0, c.1).is_some_and(|e| ax::actionable(&e.role)) {
+            return check;
+        }
+        match ax::tile_above(&found, &ax::controls_near(c, 120.0)) {
+            Some(tile) => {
+                log::info!("click: \u{201c}{}\u{201d} is the caption of {}; clicking that", found.label, tile.describe());
+                ax::Check::Moved { to: tile, from: Some(found) }
+            }
+            None => check,
+        }
+    }
+
+    /// Click with the pointer at the centre of what was just pressed
+    /// through Accessibility, when the press did nothing (pages often
+    /// ignore it). The point clicked, or None when nothing was pressed.
+    pub(crate) fn click_pressed_with_pointer(&mut self) -> Option<Result<(i32, i32)>> {
+        let (e, _) = self.last_press.take()?;
+        let (cx, cy) = e.center();
+        let (sx, sy) = (cx.round() as i32, cy.round() as i32);
+        log::info!("click: pressing {} did nothing; clicking it with the pointer at ({sx}, {sy})", e.describe());
+        self.last_via = Some("pointer");
+        self.clear_way(sx, sy);
+        self.ripple(sx, sy);
+        self.last_clicked = Some((sx, sy));
+        let r = self.ctl_mut().and_then(|c| c.click(sx, sy, enigo::Button::Left, 1));
+        self.shared.agent_acted.store(true, Ordering::SeqCst);
+        Some(r.map(|()| (sx, sy)))
+    }
+
     fn display(&self) -> (f64, f64) {
         let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
         (w as f64, h as f64)
@@ -1629,6 +1687,25 @@ impl Agent {
                         }
                     }
                 };
+                let check = self.caption_to_tile(check);
+                let lands = match &check {
+                    ax::Check::Moved { to, .. } => {
+                        let (cx, cy) = to.center();
+                        (cx.round() as i32, cy.round() as i32)
+                    }
+                    _ => (sx, sy),
+                };
+                if *clicks == 1 && ax::dead_spot(&self.dead_spots, lands, Instant::now()) {
+                    self.dead_spots.clear();
+                    let (mx, my) = self.screen_to_model(lands.0, lands.1);
+                    log::info!("click: held, two clicks at ({}, {}) changed nothing", lands.0, lands.1);
+                    return ok(&format!(
+                        "not clicked: two clicks that landed at ({mx:.0}, {my:.0}) changed nothing, so that spot \
+                         is probably a label or picture, not the control. Look at the newest frame for the button, \
+                         card or icon itself (often just above or beside the text) and click that, or try another \
+                         way (a keyboard shortcut, a link)."
+                    ));
+                }
                 // A chess square named in target, where nothing confirms the
                 // point (unnamed squares, a piece): the board's file and rank
                 // labels say where it is, whichever side it is seen from.
@@ -1711,10 +1788,11 @@ impl Agent {
                                     t.elapsed().as_millis()
                                 );
                                 self.ripple(sx, sy);
+                                self.last_clicked = Some((sx, sy));
                                 self.shared.agent_acted.store(true, Ordering::SeqCst);
                                 self.last_press = Some((e.clone(), Instant::now()));
                                 self.last_via = Some("press");
-                                return ok(&format!("{said} (pressed without moving the pointer)"));
+                                return ok(&format!("{said} {PRESSED}"));
                             }
                             Err(why) => log::info!("click: background press of {} skipped ({why}); using the pointer", e.describe()),
                         }
@@ -1723,6 +1801,7 @@ impl Agent {
                 self.last_via = Some("pointer");
                 self.clear_way(sx, sy);
                 self.ripple(sx, sy);
+                self.last_clicked = Some((sx, sy));
                 self.ctl_mut()?.click(sx, sy, button_from(button), *clicks)?;
                 ok(&said)
             }
