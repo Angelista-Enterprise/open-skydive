@@ -49,6 +49,9 @@ pub enum Decision {
     /// Found on the screenshot: (left, top, right, bottom) as fractions of
     /// its width and height.
     Found((f64, f64, f64, f64)),
+    /// Looking at the screenshot, the decider thinks the target isn't on
+    /// screen at all (visibility below [`NOT_VISIBLE`]).
+    NotSeen,
 }
 
 /// Everything one response said.
@@ -103,6 +106,17 @@ pub fn as_check(
     let e = match d {
         // Click where the model aimed, unconfirmed.
         Decision::Pick(Pick::Aim) => return Check::Unknown,
+        // Held like a click on the wrong thing: once, with a way through.
+        // From a live call: "Apply" and "View job" clicked at points where
+        // the decider saw them 9-15% likely to be on screen at all.
+        Decision::NotSeen => {
+            let under = under.unwrap_or_else(|| Element {
+                role: "AXUnseen".into(),
+                label: String::new(),
+                frame: (aim.0, aim.1, 1.0, 1.0),
+            });
+            return Check::Wrong { under };
+        }
         Decision::Pick(Pick::Element(i)) => options[*i].clone(),
         Decision::Found((l, t, r, b)) => Element {
             role: "AXFound".into(),
@@ -499,6 +513,9 @@ pub fn choose(
     let v = ask(cfg, &body(&cfg.model, request, target, aim, under, options, screen.map(|j| (r.as_str(), j))))?;
     let a = parse(&v, options.len());
     let mut d = combine(&a, cfg.min_confidence);
+    if d.is_none() && screen.is_some() && a.visible.is_some_and(|v| v < NOT_VISIBLE) {
+        d = Some(Decision::NotSeen);
+    }
     if let (Some(Decision::Found(first)), Some(jpeg)) = (&d, screen)
         && let Some(fine) = refine(cfg, target, *first, jpeg)
     {
@@ -633,6 +650,25 @@ mod tests {
 
     fn el(role: &str, label: &str, x: f64, y: f64, w: f64, h: f64) -> Element {
         Element { role: role.into(), label: label.into(), frame: (x, y, w, h) }
+    }
+
+    #[test]
+    fn a_target_the_decider_cant_see_is_held_once() {
+        // From a live call: "Apply" at a point where Jev saw it 10% likely.
+        let d = (1470.0, 956.0);
+        match as_check(&Decision::NotSeen, &[], (229.0, 292.0), None, "Apply", d) {
+            Check::Wrong { under } => {
+                assert_eq!(under.describe(), "nothing that looks like it on the newest frame");
+            }
+            other => panic!("{other:?}"),
+        }
+        let text = el("AXStaticText", "This is a high-impact leadership role", 200.0, 280.0, 400.0, 20.0);
+        match as_check(&Decision::NotSeen, &[], (229.0, 292.0), Some(text.clone()), "Apply", d) {
+            Check::Wrong { under } => assert_eq!(under, text),
+            other => panic!("{other:?}"),
+        }
+        // Rules that refused aren't overridden into a click by it.
+        assert!(!aim_overrides(&Check::Wrong { under: text.clone() }, &Check::Wrong { under: text }));
     }
 
     #[test]

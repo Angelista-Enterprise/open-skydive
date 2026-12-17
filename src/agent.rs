@@ -47,6 +47,9 @@ pub enum AgentCmd {
     Live(bool),
 }
 
+/// How a click result says it was a press through Accessibility.
+pub(crate) const PRESSED: &str = "(pressed without moving the pointer)";
+
 /// Messages kept in context (older ones are dropped, the task is kept).
 const HISTORY_TAIL: usize = 30;
 /// Most model calls for one chat reply when it uses skills/MCP tools.
@@ -1245,6 +1248,22 @@ impl Agent {
     }
 
     /// The main display's size in points: all the model sees and acts on.
+    /// Click with the pointer at the centre of what was just pressed
+    /// through Accessibility, when the press did nothing (pages often
+    /// ignore it). The point clicked, or None when nothing was pressed.
+    pub(crate) fn click_pressed_with_pointer(&mut self) -> Option<Result<(i32, i32)>> {
+        let (e, _) = self.last_press.take()?;
+        let (cx, cy) = e.center();
+        let (sx, sy) = (cx.round() as i32, cy.round() as i32);
+        log::info!("click: pressing {} did nothing; clicking it with the pointer at ({sx}, {sy})", e.describe());
+        self.last_via = Some("pointer");
+        self.clear_way(sx, sy);
+        self.ripple(sx, sy);
+        let r = self.ctl_mut().and_then(|c| c.click(sx, sy, enigo::Button::Left, 1));
+        self.shared.agent_acted.store(true, Ordering::SeqCst);
+        Some(r.map(|()| (sx, sy)))
+    }
+
     fn display(&self) -> (f64, f64) {
         let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
         (w as f64, h as f64)
@@ -1714,7 +1733,7 @@ impl Agent {
                                 self.shared.agent_acted.store(true, Ordering::SeqCst);
                                 self.last_press = Some((e.clone(), Instant::now()));
                                 self.last_via = Some("press");
-                                return ok(&format!("{said} (pressed without moving the pointer)"));
+                                return ok(&format!("{said} {PRESSED}"));
                             }
                             Err(why) => log::info!("click: background press of {} skipped ({why}); using the pointer", e.describe()),
                         }

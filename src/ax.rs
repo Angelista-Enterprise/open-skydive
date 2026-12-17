@@ -31,6 +31,9 @@ impl Element {
 
     /// "button “Polish”", for the model.
     pub fn describe(&self) -> String {
+        if self.role == "AXUnseen" {
+            return "nothing that looks like it on the newest frame".into();
+        }
         let kind = match self.role.trim_start_matches("AX") {
             "StaticText" => "text",
             "TextField" | "TextArea" => "text box",

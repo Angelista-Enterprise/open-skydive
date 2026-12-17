@@ -581,6 +581,38 @@ impl Agent {
                                     (f, changed)
                                 }),
                             }, &mic_rx, &tx);
+                            // A press through Accessibility that the page
+                            // ignored: click it with the pointer, then judge
+                            // that click instead.
+                            let seen = match seen {
+                                Some((_, false)) if click_at.is_some() && output.contains(PRESSED) => {
+                                    match self.click_pressed_with_pointer() {
+                                        Some(Ok(_)) => {
+                                            output = output.replace(PRESSED, PRESSED_THEN_POINTER);
+                                            let again_at = Instant::now();
+                                            let feed = &self.feed;
+                                            while_listening(|| {
+                                                before.as_ref().and_then(|b| {
+                                                    let (f, changed) = feed.wait_reaction(
+                                                        b,
+                                                        again_at,
+                                                        CHANGE_MIN,
+                                                        Duration::from_millis(2500),
+                                                        Duration::from_millis(1200),
+                                                    );
+                                                    f.map(|f| (f, changed))
+                                                })
+                                            }, &mic_rx, &tx)
+                                        }
+                                        Some(Err(e)) => {
+                                            log::info!("live: pointer click after the press failed: {e:#}");
+                                            seen
+                                        }
+                                        None => seen,
+                                    }
+                                }
+                                s => s,
+                            };
                             if let Some((f, changed)) = seen {
                                 if before.as_ref().is_some_and(|b| f.difference(b) >= BIG_CHANGE) {
                                     batch_jumped = true;
@@ -798,6 +830,10 @@ fn drop_reason(e: &str) -> String {
 /// How much the screen fingerprint must move to count as a reaction (a
 /// blinking caret or a hover tint stays below this).
 const CHANGE_MIN: f32 = 0.3;
+use super::PRESSED;
+/// What a click result says when the press did nothing and the pointer
+/// clicked instead.
+const PRESSED_THEN_POINTER: &str = "(the press did nothing, so clicked it with the pointer)";
 /// A change this big is a new window, dialog or page, not a focus ring or
 /// a few typed letters.
 const BIG_CHANGE: f32 = 1.5;
