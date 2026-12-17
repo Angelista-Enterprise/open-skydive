@@ -24,6 +24,7 @@ mod lessons;
 mod links;
 mod llm;
 mod mcp;
+mod page;
 mod realtime;
 mod redact;
 mod reflex;
