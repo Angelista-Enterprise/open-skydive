@@ -35,6 +35,8 @@ pub enum Action {
     /// A new email with these fields filled in; `client` "mail" for Apple
     /// Mail, otherwise Gmail in the browser. Never sends.
     ComposeEmail { to: String, subject: String, body: String, client: Option<String> },
+    /// Build a model from a Blender Python script and open it (see `blender`).
+    BlenderScript { code: String, title: Option<String> },
     Annotate {
         kind: AnnotateKind,
         /// Model-space coordinates: x,y (,x2,y2) or a point list for Draw.
@@ -88,6 +90,10 @@ impl Action {
             Action::OpenUrl { url, .. } => format!("Opening {}", ellipsize(url, 48)),
             Action::QuitApp { name } => format!("Quitting {name}"),
             Action::ComposeEmail { to, .. } => format!("Writing an email to {to}"),
+            Action::BlenderScript { title, .. } => match title {
+                Some(t) => format!("Building \u{201c}{}\u{201d} in Blender", ellipsize(t, 40)),
+                None => "Building in Blender".into(),
+            },
             Action::Annotate { kind, .. } => match kind {
                 AnnotateKind::Circle => "Circling".into(),
                 AnnotateKind::Box => "Highlighting".into(),
@@ -121,6 +127,7 @@ impl Action {
                 | Action::OpenUrl { .. }
                 | Action::QuitApp { .. }
                 | Action::ComposeEmail { .. }
+                | Action::BlenderScript { .. }
         ) || matches!(self, Action::Reflex(s) if s.action != ReflexAction::Move)
     }
 }
@@ -220,6 +227,23 @@ pub fn specs() -> Vec<ToolSpec> {
                 "body": {"type": "string"},
                 "client": {"type": "string", "enum": ["gmail", "mail"]}
             }, "required": ["to"]}),
+        },
+        ToolSpec {
+            name: "blender_script",
+            description: "Build or change a 3D model in Blender: the only reliable way to model, since Blender's \
+                viewport can't be driven by shortcuts and clicks. Write one complete Blender Python (bpy) script \
+                that builds the whole thing; it runs in a background Blender starting from an empty scene, then \
+                the result opens in Blender framed in Material Preview. Use primitives \
+                (bpy.ops.mesh.primitive_*_add with location, scale, rotation), name every object, give each a \
+                material (Principled BSDF Base Color), add a Subdivision Surface modifier and shade smooth for \
+                soft cartoon shapes, and parent parts to one Empty. Only bpy, bmesh, math, mathutils, random and \
+                colorsys may be imported; no files, no bpy.ops.wm. On an error you get Blender's traceback: fix \
+                it and send the whole script again. To change the model, send the whole updated script again. \
+                For a character, use_skill \"blender\" first.",
+            parameters: json!({"type": "object", "properties": {
+                "code": {"type": "string", "description": "The complete Blender Python script"},
+                "title": {"type": "string", "description": "A short name for what it builds, e.g. \"Heatblast\""}
+            }, "required": ["code"]}),
         },
         ToolSpec {
             name: "quit_app",
@@ -466,6 +490,10 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
             subject: string(&a, "subject").unwrap_or_default(),
             body: string(&a, "body").unwrap_or_default(),
             client: string(&a, "client").filter(|s| !s.trim().is_empty()),
+        },
+        "blender_script" | "blender_python" | "run_blender" => Action::BlenderScript {
+            code: string(&a, "code").or_else(|| string(&a, "script")).ok_or_else(|| anyhow!("missing 'code'"))?,
+            title: string(&a, "title").or_else(|| string(&a, "name")).filter(|s| !s.trim().is_empty()),
         },
         "quit_app" | "close_app" | "quit" => Action::QuitApp {
             name: string(&a, "name").or_else(|| string(&a, "app")).ok_or_else(|| anyhow!("missing 'name'"))?,
