@@ -8,6 +8,7 @@
 mod advisor;
 mod agent;
 mod apps;
+mod blender;
 mod awake;
 mod bridge;
 mod ax;
