@@ -5,6 +5,7 @@
 - Works with local models (Ollama, LM Studio, vLLM) or OpenAI, Anthropic, OpenRouter and other OpenAI-compatible servers.
 - Live voice calls with Gemini Live or OpenAI Realtime while it watches the screen (experimental).
 - A phone page: the Mac's screen live, a voice call, a chat box, tap-to-click and the Mac's sound, over Tailscale, even with the lid closed. Tasks also by Telegram.
+- Every click is checked against macOS Accessibility; an optional decision model (TypeSafe Jev) settles unsure clicks in about 0.1 s, finds unnamed icons and checks the screen before `done`.
 - A local reflex engine clicks coloured targets in about 42 ms with no model in the loop.
 - 12 bundled skills, custom SKILL.md skills and MCP servers.
 - Sending messages, permanent deletes and purchases pause for review; destructive commands are blocked.
@@ -14,7 +15,8 @@
 
 - [Website](https://rikinshah787.github.io/open-skydive/)
 - [Source code and README](https://github.com/Rikinshah787/open-skydive)
+- [Architecture: engines, the phone, the decision model, source layout](https://github.com/Rikinshah787/open-skydive#under-the-hood)
 - [Quick start](https://github.com/Rikinshah787/open-skydive#quick-start)
-- [Benchmarks: click accuracy, talking, reflex speed, live latency, and how to reproduce them](https://github.com/Rikinshah787/open-skydive/blob/main/docs/benchmarks.md)
-- [Live calls: checked clicks, the per-screen aim check, the advisor model, lessons](https://github.com/Rikinshah787/open-skydive/blob/main/docs/live-calls.md)
+- [Benchmarks: click accuracy, the decision model, talking, reflex speed, live latency, and how to reproduce them](https://github.com/Rikinshah787/open-skydive/blob/main/docs/benchmarks.md)
+- [Live calls: checked clicks, the per-screen aim check, the decision model (Jev), the advisor model, lessons](https://github.com/Rikinshah787/open-skydive/blob/main/docs/live-calls.md)
 - [Your Mac on your phone: setup with Tailscale, the call, control, the Mac's sound, the lid closed](https://github.com/Rikinshah787/open-skydive/blob/main/docs/phone.md)
