@@ -362,6 +362,11 @@ pub struct BehaviorConfig {
     /// moving the pointer, so the user keeps the mouse. Falls back to a
     /// pointer click when the element can't be pressed.
     pub background_clicks: bool,
+    /// Find a control on a web page by asking the browser (Chrome-family
+    /// browsers and Safari, with "Allow JavaScript from Apple Events" on)
+    /// before searching Accessibility. Off by default: it runs a read-only
+    /// script in the visible tab.
+    pub read_pages: bool,
     /// Guide mode: show each step on screen (circle it, say it) and let
     /// the user do it; nothing is clicked, typed or opened.
     pub guide_mode: bool,
@@ -382,6 +387,7 @@ impl Default for BehaviorConfig {
             compact: true,
             stay_awake: true,
             background_clicks: true,
+            read_pages: false,
             guide_mode: false,
             allow_other_apps: false,
         }

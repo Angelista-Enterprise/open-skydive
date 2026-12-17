@@ -1296,6 +1296,17 @@ impl Agent {
             None => {}
         }
         let (w, h) = self.display();
+        // A web page can say exactly where its control is, faster than
+        // Accessibility.
+        if self.shared.config.read().behavior.read_pages
+            && let Some(app) = crate::apps::front()
+                .filter(|a| !crate::apps::same_app(a, "Open Skydive"))
+                .or_else(crate::apps::behind_us)
+            && let Some(e) = crate::page::find(&app, target)
+            && ax::on_display(&e, (w, h))
+        {
+            return Ok(e);
+        }
         let middle = (w / 2.0, h / 2.0);
         let (here, away): (Vec<_>, Vec<_>) =
             ax::labelled_near(middle, 0.0, target).into_iter().partition(|e| ax::on_display(e, (w, h)));

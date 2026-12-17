@@ -439,7 +439,10 @@ pub fn typed(focused: Option<(Element, Option<String>, bool)>, text: &str) -> Ty
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{board_labels, controls_near, element_at, focused, labelled_near, named_on_screen, on_top, press, screen_key, trusted};
+pub use mac::{
+    board_labels, controls_near, element_at, focused, labelled_near, named_on_screen, on_top, press, screen_key, trusted,
+    web_area,
+};
 
 
 /// Two named things on screen to check the model's aim against: short,
@@ -574,6 +577,10 @@ pub fn board_labels() -> Vec<Element> {
 }
 #[cfg(not(target_os = "macos"))]
 pub fn screen_key(_: Option<(f64, f64)>) -> Option<String> {
+    None
+}
+#[cfg(not(target_os = "macos"))]
+pub fn web_area() -> Option<(f64, f64, f64, f64)> {
     None
 }
 
@@ -975,6 +982,27 @@ mod mac {
         let win = attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"));
         let title = win.and_then(|w| attr_string(w.0, "AXTitle")).unwrap_or_default();
         Some(format!("{name} | {title}"))
+    }
+
+    /// The frame of the web page in the front window (its AXWebArea), in
+    /// screen points: where a browser's viewport is.
+    pub fn web_area() -> Option<(f64, f64, f64, f64)> {
+        let win = front_window()?;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        // Breadth first: the page sits a few levels down, under the toolbar.
+        let mut queue = std::collections::VecDeque::from([retained(win.0)]);
+        let mut seen = 0;
+        while let Some(e) = queue.pop_front() {
+            seen += 1;
+            if seen > 1500 || Instant::now() > deadline {
+                return None;
+            }
+            if attr_string(e.0, "AXRole").as_deref() == Some("AXWebArea") {
+                return frame(e.0).filter(|f| f.2 > 50.0 && f.3 > 50.0);
+            }
+            queue.extend(children(e.0));
+        }
+        None
     }
 
     fn front_window() -> Option<Owned> {

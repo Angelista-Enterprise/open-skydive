@@ -606,6 +606,13 @@ impl SettingsPage {
                      Anything else is still clicked with the pointer.",
                 );
             });
+            row(ui, pal, "", |ui| {
+                ui.checkbox(&mut b.read_pages, "Find buttons on web pages by reading the page").on_hover_text(
+                    "Asks Chrome, Brave, Edge, Vivaldi or Safari where a button is: faster and exact. \
+                     It only reads the visible tab. Also turn on \"Allow JavaScript from Apple Events\" \
+                     in the browser (Chrome: View > Developer; Safari: Develop menu).",
+                );
+            });
             let lid = self.lid.clone();
             let mut st = lid.lock();
             row(ui, pal, "Lid closed", |ui| {

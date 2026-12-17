@@ -48,7 +48,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>Open Skydive turns what you say into text on this Mac, so you can talk to it.</string>
   <key>NSAppleEventsUsageDescription</key>
-  <string>Open Skydive opens apps and links for you.</string>
+  <string>Open Skydive opens apps and links for you and, if you turn it on, reads where buttons are on a web page.</string>
 </dict>
 </plist>
 PLIST
