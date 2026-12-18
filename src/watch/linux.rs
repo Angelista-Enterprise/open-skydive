@@ -8,26 +8,40 @@
 //! skipping that device by name leaves only the user's devices here.
 //!
 //! Privacy: this reads every keyboard and pointer through the kernel, which
-//! needs the `input` group: [`EvdevInput::start`] returns `None` when no
-//! keyboard or pointer reader could be started. It keeps only which of a few
-//! keys (Escape, modifiers, letters, digits and F-keys, used for the
-//! double-Escape stop and the hotkey) are held at this moment, plus motion
-//! and click counts; no input is logged or stored, and no text is
-//! reconstructed.
+//! needs the `input` group: [`EvdevInput::has_readers`] is false when no
+//! keyboard or pointer reader could be started, and the scan thread keeps
+//! looking for devices every [`RESCAN`] either way. It keeps only which of a
+//! few keys (Escape, modifiers, letters, digits and F-keys, used for the
+//! double-Escape stop and the hotkey) are held at this moment, plus the
+//! takeover decisions the readers have made; no input is logged or stored,
+//! and no text is reconstructed.
 
+use super::TAKEOVER_DISTANCE;
 use crate::control::linux::DEVICE_NAME;
 use device_query::Keycode;
 use evdev::{
-    AbsoluteAxisCode, Device, EventType, KeyCode, RelativeAxisCode, SynchronizationCode,
+    AbsoluteAxisCode, AbsInfo, Device, EventType, KeyCode, RelativeAxisCode, SynchronizationCode,
 };
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-/// How long a motion batch counts as recent.
-const MOTION_WINDOW: Duration = Duration::from_secs(1);
+/// The directory the kernel puts the input device nodes in.
+const INPUT_DIR: &str = "/dev/input";
+/// How long the motion window is: a deliberate nudge produces many motion
+/// batches within this time; a single stray event does not.
+const MOTION_WINDOW: Duration = Duration::from_millis(150);
+/// How many motion batches within [`MOTION_WINDOW`] count as a takeover: a
+/// deliberate nudge produces many batches within that time; a single stray
+/// event does not.
+const MOTION_BATCHES: usize = 3;
+/// How long a touch may last and still be a tap: BTN_TOUCH down and up
+/// within this time counts, a palm resting longer does not.
+const TAP_WINDOW: Duration = Duration::from_millis(300);
 /// How often the scan thread looks for newly plugged (or replugged) devices.
 const RESCAN: Duration = Duration::from_secs(2);
 /// Hands out the ids that key each reader's held keys in [`State::held_by`].
@@ -109,10 +123,13 @@ struct State {
     /// device must not drop a key another still holds, so [`State::keys`]
     /// unions the per-reader sets.
     held_by: HashMap<u64, Vec<Keycode>>,
-    /// When each user motion batch happened, pruned to [`MOTION_WINDOW`].
-    motions: Vec<Instant>,
-    /// Mouse-button presses and touch contacts since start.
-    clicks: u64,
+    /// The takeover decisions the readers have made since start: every
+    /// [`Decision::Takeover`] adds one, and the watcher in watch.rs acts on
+    /// the ones that arrive while it is eligible to.
+    takeovers: u64,
+    /// How many reader threads are running right now;
+    /// [`EvdevInput::has_readers`] reports it.
+    readers: usize,
 }
 
 impl State {
@@ -130,27 +147,368 @@ impl State {
     }
 }
 
+/// What one device's events decide about the user taking over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    /// The user is taking over: a button press, a tap, or enough motion.
+    Takeover,
+    /// Nothing yet.
+    None,
+}
+
+/// One closed motion batch: everything between two SYN_REPORTs.
+struct Batch {
+    /// When the SYN_REPORT that closed it arrived.
+    at: Instant,
+    /// How far it moved, in takeover distances: for a relative pointer the
+    /// raw |REL_X| + |REL_Y| sum; for an absolute one, each axis's change
+    /// divided by that axis's threshold (see [`axis_threshold`]).
+    distance: f64,
+}
+
+/// How a device's motion is measured.
+#[derive(Clone, Copy)]
+enum MotionMode {
+    /// REL_X/REL_Y in raw units: the window's sum must exceed
+    /// [`TAKEOVER_DISTANCE`] units over at least [`MOTION_BATCHES`] batches.
+    Relative,
+    /// ABS_X/ABS_Y, per axis: each axis's change is divided by its
+    /// threshold — the raw distance scaled by the axis resolution, or 1% of
+    /// the axis range when none is reported — and the window's sum must
+    /// exceed 1 (a full threshold) over at least [`MOTION_BATCHES`] batches.
+    Absolute {
+        /// The X axis's threshold in raw units; infinite when the device has
+        /// no X axis.
+        x: f64,
+        /// The Y axis's threshold in raw units.
+        y: f64,
+    },
+    /// ABS_MT_POSITION_X/Y with one position reference per [`ABS_MT_SLOT`],
+    /// measured like [`MotionMode::Absolute`]. A device is measured on one
+    /// axis family only, so the same physical movement is never counted
+    /// twice and a slot switch is not a jump.
+    Multitouch {
+        /// The X axis's threshold in raw units; infinite when the device has
+        /// no multitouch X axis.
+        x: f64,
+        /// The Y axis's threshold in raw units.
+        y: f64,
+    },
+}
+
+/// The pure motion/touch state machine: fed one device's events with
+/// timestamps, it decides when the user is taking over — a button press, a
+/// tap, or enough motion within [`MOTION_WINDOW`]. It keeps no I/O and no
+/// process state, so the decision is unit-testable: [`TakeoverMachine::feed`]
+/// takes the event's own timestamp, so tests control time.
+struct TakeoverMachine {
+    /// How this device's motion is measured.
+    mode: MotionMode,
+    /// Batches closed by SYN_REPORT within [`MOTION_WINDOW`], oldest first.
+    batches: Vec<Batch>,
+    /// The open batch's distance so far, closed by the next SYN_REPORT.
+    pending: f64,
+    /// Whether the device advertises BTN_TOUCH, and whether a contact is
+    /// down right now.
+    has_touch: bool,
+    touch_down: bool,
+    /// When the current contact went down, for the tap window.
+    touch_down_at: Option<Instant>,
+    /// The last reported value of each ABS_X/ABS_Y position axis, to measure
+    /// the change of the next event. Only used by [`MotionMode::Absolute`].
+    last_x: Option<i32>,
+    last_y: Option<i32>,
+    /// The multitouch slot [`ABS_MT_SLOT`] last selected, for
+    /// [`MotionMode::Multitouch`].
+    slot: u32,
+    /// The last reported position of each multitouch slot, keyed by slot:
+    /// one reference per contact, so a slot switch is not a jump. Only used
+    /// by [`MotionMode::Multitouch`].
+    slots: HashMap<u32, (Option<i32>, Option<i32>)>,
+}
+
+impl TakeoverMachine {
+    /// A relative pointer (a mouse): raw |REL| sums, [`TAKEOVER_DISTANCE`]
+    /// units per takeover.
+    fn relative(has_touch: bool) -> Self {
+        Self {
+            mode: MotionMode::Relative,
+            batches: Vec::new(),
+            pending: 0.0,
+            has_touch,
+            touch_down: false,
+            touch_down_at: None,
+            last_x: None,
+            last_y: None,
+            slot: 0,
+            slots: HashMap::new(),
+        }
+    }
+
+    /// An absolute device (touchscreen, tablet) measured on ABS_X/ABS_Y,
+    /// with the given per-axis thresholds in raw units.
+    fn absolute(x: f64, y: f64, has_touch: bool) -> Self {
+        Self {
+            mode: MotionMode::Absolute { x, y },
+            has_touch,
+            ..Self::relative(has_touch)
+        }
+    }
+
+    /// A device measured on the multitouch position axes (a touchpad that
+    /// reports only those), with the given per-axis thresholds in raw units
+    /// and one position reference per slot.
+    fn multitouch(x: f64, y: f64, has_touch: bool) -> Self {
+        Self {
+            mode: MotionMode::Multitouch { x, y },
+            has_touch,
+            ..Self::relative(has_touch)
+        }
+    }
+
+    /// Feeds one event and returns the decision it produces. `now` is the
+    /// event's timestamp; every window is measured against it.
+    fn feed(&mut self, ev_type: EventType, code: u16, value: i32, now: Instant) -> Decision {
+        match ev_type {
+            EventType::KEY => match KeyCode::new(code) {
+                // A real button press: the user is taking over at once. The
+                // release and any auto-repeat do not fire.
+                KeyCode::BTN_LEFT | KeyCode::BTN_RIGHT | KeyCode::BTN_MIDDLE => {
+                    if value == 1 {
+                        Decision::Takeover
+                    } else {
+                        Decision::None
+                    }
+                }
+                // Touch is not a press: a contact counts only when it moves
+                // past the threshold or lifts as a tap.
+                KeyCode::BTN_TOUCH => self.feed_touch(value, now),
+                _ => Decision::None,
+            },
+            EventType::RELATIVE => {
+                // A scroll wheel is not the pointer moving.
+                if matches!(self.mode, MotionMode::Relative)
+                    && (code == RelativeAxisCode::REL_X.0 || code == RelativeAxisCode::REL_Y.0)
+                {
+                    self.pending += value.unsigned_abs() as f64;
+                }
+                Decision::None
+            }
+            EventType::ABSOLUTE => {
+                // A touchscreen reports the finger's position on ABS_X/ABS_Y
+                // or on the multitouch axes (some touchpads report only
+                // those): that is only motion while the finger is actually
+                // down (BTN_TOUCH). A device without a touch key reports a
+                // real pointer, which always counts. The two axis families
+                // never share a reference: a device measured on ABS_X/ABS_Y
+                // ignores the multitouch axes, and one measured on the
+                // multitouch axes keeps one reference per slot, so neither a
+                // mirrored ABS_X/ABS_MT report nor a slot switch counts as
+                // movement.
+                let mode = self.mode;
+                let counts = matches!(mode, MotionMode::Absolute { .. } | MotionMode::Multitouch { .. })
+                    && (!self.has_touch || self.touch_down);
+                if counts {
+                    match mode {
+                        MotionMode::Absolute { x, y } => {
+                            if code == AbsoluteAxisCode::ABS_X.0 {
+                                self.pending += abs_change(&mut self.last_x, x, value);
+                            } else if code == AbsoluteAxisCode::ABS_Y.0 {
+                                self.pending += abs_change(&mut self.last_y, y, value);
+                            }
+                        }
+                        MotionMode::Multitouch { x, y } => {
+                            if code == AbsoluteAxisCode::ABS_MT_SLOT.0 {
+                                self.slot = value as u32;
+                            } else if code == AbsoluteAxisCode::ABS_MT_POSITION_X.0
+                                || code == AbsoluteAxisCode::ABS_MT_POSITION_Y.0
+                            {
+                                let pos = self.slots.entry(self.slot).or_insert((None, None));
+                                if code == AbsoluteAxisCode::ABS_MT_POSITION_X.0 {
+                                    self.pending += abs_change(&mut pos.0, x, value);
+                                } else {
+                                    self.pending += abs_change(&mut pos.1, y, value);
+                                }
+                            }
+                        }
+                        MotionMode::Relative => {}
+                    }
+                }
+                Decision::None
+            }
+            EventType::SYNCHRONIZATION if code == SynchronizationCode::SYN_REPORT.0 => {
+                self.close_batch(now)
+            }
+            _ => Decision::None,
+        }
+    }
+
+    /// BTN_TOUCH down and up. A contact counts only as a tap — down and up
+    /// within [`TAP_WINDOW`] — or through the motion it produces; a palm
+    /// resting on the pad, however long, is not one.
+    fn feed_touch(&mut self, value: i32, now: Instant) -> Decision {
+        match value {
+            1 => {
+                if !self.touch_down {
+                    self.touch_down = true;
+                    self.touch_down_at = Some(now);
+                } else if self.touch_down_at.is_none() {
+                    // A contact already down when the reader opened was
+                    // seeded without a start time; this is its buffered
+                    // press event, so the tap timer starts here. A contact
+                    // that was genuinely held before the open emits no
+                    // press event, so it stays untappable.
+                    self.touch_down_at = Some(now);
+                }
+                Decision::None
+            }
+            0 if self.touch_down => {
+                self.touch_down = false;
+                let tap = self
+                    .touch_down_at
+                    .is_some_and(|at| now.duration_since(at) <= TAP_WINDOW);
+                self.touch_down_at = None;
+                // The position references go with the contact: a finger or
+                // palm set down again elsewhere must not have the jump to
+                // its old position counted as movement.
+                self.last_x = None;
+                self.last_y = None;
+                self.slots.clear();
+                if tap {
+                    Decision::Takeover
+                } else {
+                    Decision::None
+                }
+            }
+            // A repeat of a contact already down, or the release of one
+            // already up.
+            _ => Decision::None,
+        }
+    }
+
+    /// Closes the open batch (SYN_REPORT) and decides: enough motion within
+    /// the window — at least [`MOTION_BATCHES`] batches totalling more than
+    /// the threshold — is a takeover. The window is consumed on a decision,
+    /// so one gesture cannot fire twice.
+    fn close_batch(&mut self, now: Instant) -> Decision {
+        if self.pending > 0.0 {
+            self.batches.push(Batch {
+                at: now,
+                distance: self.pending,
+            });
+        }
+        self.pending = 0.0;
+        if let Some(cutoff) = now.checked_sub(MOTION_WINDOW) {
+            self.batches.retain(|b| b.at > cutoff);
+        }
+        if self.batches.len() >= MOTION_BATCHES {
+            let total: f64 = self.batches.iter().map(|b| b.distance).sum();
+            let limit = match self.mode {
+                MotionMode::Relative => TAKEOVER_DISTANCE as f64,
+                MotionMode::Absolute { .. } | MotionMode::Multitouch { .. } => 1.0,
+            };
+            if total > limit {
+                self.batches.clear();
+                return Decision::Takeover;
+            }
+        }
+        Decision::None
+    }
+}
+
+/// The change of one absolute axis in takeover distances: the raw change
+/// divided by the axis's threshold. The first event of an axis only sets the
+/// reference — there is nothing to measure the change against yet. A
+/// non-positive threshold (an unusable axis) never contributes.
+fn abs_change(last: &mut Option<i32>, threshold: f64, value: i32) -> f64 {
+    let change = match last {
+        Some(prev) if threshold > 0.0 => value.abs_diff(*prev) as f64 / threshold,
+        _ => 0.0,
+    };
+    *last = Some(value);
+    change
+}
+
+/// How far one absolute axis must change, in raw units, to count as one
+/// takeover distance: the kernel-reported resolution scales it (the same
+/// physical movement needs `resolution` times the raw units, so the threshold
+/// scales with it — 8 physical units), and with no resolution reported, a
+/// change of more than 1% of the axis range counts. An axis with neither a
+/// resolution nor a range is unusable: an infinite threshold keeps it from
+/// ever counting as movement (a zero threshold would turn any change into
+/// infinity, and a zero change into NaN).
+fn axis_threshold(info: AbsInfo) -> f64 {
+    if info.resolution() > 0 {
+        TAKEOVER_DISTANCE as f64 * info.resolution() as f64
+    } else {
+        let range = info.maximum().abs_diff(info.minimum()) as f64;
+        if range > 0.0 {
+            range / 100.0
+        } else {
+            f64::INFINITY
+        }
+    }
+}
+
+/// Builds the machine for one device from what it advertises: a device with
+/// relative axes measures raw |REL| sums; otherwise it is measured on one
+/// position axis family only — ABS_X/ABS_Y when it has them, else the
+/// multitouch positions (tracked per slot) — so the same physical movement
+/// is never counted twice and a slot switch is not a jump. The thresholds
+/// come from each axis's reported resolution, else its range.
+fn machine_for(dev: &Device) -> TakeoverMachine {
+    let has_touch = dev
+        .supported_keys()
+        .is_some_and(|ks| ks.contains(KeyCode::BTN_TOUCH));
+    let relative = dev.supported_relative_axes().is_some_and(|ax| {
+        ax.contains(RelativeAxisCode::REL_X) || ax.contains(RelativeAxisCode::REL_Y)
+    });
+    if relative {
+        return TakeoverMachine::relative(has_touch);
+    }
+    let abs: Vec<(AbsoluteAxisCode, AbsInfo)> = match dev.get_absinfo() {
+        Ok(info) => info.collect(),
+        Err(_) => Vec::new(),
+    };
+    let info_of = |axis: AbsoluteAxisCode| {
+        abs.iter()
+            .find(|(code, _)| *code == axis)
+            .map(|(_, info)| *info)
+    };
+    let threshold = |axis: AbsoluteAxisCode| info_of(axis).map(axis_threshold);
+    // An axis the device does not have gets an infinite threshold: it never
+    // contributes.
+    if info_of(AbsoluteAxisCode::ABS_X).is_some() || info_of(AbsoluteAxisCode::ABS_Y).is_some() {
+        TakeoverMachine::absolute(
+            threshold(AbsoluteAxisCode::ABS_X).unwrap_or(f64::INFINITY),
+            threshold(AbsoluteAxisCode::ABS_Y).unwrap_or(f64::INFINITY),
+            has_touch,
+        )
+    } else {
+        TakeoverMachine::multitouch(
+            threshold(AbsoluteAxisCode::ABS_MT_POSITION_X).unwrap_or(f64::INFINITY),
+            threshold(AbsoluteAxisCode::ABS_MT_POSITION_Y).unwrap_or(f64::INFINITY),
+            has_touch,
+        )
+    }
+}
+
 /// What one reader thread remembers about its own device between events.
-#[derive(Default)]
 struct DeviceFeed {
     /// This reader's id, keying its held keys in [`State::held_by`].
     id: u64,
-    /// Whether the device advertises a BTN_TOUCH key (checked once, when it
-    /// is opened).
-    has_touch: bool,
-    /// Whether BTN_TOUCH is currently down on this device.
-    touch_down: bool,
-    /// Whether the current batch (everything since the last SYN_REPORT)
-    /// holds a user motion.
-    moved: bool,
     /// The keys this reader holds down, mirrored in [`State::held_by`]
     /// under this reader's id.
     held: Vec<Keycode>,
+    /// The takeover decision machine for this device: motion, touch and
+    /// buttons, nothing else.
+    machine: TakeoverMachine,
 }
 
-/// Applies one kernel event to the shared state and the reading device's
-/// bookkeeping. The only clock it reads is the `now` it records when a
-/// SYN_REPORT closes a motion batch.
+/// Applies one kernel event: keys update the reader's held-key bookkeeping;
+/// motion, touch and buttons go to the takeover machine, and every
+/// [`Decision::Takeover`] it makes is recorded as one more takeover in the
+/// shared state. The only clock it reads is the `now` it passes on.
 fn apply_event(
     state: &mut State,
     dev: &mut DeviceFeed,
@@ -162,25 +520,14 @@ fn apply_event(
     match ev_type {
         EventType::KEY => {
             let key = KeyCode::new(code);
-            if key == KeyCode::BTN_LEFT || key == KeyCode::BTN_RIGHT || key == KeyCode::BTN_MIDDLE
-            {
-                // Only the press counts; the release and any repeat do not.
-                if value == 1 {
-                    state.clicks += 1;
-                }
-                return;
-            }
-            if key == KeyCode::BTN_TOUCH {
-                match value {
-                    1 => {
-                        dev.touch_down = true;
-                        // Tap-to-click is made by libinput above the
-                        // kernel: a tap emits no BTN_LEFT at this level,
-                        // but the contact is the user taking over.
-                        state.clicks += 1;
-                    }
-                    0 => dev.touch_down = false,
-                    _ => {}
+            if matches!(
+                key,
+                KeyCode::BTN_LEFT | KeyCode::BTN_RIGHT | KeyCode::BTN_MIDDLE | KeyCode::BTN_TOUCH
+            ) {
+                // Buttons and touch are the machine's decision, not keys:
+                // they never enter the held list.
+                if dev.machine.feed(ev_type, code, value, now) == Decision::Takeover {
+                    state.takeovers += 1;
                 }
                 return;
             }
@@ -206,43 +553,13 @@ fn apply_event(
                 }
             }
         }
-        EventType::RELATIVE => {
-            // A scroll wheel is not the pointer moving.
-            if value != 0
-                && (code == RelativeAxisCode::REL_X.0 || code == RelativeAxisCode::REL_Y.0)
-            {
-                dev.moved = true;
+        EventType::RELATIVE | EventType::ABSOLUTE | EventType::SYNCHRONIZATION => {
+            let takeover = dev.machine.feed(ev_type, code, value, now) == Decision::Takeover;
+            if takeover {
+                state.takeovers += 1;
             }
-        }
-        EventType::ABSOLUTE => {
-            // A touchscreen reports the finger's position on ABS_X/ABS_Y or
-            // on the multitouch axes (some touchpads report only those):
-            // that is only a takeover while the finger is actually down
-            // (BTN_TOUCH). A device without a touch key reports a real
-            // pointer, which always counts.
-            let is_xy = code == AbsoluteAxisCode::ABS_X.0
-                || code == AbsoluteAxisCode::ABS_Y.0
-                || code == AbsoluteAxisCode::ABS_MT_POSITION_X.0
-                || code == AbsoluteAxisCode::ABS_MT_POSITION_Y.0;
-            if is_xy && (!dev.has_touch || dev.touch_down) {
-                dev.moved = true;
-            }
-        }
-        EventType::SYNCHRONIZATION
-            if code == SynchronizationCode::SYN_REPORT.0 && dev.moved =>
-        {
-            dev.moved = false;
-            push_motion(state, now);
         }
         _ => {}
-    }
-}
-
-/// Records one motion batch, pruning [`State::motions`] to [`MOTION_WINDOW`].
-fn push_motion(state: &mut State, now: Instant) {
-    state.motions.push(now);
-    if let Some(cutoff) = now.checked_sub(MOTION_WINDOW) {
-        state.motions.retain(|t| *t > cutoff);
     }
 }
 
@@ -250,6 +567,7 @@ fn push_motion(state: &mut State, now: Instant) {
 /// away; keys other readers hold stay.
 fn release_reader(state: &mut State, id: u64) {
     state.held_by.remove(&id);
+    state.readers = state.readers.saturating_sub(1);
 }
 
 /// A handle to the running readers; poll it for the user's input.
@@ -259,22 +577,24 @@ pub struct EvdevInput {
 
 impl EvdevInput {
     /// Starts the readers: one synchronous scan now, then one every
-    /// [`RESCAN`]. Returns `None` when no keyboard or pointer reader could
-    /// be started — reading `/dev/input/event*` needs the `input` group,
-    /// and [`evdev::enumerate`] only yields devices that open successfully.
-    pub fn start() -> Option<EvdevInput> {
+    /// [`RESCAN`]. The scan thread runs even when the first scan found no
+    /// device — reading `/dev/input/event*` needs the `input` group, and a
+    /// device plugged in later is picked up without a restart — so
+    /// [`EvdevInput::has_readers`] tells the caller whether any reader is
+    /// running now.
+    pub fn start() -> EvdevInput {
         let state = Arc::new(Mutex::new(State::default()));
         let paths = Arc::new(Mutex::new(HashSet::new()));
-        if scan(&state, &paths) == 0 {
-            return None;
-        }
+        let rejected = Arc::new(Mutex::new(HashMap::new()));
+        scan(&state, &paths, &rejected);
         let st = Arc::clone(&state);
         let pa = Arc::clone(&paths);
+        let re = Arc::clone(&rejected);
         if std::thread::Builder::new()
             .name("evdev-scan".into())
             .spawn(move || loop {
                 std::thread::sleep(RESCAN);
-                scan(&st, &pa);
+                scan(&st, &pa, &re);
             })
             .is_err()
         {
@@ -282,7 +602,7 @@ impl EvdevInput {
             // devices would go unnoticed.
             log::warn!("cannot spawn the evdev scan thread");
         }
-        Some(EvdevInput { state })
+        EvdevInput { state }
     }
 
     /// The keys held down on any user device right now.
@@ -290,32 +610,19 @@ impl EvdevInput {
         self.lock().keys()
     }
 
-    /// How many mouse-button presses and touch contacts the user has made
-    /// since start.
-    pub fn clicks(&self) -> u64 {
-        self.lock().clicks
+    /// Whether any reader thread is running right now. False after start
+    /// when no keyboard or pointer could be read (no `input` group, no
+    /// devices): the scan thread keeps looking, so a device that appears
+    /// later is picked up without a restart.
+    pub fn has_readers(&self) -> bool {
+        self.lock().readers > 0
     }
 
-    /// How many motion batches happened in the last `window`.
-    #[cfg(test)]
-    pub fn motions_within(&self, window: Duration) -> usize {
-        let st = self.lock();
-        let cutoff = Instant::now().checked_sub(window);
-        st.motions
-            .iter()
-            .filter(|t| cutoff.is_some_and(|c| **t > c))
-            .count()
-    }
-
-    /// How many motion batches happened after `since` and in the last
-    /// `window`.
-    pub fn motions_since(&self, since: Instant, window: Duration) -> usize {
-        let st = self.lock();
-        let cutoff = Instant::now().checked_sub(window);
-        st.motions
-            .iter()
-            .filter(|t| **t > since && cutoff.is_some_and(|c| **t > c))
-            .count()
+    /// How many takeover decisions the readers have made since start: motion
+    /// past the threshold, taps and button presses. The watcher in watch.rs
+    /// acts on the ones that arrive while it is eligible to.
+    pub fn takeovers(&self) -> u64 {
+        self.lock().takeovers
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -341,14 +648,64 @@ fn is_keyboard_or_pointer(
 /// One pass over `/dev/input`: for every keyboard or pointer device that is
 /// not being read yet, spawn a reader thread for it. Returns how many
 /// readers were spawned.
-fn scan(state: &Arc<Mutex<State>>, paths: &Arc<Mutex<HashSet<PathBuf>>>) -> usize {
+///
+/// Only paths that are neither being read nor already rejected are opened:
+/// [`evdev::enumerate`] opens every `event*` node on every pass, and
+/// reopening a suspended touchpad (i2c-hid) wakes it from runtime suspend. A
+/// node that was opened and turned out not to be the agent's own keyboard or
+/// pointer is remembered in `rejected` by its inode, so it is not reopened on
+/// every pass; a replug (a new inode) is examined again. A device that cannot
+/// be opened (no permission yet) is retried on the next pass, not cached.
+fn scan(
+    state: &Arc<Mutex<State>>,
+    paths: &Arc<Mutex<HashSet<PathBuf>>>,
+    rejected: &Arc<Mutex<HashMap<PathBuf, u64>>>,
+) -> usize {
     let mut spawned = 0;
-    for (path, dev) in evdev::enumerate() {
+    let Ok(dir) = std::fs::read_dir(INPUT_DIR) else {
+        return 0;
+    };
+    let mut present: HashSet<PathBuf> = HashSet::new();
+    for entry in dir.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("event") {
+            continue;
+        }
+        let path = entry.path();
+        present.insert(path.clone());
         if paths.lock().unwrap_or_else(|e| e.into_inner()).contains(&path) {
             continue;
         }
+        // The node's identity right now: a stat, not an open, so it does not
+        // wake a suspended device.
+        let ino = entry.metadata().map(|m| m.ino()).ok();
+        if let Some(ino) = ino
+            && rejected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&path)
+                == Some(&ino)
+        {
+            continue;
+        }
+        // Opening the device is the expensive part — and it wakes a
+        // suspended touchpad — so it happens only here, for a path that is
+        // not being read and not already rejected.
+        let dev = match Device::open(&path) {
+            Ok(dev) => dev,
+            Err(e) => {
+                log::debug!("cannot open {}: {e}", path.display());
+                continue;
+            }
+        };
         // The agent's own mouse and keyboard: never the user's.
         if dev.name() == Some(DEVICE_NAME) {
+            if let Some(ino) = ino {
+                rejected.lock().unwrap_or_else(|e| e.into_inner()).insert(path, ino);
+            }
             continue;
         }
         let keys = dev.supported_keys();
@@ -360,11 +717,15 @@ fn scan(state: &Arc<Mutex<State>>, paths: &Arc<Mutex<HashSet<PathBuf>>>) -> usiz
             .supported_relative_axes()
             .is_some_and(|ax| ax.contains(RelativeAxisCode::REL_X));
         if !is_keyboard_or_pointer(has_esc_or_a, has_rel_x, has_btn_left, has_btn_touch) {
+            if let Some(ino) = ino {
+                rejected.lock().unwrap_or_else(|e| e.into_inner()).insert(path, ino);
+            }
             continue;
         }
         // Claim the path before spawning, so the next scan does not open it
         // twice; the reader gives it back if the device errors.
         paths.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone());
+        state.lock().unwrap_or_else(|e| e.into_inner()).readers += 1;
         let id = READER_IDS.fetch_add(1, Ordering::SeqCst) + 1;
         let st = Arc::clone(state);
         let pa = Arc::clone(paths);
@@ -376,17 +737,57 @@ fn scan(state: &Arc<Mutex<State>>, paths: &Arc<Mutex<HashSet<PathBuf>>>) -> usiz
             Ok(_) => spawned += 1,
             Err(e) => {
                 // Give the path back so a later scan can try again.
+                state.lock().unwrap_or_else(|e| e.into_inner()).readers -= 1;
                 paths.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
                 log::warn!("cannot spawn the evdev reader for {}: {e}", path.display());
             }
         }
     }
+    // Forget nodes that are gone, so a path reused by a new device is
+    // examined fresh.
+    rejected
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|path, _| present.contains(path));
     spawned
 }
 
-/// Reads one device until it errors — an unplug, or the device going away —
-/// then takes its held keys out of the shared state and gives its path back
-/// (so a replug is picked up again).
+/// The reader's clock: it starts at "now" and advances by the kernel's own
+/// deltas between event timestamps, so a stalled reader or a backlog of
+/// buffered events cannot fold seconds of real time into one motion window,
+/// or stretch a long hold into a tap. A timestamp that goes backwards (a
+/// wall-clock step) advances the clock by nothing.
+struct EventClock {
+    at: Instant,
+    prev: Option<SystemTime>,
+}
+
+impl EventClock {
+    fn new() -> Self {
+        Self {
+            at: Instant::now(),
+            prev: None,
+        }
+    }
+
+    /// The stamped time of one event with kernel timestamp `ts`.
+    fn advance(&mut self, ts: SystemTime) -> Instant {
+        if let Some(prev) = self.prev {
+            // duration_since is an Err when the clock stepped backwards; a
+            // backwards step then advances the stamp by nothing.
+            if let Ok(delta) = ts.duration_since(prev) {
+                self.at += delta;
+            }
+        }
+        self.prev = Some(ts);
+        self.at
+    }
+}
+
+/// Reads one device until it really goes away — an unplug, or the device
+/// erroring — then takes its held keys out of the shared state and gives its
+/// path back (so a replug is picked up again). A read interrupted by a
+/// signal, or momentarily unable to deliver data, is retried.
 fn read_device(
     path: PathBuf,
     mut dev: Device,
@@ -394,20 +795,49 @@ fn read_device(
     state: Arc<Mutex<State>>,
     paths: Arc<Mutex<HashSet<PathBuf>>>,
 ) {
-    let has_touch = dev
-        .supported_keys()
-        .is_some_and(|ks| ks.contains(KeyCode::BTN_TOUCH));
     let mut feed = DeviceFeed {
         id,
-        has_touch,
-        ..DeviceFeed::default()
+        held: Vec::new(),
+        machine: machine_for(&dev),
     };
+    // Keys already held when the reader opens — it adopted the device
+    // mid-press — are seeded, so their releases are not lost. A contact
+    // already down counts for its motion, but its lift cannot be a tap: the
+    // press was not seen, so its duration is unknown.
+    if let Ok(keys) = dev.get_key_state() {
+        for key in keys.iter() {
+            if key == KeyCode::BTN_TOUCH {
+                feed.machine.touch_down = true;
+                continue;
+            }
+            if let Some(k) = keycode_of(key) && !feed.held.contains(&k) {
+                feed.held.push(k);
+            }
+        }
+    }
+    if !feed.held.is_empty() {
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .held_by
+            .insert(id, feed.held.clone());
+    }
     // The name is cached from when the device was opened; no input content
     // is logged.
     let name = dev.name().unwrap_or("unknown device").to_string();
+    // The machine's windows are measured on the kernel's own event times, not
+    // on when this thread happens to process them.
+    let mut clock = EventClock::new();
     loop {
         let events = match dev.fetch_events() {
             Ok(events) => events,
+            // A signal or a momentary lack of data: the device is fine, try
+            // again. Anything else — ENODEV when it is unplugged, or a real
+            // error — ends the reader; the scan thread re-adopts it within
+            // [`RESCAN`].
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
+                continue;
+            }
             Err(e) => {
                 log::info!("evdev reader stopped for {name}: {e}");
                 break;
@@ -415,14 +845,8 @@ fn read_device(
         };
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         for ev in events {
-            apply_event(
-                &mut st,
-                &mut feed,
-                ev.event_type(),
-                ev.code(),
-                ev.value(),
-                Instant::now(),
-            );
+            let now = clock.advance(ev.timestamp());
+            apply_event(&mut st, &mut feed, ev.event_type(), ev.code(), ev.value(), now);
         }
     }
     // The keys go out before the path is given back: a replacement reader
@@ -438,19 +862,49 @@ fn read_device(
 mod tests {
     use super::*;
 
-    fn key(state: &mut State, dev: &mut DeviceFeed, code: KeyCode, value: i32, now: Instant) {
-        apply_event(state, dev, EventType::KEY, code.0, value, now);
+    /// A relative machine without touch: a mouse.
+    fn mouse() -> TakeoverMachine {
+        TakeoverMachine::relative(false)
     }
 
-    fn syn(state: &mut State, dev: &mut DeviceFeed, now: Instant) {
-        apply_event(
-            state,
-            dev,
+    /// An absolute touchpad machine: 1% of a 4000-unit axis range.
+    fn touchpad() -> TakeoverMachine {
+        TakeoverMachine::absolute(40.0, 40.0, true)
+    }
+
+    fn rel(m: &mut TakeoverMachine, axis: RelativeAxisCode, value: i32, now: Instant) {
+        m.feed(EventType::RELATIVE, axis.0, value, now);
+    }
+
+    fn abs(m: &mut TakeoverMachine, axis: AbsoluteAxisCode, value: i32, now: Instant) {
+        m.feed(EventType::ABSOLUTE, axis.0, value, now);
+    }
+
+    fn key(m: &mut TakeoverMachine, code: KeyCode, value: i32, now: Instant) -> Decision {
+        m.feed(EventType::KEY, code.0, value, now)
+    }
+
+    fn syn(m: &mut TakeoverMachine, now: Instant) -> Decision {
+        m.feed(
             EventType::SYNCHRONIZATION,
             SynchronizationCode::SYN_REPORT.0,
             0,
             now,
-        );
+        )
+    }
+
+    /// A reader's bookkeeping for tests: its own id, no held keys, a relative
+    /// machine.
+    fn device(id: u64) -> DeviceFeed {
+        DeviceFeed {
+            id,
+            held: Vec::new(),
+            machine: TakeoverMachine::relative(false),
+        }
+    }
+
+    fn press(state: &mut State, dev: &mut DeviceFeed, code: KeyCode, value: i32, now: Instant) {
+        apply_event(state, dev, EventType::KEY, code.0, value, now);
     }
 
     #[test]
@@ -523,292 +977,426 @@ mod tests {
     }
 
     #[test]
-    fn relative_motion_counts_as_one_batch() {
+    fn jitter_below_the_threshold_is_not_a_takeover() {
         let now = Instant::now();
-        let mut state = State::default();
-        let mut dev = DeviceFeed::default();
-        apply_event(&mut state, &mut dev, EventType::RELATIVE, RelativeAxisCode::REL_X.0, 5, now);
-        apply_event(
-            &mut state,
-            &mut dev,
-            EventType::RELATIVE,
-            RelativeAxisCode::REL_Y.0,
-            -3,
-            now,
+        let mut m = mouse();
+        // A desk bump: three batches, but only 6 units in total.
+        for _ in 0..3 {
+            rel(&mut m, RelativeAxisCode::REL_X, 2, now);
+            assert_eq!(syn(&mut m, now), Decision::None);
+        }
+        // A single stray event, alone in the window: not enough batches.
+        let later = now + Duration::from_millis(500);
+        rel(&mut m, RelativeAxisCode::REL_Y, 100, later);
+        assert_eq!(syn(&mut m, later), Decision::None);
+    }
+
+    #[test]
+    fn three_batches_over_the_distance_fire_a_takeover() {
+        let now = Instant::now();
+        let mut m = mouse();
+        rel(&mut m, RelativeAxisCode::REL_X, 3, now);
+        assert_eq!(syn(&mut m, now), Decision::None); // 3 units, 1 batch
+        rel(&mut m, RelativeAxisCode::REL_Y, 3, now);
+        assert_eq!(syn(&mut m, now), Decision::None); // 6 units, 2 batches
+        rel(&mut m, RelativeAxisCode::REL_X, 3, now);
+        assert_eq!(syn(&mut m, now), Decision::Takeover); // 9 > 8, 3 batches
+        // The window is consumed: one more batch alone does not fire again.
+        rel(&mut m, RelativeAxisCode::REL_X, 100, now);
+        assert_eq!(syn(&mut m, now), Decision::None);
+    }
+
+    #[test]
+    fn resting_touch_without_movement_is_not_a_takeover() {
+        let t0 = Instant::now();
+        let mut m = touchpad();
+        // A palm rests on the pad: the contact is down, and the sensor
+        // jitters a unit or two per report — far below the threshold.
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        let mut x = 100;
+        for i in 0..30 {
+            let now = t0 + Duration::from_millis(i * 20);
+            x += if i % 2 == 0 { 1 } else { -1 };
+            abs(&mut m, AbsoluteAxisCode::ABS_X, x, now);
+            assert_eq!(syn(&mut m, now), Decision::None);
+        }
+        // Lifted after a second and a half: not a tap either.
+        let lift = t0 + Duration::from_millis(1500);
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 0, lift), Decision::None);
+    }
+
+    #[test]
+    fn a_touch_lifted_within_the_tap_window_is_a_takeover() {
+        let t0 = Instant::now();
+        let mut m = touchpad();
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        // A tap: down and up within 300 ms — the boundary counts.
+        assert_eq!(
+            key(&mut m, KeyCode::BTN_TOUCH, 0, t0 + Duration::from_millis(300)),
+            Decision::Takeover
         );
-        // A zero movement adds nothing to a batch that already moved.
-        apply_event(
-            &mut state,
-            &mut dev,
-            EventType::RELATIVE,
-            RelativeAxisCode::REL_X.0,
-            0,
-            now,
+        // A hold longer than the tap window, lifted: not a tap.
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        assert_eq!(
+            key(&mut m, KeyCode::BTN_TOUCH, 0, t0 + Duration::from_millis(301)),
+            Decision::None
         );
-        syn(&mut state, &mut dev, now);
-        assert_eq!(state.motions.len(), 1);
-        // The next batch without movement adds nothing.
-        syn(&mut state, &mut dev, now);
-        assert_eq!(state.motions.len(), 1);
+        // A repeat of a contact already down decides nothing.
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        // And the release of a contact already up does not.
+        let mut up = touchpad();
+        assert_eq!(key(&mut up, KeyCode::BTN_TOUCH, 0, t0), Decision::None);
+    }
+
+    #[test]
+    fn button_presses_fire_at_once() {
+        let now = Instant::now();
+        let mut m = mouse();
+        for code in [KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE] {
+            assert_eq!(key(&mut m, code, 1, now), Decision::Takeover, "{code:?}");
+            // The release and any auto-repeat do not fire.
+            assert_eq!(key(&mut m, code, 0, now), Decision::None);
+            assert_eq!(key(&mut m, code, 2, now), Decision::None);
+        }
+        // Other buttons are not the pointer's.
+        assert_eq!(key(&mut m, KeyCode::BTN_SIDE, 1, now), Decision::None);
+        // And touch is not a press: see the tap tests.
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, now), Decision::None);
+    }
+
+    #[test]
+    fn absolute_motion_is_measured_against_the_axis_threshold() {
+        let t0 = Instant::now();
+        // A touchpad reporting a 4000-unit axis: the threshold is 40 units.
+        let mut m = TakeoverMachine::absolute(40.0, 40.0, true);
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        // The first position only sets the reference.
+        abs(&mut m, AbsoluteAxisCode::ABS_X, 100, t0);
+        assert_eq!(syn(&mut m, t0), Decision::None);
+        // Three batches of 20 units each: 60/40 = 1.5 > 1.
+        for (i, x) in [120, 140, 160].into_iter().enumerate() {
+            let now = t0 + Duration::from_millis(20 + i as u64 * 20);
+            abs(&mut m, AbsoluteAxisCode::ABS_X, x, now);
+            let decision = syn(&mut m, now);
+            let expected = if i == 2 {
+                Decision::Takeover
+            } else {
+                Decision::None
+            };
+            assert_eq!(decision, expected);
+        }
+    }
+
+    #[test]
+    fn resolution_scales_the_absolute_threshold() {
+        let t0 = Instant::now();
+        // A tablet reporting 100 units per millimetre: one takeover distance
+        // is 8 mm = 800 raw units.
+        let mut m = TakeoverMachine::absolute(800.0, 800.0, true);
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        abs(&mut m, AbsoluteAxisCode::ABS_X, 0, t0);
+        // 3 mm steps: 900 units over three batches — over the 800-unit bar.
+        for (i, x) in [300, 600, 900].into_iter().enumerate() {
+            let now = t0 + Duration::from_millis(20 + i as u64 * 20);
+            abs(&mut m, AbsoluteAxisCode::ABS_X, x, now);
+            let decision = syn(&mut m, now);
+            let expected = if i == 2 {
+                Decision::Takeover
+            } else {
+                Decision::None
+            };
+            assert_eq!(decision, expected);
+        }
+    }
+
+    #[test]
+    fn axis_threshold_scales_by_resolution_or_range() {
+        // A reported resolution scales the distance: 8 physical units, i.e.
+        // 8 * resolution raw units.
+        let res = AbsInfo::new(0, 0, 20000, 0, 0, 100);
+        assert_eq!(axis_threshold(res), 800.0);
+        // No resolution: more than 1% of the axis range.
+        let range = AbsInfo::new(0, 0, 4096, 0, 0, 0);
+        assert_eq!(axis_threshold(range), 40.96);
+        // Neither resolution nor range (min == max): the axis is unusable,
+        // so it never counts as movement instead of dividing by zero.
+        let zero = AbsInfo::new(0, 7, 7, 0, 0, 0);
+        assert_eq!(axis_threshold(zero), f64::INFINITY);
+    }
+
+    #[test]
+    fn batches_outside_the_window_do_not_count() {
+        let now = Instant::now();
+        let mut m = mouse();
+        // An old batch, far outside the 150 ms window.
+        let old = now
+            .checked_sub(Duration::from_millis(500))
+            .expect("uptime is more than 500 ms");
+        rel(&mut m, RelativeAxisCode::REL_X, 100, old);
+        assert_eq!(syn(&mut m, old), Decision::None);
+        // Two fresh batches on top of it: the window holds only the fresh
+        // ones, so two batches are not yet enough.
+        for _ in 0..2 {
+            rel(&mut m, RelativeAxisCode::REL_X, 100, now);
+            assert_eq!(syn(&mut m, now), Decision::None);
+        }
+        // The third fresh batch closes it: 3 batches in the window, 300 > 8.
+        rel(&mut m, RelativeAxisCode::REL_X, 100, now);
+        assert_eq!(syn(&mut m, now), Decision::Takeover);
     }
 
     #[test]
     fn scroll_does_not_count_as_motion() {
         let now = Instant::now();
-        let mut state = State::default();
-        let mut dev = DeviceFeed::default();
-        apply_event(
-            &mut state,
-            &mut dev,
-            EventType::RELATIVE,
-            RelativeAxisCode::REL_WHEEL.0,
-            3,
-            now,
-        );
-        syn(&mut state, &mut dev, now);
-        assert_eq!(state.motions.len(), 0);
+        let mut m = mouse();
+        for _ in 0..5 {
+            rel(&mut m, RelativeAxisCode::REL_WHEEL, 3, now);
+            assert_eq!(syn(&mut m, now), Decision::None);
+        }
     }
 
     #[test]
-    fn absolute_axis_needs_the_touch_down() {
+    fn absolute_axes_need_the_touch_down() {
         let now = Instant::now();
-        // A touchscreen with the finger up: not a takeover.
-        let mut state = State::default();
-        let mut dev = DeviceFeed {
-            has_touch: true,
-            ..DeviceFeed::default()
-        };
-        apply_event(
-            &mut state,
-            &mut dev,
-            EventType::ABSOLUTE,
-            AbsoluteAxisCode::ABS_X.0,
-            100,
-            now,
+        // A touchscreen with the finger up: not motion.
+        let mut m = touchpad();
+        for x in [100, 120, 140, 160] {
+            abs(&mut m, AbsoluteAxisCode::ABS_X, x, now);
+            assert_eq!(syn(&mut m, now), Decision::None);
+        }
+        // Finger down: the same movement counts.
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, now), Decision::None);
+        abs(&mut m, AbsoluteAxisCode::ABS_X, 100, now);
+        assert_eq!(syn(&mut m, now), Decision::None); // the reference only
+        for (i, x) in [120, 140, 160].into_iter().enumerate() {
+            abs(&mut m, AbsoluteAxisCode::ABS_X, x, now);
+            let decision = syn(&mut m, now);
+            let expected = if i == 2 {
+                Decision::Takeover
+            } else {
+                Decision::None
+            };
+            assert_eq!(decision, expected);
+        }
+        // Finger up again — after the tap window, so not a tap: movement is
+        // ignored once more.
+        let later = now + Duration::from_millis(400);
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 0, later), Decision::None);
+        abs(&mut m, AbsoluteAxisCode::ABS_Y, 200, later);
+        assert_eq!(syn(&mut m, later), Decision::None);
+    }
+
+    #[test]
+    fn devices_without_a_touch_key_always_count() {
+        let now = Instant::now();
+        // A device without a touch key reports a real pointer: its absolute
+        // motion always counts.
+        let mut m = TakeoverMachine::absolute(40.0, 40.0, false);
+        abs(&mut m, AbsoluteAxisCode::ABS_X, 50, now);
+        assert_eq!(syn(&mut m, now), Decision::None);
+        for (i, x) in [70, 90, 110].into_iter().enumerate() {
+            abs(&mut m, AbsoluteAxisCode::ABS_X, x, now);
+            let decision = syn(&mut m, now);
+            let expected = if i == 2 {
+                Decision::Takeover
+            } else {
+                Decision::None
+            };
+            assert_eq!(decision, expected);
+        }
+    }
+
+    #[test]
+    fn multitouch_axes_count_like_abs_axes() {
+        let now = Instant::now();
+        // A touchpad that reports only the multitouch axes: the same rule as
+        // ABS_X/ABS_Y — only while the contact is down.
+        let mut m = TakeoverMachine::multitouch(40.0, 40.0, true);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 100, now);
+        assert_eq!(syn(&mut m, now), Decision::None);
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, now), Decision::None);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 100, now);
+        assert_eq!(syn(&mut m, now), Decision::None); // the reference only
+        for (i, x) in [120, 140, 160].into_iter().enumerate() {
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, x, now);
+            let decision = syn(&mut m, now);
+            let expected = if i == 2 {
+                Decision::Takeover
+            } else {
+                Decision::None
+            };
+            assert_eq!(decision, expected);
+        }
+    }
+
+    #[test]
+    fn slot_switches_are_not_movement() {
+        let t0 = Instant::now();
+        // A protocol-B touchpad with two contacts: a resting palm on slot 0
+        // and a loosely resting finger on slot 1. Neither moves past the
+        // threshold, so switching between the slots must not be counted as
+        // movement — the old shared reference saw the jump between the two
+        // positions as motion on every report.
+        let mut m = TakeoverMachine::multitouch(40.0, 40.0, true);
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        // Each contact establishes its own reference, far apart.
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 100, t0);
+        assert_eq!(syn(&mut m, t0), Decision::None);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 1, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 900, t0);
+        assert_eq!(syn(&mut m, t0), Decision::None);
+        // Alternating between the two contacts, holding each position: the
+        // per-slot references do not move, so nothing accumulates.
+        for i in 1..12 {
+            let now = t0 + Duration::from_millis(i * 20);
+            let slot = (i % 2) as i32;
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, slot, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, if slot == 0 { 100 } else { 900 }, now);
+            assert_eq!(syn(&mut m, now), Decision::None, "slot switch at {i}");
+        }
+        // Real movement within one slot still fires once it passes the
+        // threshold over enough batches.
+        for (i, x) in [140, 180, 220].into_iter().enumerate() {
+            let now = t0 + Duration::from_millis(400 + i as u64 * 20);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, x, now);
+            let decision = syn(&mut m, now);
+            let expected = if i == 2 {
+                Decision::Takeover
+            } else {
+                Decision::None
+            };
+            assert_eq!(decision, expected, "slot movement at {i}");
+        }
+    }
+
+    #[test]
+    fn a_seeded_contact_whose_press_was_buffered_can_still_be_a_tap() {
+        // The reader adopted the device mid-press: get_key_state() seeded the
+        // contact down without a start time, and the press event was still
+        // buffered. When it arrives it arms the tap timer, so a quick lift is
+        // a tap.
+        let t0 = Instant::now();
+        let mut m = TakeoverMachine::relative(false);
+        m.touch_down = true; // as seeded from get_key_state()
+        assert_eq!(m.touch_down_at, None);
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        assert_eq!(m.touch_down_at, Some(t0));
+        assert_eq!(
+            key(&mut m, KeyCode::BTN_TOUCH, 0, t0 + Duration::from_millis(200)),
+            Decision::Takeover
         );
-        syn(&mut state, &mut dev, now);
-        assert_eq!(state.motions.len(), 0);
-        // Finger down: it counts.
-        key(&mut state, &mut dev, KeyCode::BTN_TOUCH, 1, now);
-        apply_event(
-            &mut state,
-            &mut dev,
-            EventType::ABSOLUTE,
-            AbsoluteAxisCode::ABS_X.0,
-            120,
-            now,
-        );
-        syn(&mut state, &mut dev, now);
-        assert_eq!(state.motions.len(), 1);
-        // Finger up again: nothing.
-        key(&mut state, &mut dev, KeyCode::BTN_TOUCH, 0, now);
-        apply_event(
-            &mut state,
-            &mut dev,
-            EventType::ABSOLUTE,
-            AbsoluteAxisCode::ABS_Y.0,
-            200,
-            now,
-        );
-        syn(&mut state, &mut dev, now);
-        assert_eq!(state.motions.len(), 1);
-        // A device without a touch key reports a real pointer: always counts.
-        let mut plain = State::default();
-        let mut plain_dev = DeviceFeed::default();
-        apply_event(
-            &mut plain,
-            &mut plain_dev,
-            EventType::ABSOLUTE,
-            AbsoluteAxisCode::ABS_X.0,
-            50,
-            now,
-        );
-        syn(&mut plain, &mut plain_dev, now);
-        assert_eq!(plain.motions.len(), 1);
+    }
+
+    #[test]
+    fn a_pre_held_contact_with_no_press_event_is_not_a_tap() {
+        // The contact was genuinely held before the reader opened and emits
+        // no press event, so its lift must not be a tap however quick.
+        let t0 = Instant::now();
+        let mut m = TakeoverMachine::relative(false);
+        m.touch_down = true;
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 0, t0 + Duration::from_millis(50)), Decision::None);
+    }
+
+    #[test]
+    fn a_zero_range_axis_never_triggers_a_takeover() {
+        let now = Instant::now();
+        // min == max and no resolution: an unusable axis. A large apparent
+        // change must contribute nothing, not +inf.
+        let mut m = TakeoverMachine::absolute(f64::INFINITY, f64::INFINITY, false);
+        for (i, x) in [0, 1000, 2000, 3000, 4000].into_iter().enumerate() {
+            let now = now + Duration::from_millis(i as u64 * 20);
+            abs(&mut m, AbsoluteAxisCode::ABS_X, x, now);
+            assert_eq!(syn(&mut m, now), Decision::None);
+        }
+    }
+
+    #[test]
+    fn event_clock_advances_by_kernel_time_not_processing_time() {
+        let mut clock = EventClock::new();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        // The first event anchors the clock.
+        let t0 = clock.advance(base);
+        // 200 ms of kernel time later.
+        let t1 = clock.advance(base + Duration::from_millis(200));
+        assert_eq!(t1.duration_since(t0), Duration::from_millis(200));
+        // One more second of kernel time: the stamp advances by the kernel's
+        // delta, not by how much wall time the reader spent processing.
+        let t2 = clock.advance(base + Duration::from_millis(1200));
+        assert_eq!(t2.duration_since(t1), Duration::from_secs(1));
+        // A timestamp that goes backwards (a wall-clock step) does not move it.
+        let t3 = clock.advance(base + Duration::from_millis(1100));
+        assert_eq!(t3, t2);
     }
 
     #[test]
     fn keys_track_press_and_release() {
         let now = Instant::now();
         let mut state = State::default();
-        let mut dev = DeviceFeed::default();
-        key(&mut state, &mut dev, KeyCode::KEY_A, 1, now);
+        let mut dev = device(1);
+        press(&mut state, &mut dev, KeyCode::KEY_A, 1, now);
         assert_eq!(state.keys(), vec![Keycode::A]);
         assert_eq!(dev.held, vec![Keycode::A]);
         // Auto-repeat changes nothing.
-        key(&mut state, &mut dev, KeyCode::KEY_A, 2, now);
+        press(&mut state, &mut dev, KeyCode::KEY_A, 2, now);
         assert_eq!(state.keys(), vec![Keycode::A]);
-        key(&mut state, &mut dev, KeyCode::KEY_A, 0, now);
+        press(&mut state, &mut dev, KeyCode::KEY_A, 0, now);
         assert!(state.keys().is_empty());
         assert!(dev.held.is_empty());
         // Keys watch.rs does not know never enter the list.
-        key(&mut state, &mut dev, KeyCode::KEY_VOLUMEUP, 1, now);
+        press(&mut state, &mut dev, KeyCode::KEY_VOLUMEUP, 1, now);
         assert!(state.keys().is_empty());
         // The same key from two devices is listed once.
-        let mut other = DeviceFeed::default();
-        key(&mut state, &mut dev, KeyCode::KEY_B, 1, now);
-        key(&mut state, &mut other, KeyCode::KEY_B, 1, now);
+        let mut other = device(2);
+        press(&mut state, &mut dev, KeyCode::KEY_B, 1, now);
+        press(&mut state, &mut other, KeyCode::KEY_B, 1, now);
         assert_eq!(state.keys(), vec![Keycode::B]);
-    }
-
-    #[test]
-    fn clicks_count_presses_only() {
-        let now = Instant::now();
-        let mut state = State::default();
-        let mut dev = DeviceFeed::default();
-        key(&mut state, &mut dev, KeyCode::BTN_LEFT, 1, now);
-        key(&mut state, &mut dev, KeyCode::BTN_RIGHT, 1, now);
-        key(&mut state, &mut dev, KeyCode::BTN_MIDDLE, 1, now);
-        assert_eq!(state.clicks, 3);
-        key(&mut state, &mut dev, KeyCode::BTN_LEFT, 0, now);
-        key(&mut state, &mut dev, KeyCode::BTN_LEFT, 2, now);
-        assert_eq!(state.clicks, 3);
-        // Buttons are not keys.
-        assert!(state.keys().is_empty());
-    }
-
-    #[test]
-    fn motions_are_pruned_to_the_window() {
-        let now = Instant::now();
-        let old = now
-            .checked_sub(Duration::from_secs(2))
-            .expect("uptime is more than 2 s");
-        let mut state = State {
-            motions: vec![old],
-            ..State::default()
-        };
-        let mut dev = DeviceFeed::default();
-        apply_event(
-            &mut state,
-            &mut dev,
-            EventType::RELATIVE,
-            RelativeAxisCode::REL_X.0,
-            1,
-            now,
-        );
-        syn(&mut state, &mut dev, now);
-        assert_eq!(state.motions.len(), 1);
-    }
-
-    #[test]
-    fn accessors_read_the_shared_state() {
-        let now = Instant::now();
-        let old = now
-            .checked_sub(Duration::from_secs(2))
-            .expect("uptime is more than 2 s");
-        let input = EvdevInput {
-            state: Arc::new(Mutex::new(State {
-                held_by: HashMap::from([(0, vec![Keycode::Space])]),
-                clicks: 7,
-                motions: vec![now, old],
-            })),
-        };
-        assert_eq!(input.keys(), vec![Keycode::Space]);
-        assert_eq!(input.clicks(), 7);
-        assert_eq!(input.motions_within(Duration::from_secs(1)), 1);
-        assert_eq!(input.motions_within(Duration::from_secs(3)), 2);
-    }
-
-    #[test]
-    fn motions_since_filters_by_both_bounds() {
-        let now = Instant::now();
-        let old = now
-            .checked_sub(Duration::from_secs(2))
-            .expect("uptime is more than 2 s");
-        let mid = now
-            .checked_sub(Duration::from_millis(100))
-            .expect("uptime is more than 2 s");
-        let input = EvdevInput {
-            state: Arc::new(Mutex::new(State {
-                held_by: HashMap::new(),
-                clicks: 0,
-                motions: vec![old, mid, now],
-            })),
-        };
-        // Only batches newer than both `since` and the window count.
-        assert_eq!(input.motions_since(old, Duration::from_millis(500)), 2);
-        assert_eq!(input.motions_since(mid, Duration::from_millis(500)), 1);
-    }
-
-    #[test]
-    fn multitouch_axes_and_taps_count() {
-        let now = Instant::now();
-        // Some touchpads report only the multitouch axes: the same rule as
-        // ABS_X/ABS_Y — only while the contact is down.
-        let mut state = State::default();
-        let mut dev = DeviceFeed {
-            has_touch: true,
-            ..DeviceFeed::default()
-        };
-        apply_event(
-            &mut state,
-            &mut dev,
-            EventType::ABSOLUTE,
-            AbsoluteAxisCode::ABS_MT_POSITION_X.0,
-            100,
-            now,
-        );
-        syn(&mut state, &mut dev, now);
-        assert_eq!(state.motions.len(), 0);
-        // The contact itself is a click (a tap emits no BTN_LEFT at this
-        // level), and with the finger down the axes count.
-        apply_event(&mut state, &mut dev, EventType::KEY, KeyCode::BTN_TOUCH.0, 1, now);
-        assert_eq!(state.clicks, 1);
-        apply_event(
-            &mut state,
-            &mut dev,
-            EventType::ABSOLUTE,
-            AbsoluteAxisCode::ABS_MT_POSITION_Y.0,
-            200,
-            now,
-        );
-        syn(&mut state, &mut dev, now);
-        assert_eq!(state.motions.len(), 1);
-        // Lifting the finger: nothing more, and the repeat of a contact is
-        // not another click.
-        apply_event(&mut state, &mut dev, EventType::KEY, KeyCode::BTN_TOUCH.0, 0, now);
-        apply_event(&mut state, &mut dev, EventType::KEY, KeyCode::BTN_TOUCH.0, 2, now);
-        apply_event(
-            &mut state,
-            &mut dev,
-            EventType::ABSOLUTE,
-            AbsoluteAxisCode::ABS_MT_POSITION_X.0,
-            150,
-            now,
-        );
-        syn(&mut state, &mut dev, now);
-        assert_eq!(state.motions.len(), 1);
-        assert_eq!(state.clicks, 1);
     }
 
     #[test]
     fn held_keys_are_per_reader() {
         let now = Instant::now();
         let mut state = State::default();
-        let mut d1 = DeviceFeed {
-            id: 1,
-            ..DeviceFeed::default()
-        };
-        let mut d2 = DeviceFeed {
-            id: 2,
-            ..DeviceFeed::default()
-        };
+        let mut d1 = device(1);
+        let mut d2 = device(2);
         // The same key down on two keyboards: listed once.
-        key(&mut state, &mut d1, KeyCode::KEY_LEFTSHIFT, 1, now);
-        key(&mut state, &mut d2, KeyCode::KEY_LEFTSHIFT, 1, now);
+        press(&mut state, &mut d1, KeyCode::KEY_LEFTSHIFT, 1, now);
+        press(&mut state, &mut d2, KeyCode::KEY_LEFTSHIFT, 1, now);
         assert_eq!(state.keys(), vec![Keycode::LShift]);
         // Releasing on one keeps it while the other still holds it.
-        key(&mut state, &mut d1, KeyCode::KEY_LEFTSHIFT, 0, now);
+        press(&mut state, &mut d1, KeyCode::KEY_LEFTSHIFT, 0, now);
         assert_eq!(state.keys(), vec![Keycode::LShift]);
-        key(&mut state, &mut d2, KeyCode::KEY_LEFTSHIFT, 0, now);
+        press(&mut state, &mut d2, KeyCode::KEY_LEFTSHIFT, 0, now);
         assert!(state.keys().is_empty());
         // An unplug takes only that reader's entry out.
-        key(&mut state, &mut d1, KeyCode::KEY_A, 1, now);
-        key(&mut state, &mut d2, KeyCode::KEY_A, 1, now);
+        press(&mut state, &mut d1, KeyCode::KEY_A, 1, now);
+        press(&mut state, &mut d2, KeyCode::KEY_A, 1, now);
         release_reader(&mut state, d1.id);
         assert_eq!(state.keys(), vec![Keycode::A]);
         release_reader(&mut state, d2.id);
         assert!(state.keys().is_empty());
+    }
+
+    #[test]
+    fn accessors_read_the_shared_state() {
+        let input = EvdevInput {
+            state: Arc::new(Mutex::new(State {
+                held_by: HashMap::from([(0, vec![Keycode::Space])]),
+                takeovers: 3,
+                readers: 2,
+            })),
+        };
+        assert_eq!(input.keys(), vec![Keycode::Space]);
+        assert_eq!(input.takeovers(), 3);
+        assert!(input.has_readers());
+        let idle = EvdevInput {
+            state: Arc::new(Mutex::new(State::default())),
+        };
+        assert!(idle.keys().is_empty());
+        assert_eq!(idle.takeovers(), 0);
+        assert!(!idle.has_readers());
     }
 
     #[test]
@@ -858,7 +1446,8 @@ mod tests {
             .expect("cannot create the agent's uinput device");
 
         // 3. Start the reader; let its threads block on their devices.
-        let input = EvdevInput::start().expect("no input devices readable");
+        let input = EvdevInput::start();
+        assert!(input.has_readers(), "no input devices readable");
         std::thread::sleep(Duration::from_millis(300));
 
         // 4. The agent's own motion must not count.
@@ -867,10 +1456,11 @@ mod tests {
             agent.move_to(x, y).expect("agent move failed");
             std::thread::sleep(Duration::from_millis(20));
         }
-        let agent_motions = input.motions_within(Duration::from_millis(500));
-        eprintln!("agent motions within 500 ms: {agent_motions}");
+        let agent_takeovers = input.takeovers();
+        eprintln!("agent takeovers: {agent_takeovers}");
 
-        // 5. Let the window empty, then the user's motion must count.
+        // 5. Let the window empty, then the user's motion must count: five
+        //    batches of 2 units each are 10 > 8 units over 3+ batches.
         std::thread::sleep(Duration::from_millis(600));
         for i in 0..5 {
             let dx = if i % 2 == 0 { 2 } else { -2 };
@@ -884,15 +1474,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         std::thread::sleep(Duration::from_millis(50));
-        let user_motions = input.motions_within(Duration::from_millis(500));
-        eprintln!("user motions within 500 ms: {user_motions}");
+        let user_takeovers = input.takeovers();
+        eprintln!("user takeovers: {user_takeovers}");
 
         // 6. No clicks, keys or scrolls in this test: they would reach
         //    whatever window has focus.
-        assert_eq!(agent_motions, 0, "the agent's own device must not count");
+        assert_eq!(agent_takeovers, 0, "the agent's own device must not count");
         assert!(
-            user_motions >= 5,
-            "the user's motion must count: {user_motions}"
+            user_takeovers >= 1,
+            "the user's motion must count: {user_takeovers}"
         );
     }
 }
