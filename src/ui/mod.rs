@@ -89,6 +89,14 @@ pub fn run(
 }
 
 pub fn primary_screen_size() -> Vec2 {
+    // xcap's monitor size is wrong on Hyprland; use the monitor input and
+    // capture aim at, in logical points.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty())
+        && let Some((w, h)) = crate::control::linux::target_size()
+    {
+        return vec2(w as f32, h as f32);
+    }
     if let Ok(ms) = xcap::Monitor::all() {
         let m = ms
             .iter()

@@ -1041,6 +1041,16 @@ pub fn target_output() -> Option<String> {
     Some(name)
 }
 
+/// The logical width and height of the monitor [`target_output`] names, from
+/// a `hyprctl monitors -j` read; `None` if the target, the read, or the parse
+/// fails.
+pub fn target_size() -> Option<(f64, f64)> {
+    let name = target_output()?;
+    let json = hyprctl(&["monitors", "-j"])?;
+    let (_, target, _) = parse_hyprctl_monitors(&json, Some(&name)).ok()?;
+    Some((target.w, target.h))
+}
+
 /// The name of every monitor `hyprctl monitors -j` reports (test-only).
 #[cfg(test)]
 fn hypr_monitor_names() -> Vec<String> {
