@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 #[derive(Clone)]
 pub struct Frame {
     pub jpeg: Arc<Vec<u8>>,
@@ -410,6 +413,15 @@ impl LiveFeed {
 
     /// Fallback: grab frames in a loop.
     fn poll_session(&self) {
+        // On Hyprland the frames come from `grab_main` (a `grim` grab of the
+        // input backend's target monitor): xcap's portal capture takes
+        // seconds per frame there and crops wrong. There is no xcap monitor
+        // to watch, so no `main_display_moved` check: the target monitor is
+        // followed by name inside `grab_main`.
+        #[cfg(target_os = "linux")]
+        if linux::hyprland() {
+            return self.poll_linux();
+        }
         let monitor = match Self::primary_monitor() {
             Ok(m) => m,
             Err(e) => {
@@ -436,6 +448,31 @@ impl LiveFeed {
                     self.shared.notice(format!(
                         "Screen capture failed: {e}. Grant Screen Recording permission."
                     ));
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+            let fps = self.shared.config.read().capture.fps.max(1);
+            let period = Duration::from_millis(1000 / fps as u64);
+            if let Some(rest) = period.checked_sub(t.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        }
+    }
+
+    /// The Linux Wayland polling loop: same loop and fps pacing as
+    /// [`LiveFeed::poll_session`], but the frames come from [`grab_main`]
+    /// (`grim` on the input backend's target monitor). There is no xcap
+    /// monitor, so no `main_display_moved` check: the target monitor is
+    /// followed by name inside `grab_main`.
+    #[cfg(target_os = "linux")]
+    fn poll_linux(&self) {
+        NO_DISPLAY.store(false, Ordering::SeqCst);
+        while self.wanted() {
+            let t = Instant::now();
+            match grab_main() {
+                Ok(img) => self.ingest(img),
+                Err(e) => {
+                    self.shared.notice(format!("Screen capture failed: {e}"));
                     std::thread::sleep(Duration::from_secs(1));
                 }
             }
@@ -523,6 +560,22 @@ impl LiveFeed {
             b.recent.pop_front();
         }
     }
+}
+
+/// The main display as one frame. On Hyprland, `grim` grabs the input
+/// backend's target monitor and there is no xcap fallback: the portal capture
+/// takes seconds per frame there and returns a wrongly cropped, offset image.
+/// Everywhere else, xcap's primary monitor.
+pub fn grab_main() -> anyhow::Result<RgbaImage> {
+    #[cfg(target_os = "linux")]
+    if linux::hyprland() {
+        let Some(name) = crate::control::linux::target_output() else {
+            anyhow::bail!("cannot read Hyprland's monitor layout (hyprctl monitors failed)");
+        };
+        return linux::grab(&name);
+    }
+    let monitor = LiveFeed::primary_monitor()?;
+    Ok(monitor.capture_image()?)
 }
 
 /// Scale to `max_width`, JPEG-encode and fingerprint one frame.
