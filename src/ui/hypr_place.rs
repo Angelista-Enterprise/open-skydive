@@ -68,6 +68,53 @@ pub fn move_bar(x: f32, y: f32) {
     let _ = tx.send((x, y));
 }
 
+/// Whether Hyprland's active window belongs to this process.
+///
+/// `activewindow_json` is the output of `hyprctl activewindow -j`; Hyprland
+/// prints `{}` when nothing is focused. Any parse error means false.
+fn ours_has_focus(activewindow_json: &str, our_pid: u32) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(activewindow_json) else {
+        return false;
+    };
+    v.get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|pid| pid == u64::from(our_pid))
+}
+
+/// Give keyboard focus back to the window the bar stole, then run `then`.
+///
+/// On Hyprland with `follow_mouse = 1`, clicking the bar focuses it, so the
+/// agent's next keys would land here instead of the app it is working in.
+/// Runs `hyprctl activewindow -j` and, only when this process owns the active
+/// window, `hyprctl dispatch focuscurrentorlast` (Hyprland's dispatcher for
+/// the previously focused window) on a background thread, so the UI thread is
+/// never blocked; `then` runs on that thread once focus is back — on every
+/// path, including errors and "not ours". When `HYPRLAND_INSTANCE_SIGNATURE`
+/// is unset or empty (not a Hyprland session) `then` runs directly on the
+/// caller's thread. Every error is ignored.
+pub fn give_focus_back(then: impl FnOnce() + Send + 'static) {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none_or(|v| v.is_empty()) {
+        then();
+        return;
+    }
+    std::thread::spawn(move || {
+        let active = std::process::Command::new("hyprctl")
+            .args(["activewindow", "-j"])
+            .stderr(std::process::Stdio::null())
+            .output();
+        if let Ok(active) = active
+            && ours_has_focus(&String::from_utf8_lossy(&active.stdout), std::process::id())
+        {
+            let _ = std::process::Command::new("hyprctl")
+                .args(["dispatch", "focuscurrentorlast"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        then();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,5 +129,13 @@ mod tests {
                 "exact 3728 1245,title:^(Open Skydive Bar)$",
             ]
         );
+    }
+
+    #[test]
+    fn ours_has_focus_matches_only_our_pid() {
+        assert!(ours_has_focus(r#"{"pid": 4242, "class": "open-skydive"}"#, 4242));
+        assert!(!ours_has_focus(r#"{"pid": 4242, "class": "open-skydive"}"#, 999));
+        assert!(!ours_has_focus("{}", 4242));
+        assert!(!ours_has_focus("not json", 4242));
     }
 }
