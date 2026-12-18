@@ -4,15 +4,17 @@
 
 <br>
 
-**An open-source skydive works from anywhere using tailscale and control, real-time computer-use agent for macOS, even when the lid is close! written in Rust.**<br>
+**An open-source, real-time computer-use agent for macOS (Linux experimental), written in Rust. Run it from anywhere over Tailscale, even with the lid closed.**<br>
 Talk or type. It sees your screen, clicks, types and talks back, and you can run it from your phone.
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS%2012.3%2B-lightgrey.svg)](#permissions)
+[![Linux: experimental](https://img.shields.io/badge/Linux-experimental%20(Hyprland)-yellow.svg)](docs/linux.md)
+[![Website](https://img.shields.io/badge/website-rikinshah787.github.io%2Fopen--skydive-0a2463.svg)](https://rikinshah787.github.io/open-skydive/)
 [![MCP](https://img.shields.io/badge/MCP-client%20%26%20server-8A2BE2.svg)](#skills-and-mcp)
 
-[Website](https://rikinshah787.github.io/open-skydive/) · [Quick start](#quick-start) · [Phone](#new-your-mac-on-your-phone) · [Decision model](#recommended-the-decision-model-jev) · [Live calls](#live-calls) · [Models](#choose-a-model) · [Benchmarks](#benchmarks) · [Architecture](#under-the-hood) · [Docs](#documentation)
+[Website](https://rikinshah787.github.io/open-skydive/) · [Quick start](#quick-start) · [Phone](#new-your-mac-on-your-phone) · [Linux](docs/linux.md) · [Decision model](#recommended-the-decision-model-jev) · [Live calls](#live-calls) · [Models](#choose-a-model) · [Benchmarks](#benchmarks) · [Architecture](#under-the-hood) · [Docs](#documentation)
 
 </div>
 
@@ -42,7 +44,7 @@ Turn it on in **Settings → Decision model (Jev)**: tick the box, paste the key
 
 ## Quick start
 
-You need macOS 12.3 or later and Rust 1.85 or later ([rustup.rs](https://rustup.rs)).
+You need macOS 12.3 or later and Rust 1.85 or later ([rustup.rs](https://rustup.rs)). On Linux, follow [docs/linux.md](docs/linux.md) for the extra setup.
 
 **See it first.** The demo needs no model and no API key:
 
@@ -501,17 +503,18 @@ cargo run --release -- --bench-reflex --seconds 30    # the reflex engine plays 
 | [Everything it does](docs/features.md) | Instant commands, guide mode, Telegram, the MCP server, private mode, link and key safety |
 | [Benchmarks](docs/benchmarks.md) | Every measurement, what didn't help, and the commands to reproduce them |
 | [MCP server](docs/mcp-server.md) | Letting Claude Code, Cursor and other agents drive Open Skydive |
+| [Linux (experimental)](docs/linux.md) | Hyprland setup, device access, the overlay window rule, what works and what is missing |
 
 ## Limitations
 
-- Built and tested on macOS only; Linux and Windows are untested.
+- Built and tested on macOS. Linux is experimental: on Hyprland (Wayland) it clicks, types, captures and notices takeover, but checked clicks, private mode, reflexes and other desktops are not there yet ([details](docs/linux.md)). Windows is untested.
 - Live mode is experimental and needs a realtime API key. Gemini Live is tested against the live service; OpenAI Realtime only against its documented message format. There is no acoustic echo cancellation yet, so on laptop speakers interrupting can take a moment; headphones make it instant.
 - Reflexes detect coloured targets; they are not general vision.
 - Results depend heavily on the model: small local models handle simple tasks, while larger models are far more reliable.
 
 ## Contributing
 
-Issues and pull requests are welcome, especially Linux and Windows support, acoustic echo cancellation for live mode, new skills, and benchmark results from other machines. Run `cargo test` and `cargo clippy --all-targets` before sending a change.
+Issues and pull requests are welcome, especially Windows support, more Linux desktops (see [docs/linux.md](docs/linux.md)), acoustic echo cancellation for live mode, new skills, and benchmark results from other machines. Run `cargo test` and `cargo clippy --all-targets` before sending a change.
 
 If Open Skydive is useful to you, a ⭐ helps other people find it.
 
