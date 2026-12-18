@@ -2,6 +2,8 @@
 
 Linux support is new and has been tested on **Hyprland 0.53.3** (Wayland), on Ubuntu, with two 4K monitors at fractional scales. Other Wayland compositors and X11 build and start, but input mapping, capture and the overlay are wired up for Hyprland only. The plan and progress are tracked in [#46](https://github.com/Rikinshah787/open-skydive/issues/46).
 
+Linux support was contributed by **[Satish Ramteare (@sramteare)](https://github.com/sramteare)**.
+
 ## What works on Hyprland
 
 | Area | How it works |

@@ -518,6 +518,12 @@ Issues and pull requests are welcome, especially Windows support, more Linux des
 
 If Open Skydive is useful to you, a ⭐ helps other people find it.
 
+### Contributors
+
+- **[Satish Ramteare (@sramteare)](https://github.com/sramteare)**: Linux support ([#91–#97](https://github.com/Rikinshah787/open-skydive/pulls?q=is%3Apr+author%3Asramteare)): the uinput mouse and keyboard for Wayland, takeover, Esc Esc and the hotkey through evdev, screen capture with grim on Hyprland, sizing the overlay to the monitor, keeping the app's own windows out of captures, launching apps by their desktop entry, and the `linux` skill.
+
+Thank you! Every merged pull request gets a line here.
+
 ```sh
 cargo test                              # unit, protocol and streaming tests
 cargo clippy --all-targets
