@@ -593,10 +593,11 @@ pub fn grab_main() -> anyhow::Result<RgbaImage> {
         // at most every 500 ms and returns the rects with the target
         // monitor's logical rect (see `linux::own_windows`).
         let (mut rects, monitor) = linux::own_windows(&name);
-        // The grab is at the monitor's logical size, so one image pixel is
-        // one logical point and the rects need no scaling; if the image
-        // differs from the logical size by more than a pixel, scale the
-        // rects by the image-to-monitor ratios instead.
+        // The rects are in logical points; the grab is at the monitor's
+        // physical size (grim runs without -s), so on a scaled monitor the
+        // image is larger than the logical rect and this scaling is the
+        // normal path. A scale-1 monitor's image matches the logical size
+        // (within a pixel), and the rects pass through unchanged.
         let dw = img.width() as i64 - monitor.w.round() as i64;
         let dh = img.height() as i64 - monitor.h.round() as i64;
         if (dw.abs() > 1 || dh.abs() > 1) && monitor.w > 0.0 && monitor.h > 0.0 {

@@ -384,6 +384,37 @@ fn monitors_json() -> Option<String> {
     }
 }
 
+/// The `fullscreen` field of a client. Hyprland 0.42 and newer report a
+/// mode: 0 none, 1 maximized, 2 fullscreen, 3 both; older ones report a
+/// bool, where `true` means fullscreen.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Fullscreen {
+    /// Hyprland before 0.42: a bool.
+    Bool(bool),
+    /// Hyprland 0.42 and newer: the mode.
+    Mode(i64),
+}
+
+impl Default for Fullscreen {
+    fn default() -> Self {
+        Self::Mode(0)
+    }
+}
+
+impl Fullscreen {
+    /// The fullscreen mode: 0 none, 1 maximized, 2 fullscreen, 3 both.
+    /// The old bool form maps onto it: `true` is fullscreen (2), `false`
+    /// is none (0).
+    fn mode(&self) -> i64 {
+        match self {
+            Self::Bool(true) => 2,
+            Self::Bool(false) => 0,
+            Self::Mode(mode) => *mode,
+        }
+    }
+}
+
 /// One entry of `hyprctl clients -j`, as far as the blanking cares: which
 /// process owns it (Hyprland can report -1 or 0), its title, its place and
 /// size in global logical points, whether it is mapped, shown, pinned or
@@ -408,9 +439,10 @@ struct Client {
     /// visible whatever workspace they belong to.
     #[serde(default)]
     pinned: bool,
-    /// A number, not a bool: non-zero means fullscreen.
+    /// The fullscreen mode (see [`Fullscreen`]); a Hyprland older than
+    /// 0.42 reports a bool instead. Missing means none.
     #[serde(default)]
-    fullscreen: i64,
+    fullscreen: Fullscreen,
     workspace: Workspace,
 }
 
@@ -431,9 +463,11 @@ struct Workspace {
 /// they intersect `monitor`.
 ///
 /// Exception: when no special workspace is open and another process has a
-/// fullscreen window on the active workspace, only our pinned windows count:
-/// the fullscreen app is drawn over our unpinned windows, so blanking them
-/// would paint grey over the visible app.
+/// fullscreen window (fullscreen mode 2 or 3; a maximized window, mode 1,
+/// does not count — floating windows such as our bar still draw over it)
+/// on the active workspace, only our pinned windows count: the fullscreen
+/// app is drawn over our unpinned windows, so blanking them would paint
+/// grey over the visible app.
 ///
 /// `at`/`size` are global logical points; the rect is `at` minus the
 /// monitor's top-left, clipped to the monitor (the start floored, the end
@@ -453,13 +487,17 @@ fn own_window_rects(
         .into_iter()
         .filter_map(|v| serde_json::from_value(v).ok())
         .collect();
-    // Another process's fullscreen window on the active workspace is drawn
-    // over our unpinned windows (see above); an open special workspace is
-    // drawn over everything, so then the exception does not apply.
+    // Another process's fullscreen window (mode 2 or 3; a maximized
+    // window, mode 1, does not draw over floating windows such as our
+    // bar) on the active workspace is drawn over our unpinned windows
+    // (see above); an open special workspace is drawn over everything, so
+    // then the exception does not apply.
     let covered = special_workspace_id == 0
-        && clients
-            .iter()
-            .any(|c| c.pid != pid && c.workspace.id == active_workspace_id && c.fullscreen != 0);
+        && clients.iter().any(|c| {
+            c.pid != pid
+                && c.workspace.id == active_workspace_id
+                && (c.fullscreen.mode() & 2) != 0
+        });
     let mut out = Vec::new();
     for c in clients {
         if c.pid != pid || !c.mapped || c.hidden || c.title == OVERLAY_TITLE {
@@ -528,8 +566,11 @@ const NO_MONITOR: Rect = Rect {
 /// for, and when the last read was attempted.
 struct OwnWindowCache {
     /// The target name, the monitor rect the rects are relative to, the
-    /// active workspace id and the open special workspace id (0 when none):
-    /// a change in any of them means a refresh.
+    /// active workspace id and the open special workspace id (0 when
+    /// none). Only the target name is ever compared, to serve the cached
+    /// rects while it still matches the target; the monitor rect and the
+    /// workspace ids are recorded, not checked — a refresh happens only
+    /// when [`OWN_WINDOW_REFRESH`] has passed.
     key: (String, Rect, i64, i64),
     /// The last read attempt, success or failure.
     last_attempt: Option<Instant>,
@@ -571,13 +612,15 @@ fn workspaces(monitors_json: &str, name: &str) -> Option<(i64, i64)> {
 /// windows have another pid and are not blanked.
 ///
 /// Reads `hyprctl monitors -j` and `hyprctl clients -j` — two processes per
-/// refresh — at most every [`OWN_WINDOW_REFRESH`]. The cache holds the rects
-/// with the target monitor's rect, its active workspace id and its open
-/// special workspace id; a change in any of them means a refresh. No read
-/// starts within [`OWN_WINDOW_REFRESH`] of the last attempt, success or
-/// failure; on failure the last good rects are kept while the target name
-/// still matches, else none are returned: the frame then simply still shows
-/// our windows, as it does without this.
+/// refresh. No read starts within [`OWN_WINDOW_REFRESH`] of the last
+/// attempt, success or failure, and that timer is the only trigger for a
+/// refresh: the cached rects are served while the target name still
+/// matches, however the monitor or the workspaces have changed since. The
+/// cache holds the rects with the target monitor's rect (returned with
+/// them), its active workspace id and its open special workspace id
+/// (recorded, not compared). On failure the last good rects are kept while
+/// the target name still matches, else none are returned: the frame then
+/// simply still shows our windows, as it does without this.
 pub fn own_windows(target: &str) -> (Vec<(u32, u32, u32, u32)>, Rect) {
     {
         let cache = OWN_WINDOWS.lock();
@@ -751,7 +794,7 @@ mod tests {
         let json = r#"[
           {"pid":4242,"title":"Open Skydive Bar","at":[2600,40],"size":[800,60],"mapped":true,"workspace":{"id":2}},
           {"pid":4242,"title":"Open Skydive Bar","at":[3000,900],"size":[400,300],"mapped":true,"pinned":true,"workspace":{"id":7}},
-          {"pid":999,"title":"Firefox","at":[2560,0],"size":[2880,1620],"mapped":true,"fullscreen":1,"workspace":{"id":2}}
+          {"pid":999,"title":"Firefox","at":[2560,0],"size":[2880,1620],"mapped":true,"fullscreen":2,"workspace":{"id":2}}
         ]"#;
         // No special workspace open and another app fullscreen on the active
         // workspace: only our pinned window is blanked, the fullscreen app
@@ -765,6 +808,69 @@ mod tests {
         assert_eq!(
             own_window_rects(json, 4242, sample_monitor(), 2, 5),
             vec![(40, 40, 800, 60), (440, 900, 400, 300)]
+        );
+    }
+
+    #[test]
+    fn own_window_rects_only_fullscreen_modes_cover() {
+        // Hyprland 0.42+ reports `fullscreen` as a mode: 0 none, 1
+        // maximized, 2 fullscreen, 3 both. Only modes 2 and 3 draw over
+        // our unpinned windows; a maximized (1) window still lets floating
+        // windows such as our bar show over it.
+        let json = |mode: &str| {
+            format!(
+                r#"[
+                  {{"pid":4242,"title":"Open Skydive Bar","at":[2600,40],"size":[800,60],"mapped":true,"workspace":{{"id":2}}}},
+                  {{"pid":4242,"title":"Open Skydive Bar","at":[3000,900],"size":[400,300],"mapped":true,"pinned":true,"workspace":{{"id":7}}}},
+                  {{"pid":999,"title":"Firefox","at":[2560,0],"size":[2880,1620],"mapped":true,"fullscreen":{mode},"workspace":{{"id":2}}}}
+                ]"#
+            )
+        };
+        // Mode 1 (maximized): nothing covers, all of ours are blanked.
+        assert_eq!(
+            own_window_rects(&json("1"), 4242, sample_monitor(), 2, 0),
+            vec![(40, 40, 800, 60), (440, 900, 400, 300)],
+            "mode 1 (maximized) does not cover"
+        );
+        // Modes 2 and 3: the app covers, only the pinned one is blanked.
+        for mode in ["2", "3"] {
+            assert_eq!(
+                own_window_rects(&json(mode), 4242, sample_monitor(), 2, 0),
+                vec![(440, 900, 400, 300)],
+                "mode {mode} covers"
+            );
+        }
+    }
+
+    #[test]
+    fn own_window_rects_accept_fullscreen_as_a_bool_or_a_number() {
+        // Hyprland before 0.42 reports `fullscreen` as a bool: true means
+        // fullscreen (mode 2, covers), false means none.
+        let covered = r#"[
+          {"pid":4242,"title":"Open Skydive Bar","at":[2600,40],"size":[800,60],"mapped":true,"workspace":{"id":2}},
+          {"pid":999,"title":"Firefox","at":[2560,0],"size":[2880,1620],"mapped":true,"fullscreen":true,"workspace":{"id":2}}
+        ]"#;
+        assert!(
+            own_window_rects(covered, 4242, sample_monitor(), 2, 0).is_empty(),
+            "fullscreen true covers"
+        );
+        let free = r#"[
+          {"pid":4242,"title":"Open Skydive Bar","at":[2600,40],"size":[800,60],"mapped":true,"workspace":{"id":2}},
+          {"pid":999,"title":"Firefox","at":[2560,0],"size":[2880,1620],"mapped":true,"fullscreen":false,"workspace":{"id":2}}
+        ]"#;
+        assert_eq!(
+            own_window_rects(free, 4242, sample_monitor(), 2, 0),
+            vec![(40, 40, 800, 60)],
+            "fullscreen false does not cover"
+        );
+        // Our own window with a bool `fullscreen` parses like any other:
+        // it is blanked like the rest.
+        let ours = r#"[
+          {"pid":4242,"title":"Open Skydive Bar","at":[2600,40],"size":[800,60],"mapped":true,"fullscreen":true,"workspace":{"id":2}}
+        ]"#;
+        assert_eq!(
+            own_window_rects(ours, 4242, sample_monitor(), 2, 0),
+            vec![(40, 40, 800, 60)]
         );
     }
 
