@@ -648,6 +648,8 @@ impl Uinput {
             Some((x, y)) => ((x - target.x).round() as i32, (y - target.y).round() as i32),
             None => ((target.w / 2.0).round() as i32, (target.h / 2.0).round() as i32),
         };
+        // Screen capture aims at this monitor too (see `target_output`).
+        set_target(&name);
         Ok(Self {
             dev,
             name,
@@ -695,6 +697,9 @@ impl Uinput {
             Ok((_name, target, layout)) => {
                 self.target = target;
                 self.layout = layout;
+                // Screen capture aims at this monitor too (see
+                // `target_output`).
+                set_target(&self.name);
             }
             // The named monitor is gone (or the data is unusable): try the
             // focused one; if that fails too, keep the old values.
@@ -712,6 +717,7 @@ impl Uinput {
                         (target.w / 2.0).round() as i32,
                         (target.h / 2.0).round() as i32,
                     ));
+                    set_target(&self.name);
                 }
             }
         }
@@ -977,6 +983,64 @@ pub fn shared() -> anyhow::Result<std::sync::Arc<std::sync::Mutex<Uinput>>> {
     Ok(dev)
 }
 
+/// The target monitor cache: the name [`Uinput`] last aimed at and when.
+/// [`Uinput`] writes it when it is created and whenever [`Uinput::refresh`]
+/// sets or changes its target; [`target_output`] reads it instead of the
+/// device, which input actions hold across sleeps.
+static TARGET: std::sync::Mutex<Option<(String, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+/// Record `name` as the current target monitor, now.
+fn set_target(name: &str) {
+    *TARGET.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((name.to_string(), Instant::now()));
+}
+
+/// The monitor to aim at, from a `hyprctl monitors -j` read: `cached` while
+/// it is still one of the monitors (it may have been unplugged), else the
+/// focused one. `None` if the JSON cannot be parsed.
+fn pick_target(cached: Option<&str>, json: &str) -> Option<String> {
+    if let Some(name) = cached
+        && parse_hyprctl_monitors(json, Some(name)).is_ok()
+    {
+        return Some(name.to_string());
+    }
+    let (name, _, _) = parse_hyprctl_monitors(json, None).ok()?;
+    Some(name)
+}
+
+/// The monitor screen capture should use: the input backend's target monitor,
+/// so capture and input aim at the same one. The name [`Uinput`] last aimed
+/// at, kept for 2 s and re-read from `hyprctl monitors -j` at most every 2 s:
+/// while the cached name is still a monitor it is kept (even when another is
+/// focused), else the focused monitor is taken. The shared device and its
+/// lock are never touched here: input actions hold that lock across sleeps.
+/// `None` if no target can be read at all.
+pub fn target_output() -> Option<String> {
+    if let Some((name, at)) = TARGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return Some(name.clone());
+    }
+    // Stale or missing: re-read the layout once, outside the lock.
+    let json = hyprctl(&["monitors", "-j"]);
+    let cached = TARGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(name, _)| name.clone());
+    let Some(json) = json else {
+        // hyprctl failed: keep whatever was known, if anything.
+        return cached;
+    };
+    let name = pick_target(cached.as_deref(), &json)?;
+    set_target(&name);
+    Some(name)
+}
+
 /// The name of every monitor `hyprctl monitors -j` reports (test-only).
 #[cfg(test)]
 fn hypr_monitor_names() -> Vec<String> {
@@ -1060,6 +1124,27 @@ mod tests {
         assert!(parse_hyprctl_monitors(MONITORS_JSON, Some("HDMI-9")).is_err());
         assert!(parse_hyprctl_monitors("[]", None).is_err());
         assert!(parse_hyprctl_monitors("nope", None).is_err());
+    }
+
+    #[test]
+    fn pick_target_keeps_the_cached_name_while_it_exists() {
+        // DP-6 is not focused (DP-10 is), but it is still plugged in.
+        assert_eq!(pick_target(Some("DP-6"), MONITORS_JSON).as_deref(), Some("DP-6"));
+    }
+
+    #[test]
+    fn pick_target_falls_back_to_the_focused_monitor() {
+        // The cached name is gone (unplugged): the focused one takes over.
+        assert_eq!(pick_target(Some("HDMI-9"), MONITORS_JSON).as_deref(), Some("DP-10"));
+        // No cache at all: the focused one.
+        assert_eq!(pick_target(None, MONITORS_JSON).as_deref(), Some("DP-10"));
+    }
+
+    #[test]
+    fn pick_target_needs_a_readable_layout() {
+        assert_eq!(pick_target(Some("DP-10"), "nope"), None);
+        assert_eq!(pick_target(None, "nope"), None);
+        assert_eq!(pick_target(None, "[]"), None);
     }
 
     #[test]
