@@ -5,6 +5,8 @@
 //! status pill (see `orb.rs`) and opens into the bar for typing.
 
 pub mod chat;
+#[cfg(target_os = "linux")]
+pub(crate) mod hypr_place;
 pub mod icons;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -297,6 +299,18 @@ impl App {
     }
 
     fn send(&self, cmd: AgentCmd) {
+        #[cfg(target_os = "linux")]
+        if matches!(cmd, AgentCmd::ApproveReview | AgentCmd::CancelReview) {
+            // The bar took keyboard focus when the user clicked it (Hyprland
+            // focuses the window under the mouse); hand it back first and send
+            // the command only once focus is back, so the agent's first keys
+            // reach the app it is working in instead of our bar.
+            let agent = self.agent.clone();
+            hypr_place::give_focus_back(move || {
+                let _ = agent.send(cmd);
+            });
+            return;
+        }
         let _ = self.agent.send(cmd);
     }
 
@@ -579,6 +593,20 @@ impl App {
             return;
         }
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(want.min));
+        #[cfg(target_os = "linux")]
+        {
+            // Wayland ignores OuterPosition; Hyprland moves the window by IPC instead.
+            if self.placed.is_none_or(|p| (p.rect.min - want.min).length() > 0.5) {
+                hypr_place::move_bar(want.min.x, want.min.y);
+            }
+        }
+        if cfg!(target_os = "linux") {
+            // winit on Wayland pins a non-resizable window's min and max size to
+            // its first size and the compositor holds the window to them, so move
+            // both with every resize (keeping min = max also keeps the window floating on Hyprland).
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(want.size()));
+            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(want.size()));
+        }
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(want.size()));
         self.placed = Some(Placed { rect: want, margin, at: Instant::now() });
         ctx.request_repaint();
