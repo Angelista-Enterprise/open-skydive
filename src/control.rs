@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-mod linux;
+pub(crate) mod linux;
 
 pub struct Controller {
     backend: Backend,
