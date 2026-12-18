@@ -565,14 +565,42 @@ impl LiveFeed {
 /// The main display as one frame. On Hyprland, `grim` grabs the input
 /// backend's target monitor and there is no xcap fallback: the portal capture
 /// takes seconds per frame there and returns a wrongly cropped, offset image.
-/// Everywhere else, xcap's primary monitor.
+/// Open Skydive's own windows (bar, chat window) are blanked from the frame
+/// on Hyprland, except the full-screen overlay. Everywhere else, xcap's
+/// primary monitor.
 pub fn grab_main() -> anyhow::Result<RgbaImage> {
     #[cfg(target_os = "linux")]
     if linux::hyprland() {
         let Some(name) = crate::control::linux::target_output() else {
             anyhow::bail!("cannot read Hyprland's monitor layout (hyprctl monitors failed)");
         };
-        return linux::grab(&name);
+        let mut img = linux::grab(&name)?;
+        // The model must not see our own windows; `own_windows` reads hyprctl
+        // at most every 500 ms and returns the rects with the target
+        // monitor's logical rect (see `linux::own_windows`).
+        let (mut rects, monitor) = linux::own_windows(&name);
+        // The grab is at the monitor's logical size, so one image pixel is
+        // one logical point and the rects need no scaling; if the image
+        // differs from the logical size by more than a pixel, scale the
+        // rects by the image-to-monitor ratios instead.
+        let dw = img.width() as i64 - monitor.w.round() as i64;
+        let dh = img.height() as i64 - monitor.h.round() as i64;
+        if (dw.abs() > 1 || dh.abs() > 1) && monitor.w > 0.0 && monitor.h > 0.0 {
+            let sx = img.width() as f64 / monitor.w;
+            let sy = img.height() as f64 / monitor.h;
+            rects = rects
+                .iter()
+                .map(|&(x, y, w, h)| {
+                    let x0 = (x as f64 * sx).floor() as u32;
+                    let y0 = (y as f64 * sy).floor() as u32;
+                    let x1 = ((x + w) as f64 * sx).ceil() as u32;
+                    let y1 = ((y + h) as f64 * sy).ceil() as u32;
+                    (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+                })
+                .collect();
+        }
+        linux::blank_rects(&mut img, &rects);
+        return Ok(img);
     }
     let monitor = LiveFeed::primary_monitor()?;
     Ok(monitor.capture_image()?)

@@ -35,6 +35,9 @@ const BAR_W: f32 = 500.0;
 /// Window title of the bar (borderless, so never shown); the macOS tweaks
 /// find the window by it.
 const BAR_TITLE: &str = "Open Skydive Bar";
+/// Window title of the full-screen overlay; screen capture skips it (see
+/// `crate::capture::linux`), the macOS tweaks find it by it.
+pub(crate) const OVERLAY_TITLE: &str = "Open Skydive Overlay";
 const BAR_H: f32 = 44.0;
 /// Transparent room around the content for the drop shadow.
 const MARGIN: f32 = 22.0;
@@ -465,7 +468,7 @@ impl eframe::App for App {
         self.frames += 1;
         #[cfg(target_os = "macos")]
         if self.frames % 30 == 2 {
-            macos::pin_windows(BAR_TITLE, "Open Skydive Overlay");
+            macos::pin_windows(BAR_TITLE, OVERLAY_TITLE);
         }
         if let Some(dir) = self.snapshot.clone() {
             let shots = self.snapshot_frames.clone().unwrap_or_else(|| vec![150]);
@@ -584,7 +587,7 @@ impl App {
     fn show_overlay(&mut self, ctx: &egui::Context) {
         let screen = self.screen;
         let builder = ViewportBuilder::default()
-            .with_title("Open Skydive Overlay")
+            .with_title(OVERLAY_TITLE)
             .with_position(pos2(0.0, 0.0))
             .with_inner_size(screen)
             .with_decorations(false)

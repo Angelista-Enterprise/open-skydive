@@ -467,8 +467,8 @@ pub struct Uinput {
 /// Run `hyprctl` with stdout piped and stderr nulled, waiting at most 1 s: a
 /// hung hyprctl must not stall input forever. `None` if it cannot be spawned,
 /// exits non-zero, or times out (the child is killed); `Some(stdout)` on
-/// success.
-fn hyprctl(args: &[&str]) -> Option<String> {
+/// success. Screen capture uses it too (see `crate::capture::linux`).
+pub(crate) fn hyprctl(args: &[&str]) -> Option<String> {
     let mut child = std::process::Command::new("hyprctl")
         .args(args)
         .stdout(std::process::Stdio::piped())
