@@ -464,15 +464,29 @@ impl LiveFeed {
     /// (`grim` on the input backend's target monitor). There is no xcap
     /// monitor, so no `main_display_moved` check: the target monitor is
     /// followed by name inside `grab_main`.
+    ///
+    /// A failing grab reports through [`linux::FailureReporter`]: the notice
+    /// posts once when the failures start and again only after a grab has
+    /// succeeded in between, and the warning logs at most every 30 s.
     #[cfg(target_os = "linux")]
     fn poll_linux(&self) {
         NO_DISPLAY.store(false, Ordering::SeqCst);
+        let mut reporter = linux::FailureReporter::new();
         while self.wanted() {
             let t = Instant::now();
             match grab_main() {
-                Ok(img) => self.ingest(img),
+                Ok(img) => {
+                    self.ingest(img);
+                    reporter.succeed();
+                }
                 Err(e) => {
-                    self.shared.notice(format!("Screen capture failed: {e}"));
+                    let report = reporter.fail(t);
+                    if report.notice {
+                        self.shared.notice(linux::failure_notice(&e));
+                    }
+                    if report.warn {
+                        log::warn!("screen capture failed: {e:#}");
+                    }
                     std::thread::sleep(Duration::from_secs(1));
                 }
             }

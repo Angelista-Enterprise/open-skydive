@@ -227,7 +227,7 @@ pub fn grab(output: &str) -> anyhow::Result<RgbaImage> {
         match srx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(pair) => pair,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                bail!("grim timed out after {} s", GRAB_TIMEOUT.as_secs());
+                return Err(GrabTimeout.into());
             }
             // The sender is dropped without sending only if the thread died.
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -241,7 +241,7 @@ pub fn grab(output: &str) -> anyhow::Result<RgbaImage> {
         match erx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(pair) => pair,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                bail!("grim timed out after {} s", GRAB_TIMEOUT.as_secs());
+                return Err(GrabTimeout.into());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 bail!("grim's output reader thread panicked")
@@ -254,7 +254,7 @@ pub fn grab(output: &str) -> anyhow::Result<RgbaImage> {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    bail!("grim timed out after {} s", GRAB_TIMEOUT.as_secs());
+                    return Err(GrabTimeout.into());
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -266,6 +266,122 @@ pub fn grab(output: &str) -> anyhow::Result<RgbaImage> {
         bail!("grim failed: {}", stderr_text.trim());
     }
     parse_ppm(&bytes)
+}
+
+/// A grab that ran out of its time limit: `grim` was killed after
+/// [`GRAB_TIMEOUT`]. The usual sign that the outputs are powered off, so
+/// the failure notice can say the screen is off. Its own type so callers
+/// recover it from an `anyhow::Error` with `downcast_ref`.
+#[derive(Debug)]
+struct GrabTimeout;
+
+impl std::fmt::Display for GrabTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "grim timed out after {} s", GRAB_TIMEOUT.as_secs())
+    }
+}
+
+impl std::error::Error for GrabTimeout {}
+
+/// How often a still-failing capture may log a warning.
+const WARN_EVERY: Duration = Duration::from_secs(30);
+
+/// What [`FailureReporter`] says about one capture failure.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Report {
+    /// Post the user notice: the first failure since the last successful
+    /// grab (or since the start).
+    pub notice: bool,
+    /// Log a warning: at most one per [`WARN_EVERY`].
+    pub warn: bool,
+}
+
+/// Throttles what a failing capture tells anyone: the notice posts once
+/// when the failures start and again only after a grab has succeeded in
+/// between; the warning logs at most once every [`WARN_EVERY`]. Pure state
+/// — the caller passes the time and each grab's outcome.
+#[derive(Default)]
+pub struct FailureReporter {
+    /// A failure has been reported and no grab has succeeded since.
+    posted: bool,
+    /// When the last warning went out.
+    last_warn: Option<Instant>,
+}
+
+impl FailureReporter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A grab failed at `now`: what to report about it.
+    pub fn fail(&mut self, now: Instant) -> Report {
+        let notice = !self.posted;
+        self.posted = true;
+        let warn = self
+            .last_warn
+            .is_none_or(|t| now.saturating_duration_since(t) >= WARN_EVERY);
+        if warn {
+            self.last_warn = Some(now);
+        }
+        Report { notice, warn }
+    }
+
+    /// A grab succeeded: the next failure reports again.
+    pub fn succeed(&mut self) {
+        self.posted = false;
+    }
+}
+
+/// Whether `hyprctl monitors -j` output (`json`) reports the monitor named
+/// `output` as powered off (`"dpmsStatus": false`). `false` when the JSON
+/// cannot be parsed or the monitor is not listed.
+fn dpms_off(json: &str, output: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Monitor {
+        name: String,
+        #[serde(rename = "dpmsStatus")]
+        dpms_status: Option<bool>,
+    }
+    let monitors: Vec<Monitor> = serde_json::from_str(json).unwrap_or_default();
+    monitors
+        .iter()
+        .find(|m| m.name == output)
+        .is_some_and(|m| m.dpms_status == Some(false))
+}
+
+/// The stdout of `hyprctl monitors -j`, waited out at most 1 s (a hung
+/// hyprctl must not stall the capture loop, as in the input backend).
+/// `None` if it cannot be run, exits non-zero or times out; the child is
+/// killed and reaped if it does not exit in time (see [`ReapGuard`]).
+fn monitors_json() -> Option<String> {
+    let child = std::process::Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut guard = ReapGuard::new(child);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match guard.child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                guard.disarm();
+                let mut out = String::new();
+                if let Some(mut stdout) = guard.child.stdout.take() {
+                    let _ = stdout.read_to_string(&mut out);
+                }
+                return Some(out);
+            }
+            Ok(Some(_)) => return None,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// One entry of `hyprctl clients -j`, as far as the blanking cares: which
@@ -506,6 +622,25 @@ pub fn own_windows(target: &str) -> (Vec<(u32, u32, u32, u32)>, Rect) {
     }
 }
 
+/// Whether the capture target is powered off right now: a fresh
+/// `hyprctl monitors -j` read of the target monitor's `dpmsStatus`. `false`
+/// when the layout cannot be read.
+fn target_off() -> bool {
+    crate::control::linux::target_output().is_some_and(|name| {
+        monitors_json().is_some_and(|json| dpms_off(&json, &name))
+    })
+}
+
+/// The user-facing notice for a failed grab: when `grim` timed out and the
+/// target monitor is powered off (DPMS), the screen being off is the likely
+/// cause and the notice says so; otherwise the generic error.
+pub fn failure_notice(err: &anyhow::Error) -> String {
+    if err.downcast_ref::<GrabTimeout>().is_some() && target_off() {
+        return "Screen capture paused: the screen is off (power saving); capture resumes when it wakes".into();
+    }
+    format!("Screen capture failed: {err}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,6 +856,55 @@ mod tests {
         let pid = child.id();
         drop(ReapGuard::new(child));
         assert_reaped(pid);
+    }
+
+    #[test]
+    fn the_timeout_error_is_recoverable_from_an_anyhow_error() {
+        let err: anyhow::Error = GrabTimeout.into();
+        assert!(err.downcast_ref::<GrabTimeout>().is_some());
+        assert_eq!(err.to_string(), "grim timed out after 3 s");
+    }
+
+    #[test]
+    fn the_failure_reporter_posts_one_notice_per_stretch() {
+        let mut r = FailureReporter::new();
+        let t0 = Instant::now();
+        // First failure: the notice and the first warning.
+        assert_eq!(r.fail(t0), Report { notice: true, warn: true });
+        // Same stretch: no notice, and warnings at most one per 30 s.
+        assert_eq!(r.fail(t0 + Duration::from_secs(1)), Report { notice: false, warn: false });
+        assert_eq!(r.fail(t0 + Duration::from_secs(10)), Report { notice: false, warn: false });
+        assert_eq!(r.fail(t0 + Duration::from_secs(30)), Report { notice: false, warn: true });
+        assert_eq!(r.fail(t0 + Duration::from_secs(59)), Report { notice: false, warn: false });
+        // A success in between: the next failure posts the notice again.
+        r.succeed();
+        assert_eq!(r.fail(t0 + Duration::from_secs(60)), Report { notice: true, warn: true });
+    }
+
+    #[test]
+    fn a_success_resets_the_notice_but_not_the_warning_throttle() {
+        let mut r = FailureReporter::new();
+        let t0 = Instant::now();
+        assert!(r.fail(t0).warn);
+        r.succeed();
+        let report = r.fail(t0 + Duration::from_secs(1));
+        assert!(report.notice, "a new stretch posts the notice again");
+        assert!(!report.warn, "the warning throttle is time-based, not per stretch");
+        assert!(r.fail(t0 + Duration::from_secs(31)).warn);
+    }
+
+    #[test]
+    fn reads_the_dpms_status_from_hyprctl_output() {
+        let json = r#"[
+            {"name": "DP-1", "dpmsStatus": false, "width": 1920},
+            {"name": "DP-2", "dpmsStatus": true, "width": 1920}
+        ]"#;
+        assert!(dpms_off(json, "DP-1"), "DP-1 is powered off");
+        assert!(!dpms_off(json, "DP-2"), "DP-2 is on");
+        assert!(!dpms_off(json, "no-such-monitor"), "an unlisted monitor is not off");
+        assert!(!dpms_off("not json", "DP-1"), "bad JSON is not off");
+        // A monitor without the field cannot be told to be off.
+        assert!(!dpms_off(r#"[{"name": "DP-1"}]"#, "DP-1"));
     }
 
     /// Hardware test: `grab_main` captures the input backend's target
