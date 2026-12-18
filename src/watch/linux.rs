@@ -183,10 +183,12 @@ enum MotionMode {
         /// The Y axis's threshold in raw units.
         y: f64,
     },
-    /// ABS_MT_POSITION_X/Y with one position reference per [`ABS_MT_SLOT`],
-    /// measured like [`MotionMode::Absolute`]. A device is measured on one
-    /// axis family only, so the same physical movement is never counted
-    /// twice and a slot switch is not a jump.
+    /// ABS_MT_POSITION_X/Y with one position reference and one tracking id
+    /// per contact ([`ABS_MT_SLOT`], [`ABS_MT_TRACKING_ID`]), measured like
+    /// [`MotionMode::Absolute`], and counted only while exactly one contact
+    /// is down. A device is measured on one axis family only, so the same
+    /// physical movement is never counted twice and a slot switch is not a
+    /// jump.
     Multitouch {
         /// The X axis's threshold in raw units; infinite when the device has
         /// no multitouch X axis.
@@ -225,6 +227,11 @@ struct TakeoverMachine {
     /// one reference per contact, so a slot switch is not a jump. Only used
     /// by [`MotionMode::Multitouch`].
     slots: HashMap<u32, (Option<i32>, Option<i32>)>,
+    /// The tracking ids of the contacts that are down right now, keyed by
+    /// slot: a slot is an active contact while its id is >= 0, and
+    /// ABS_MT_TRACKING_ID -1 drops it. Only used by
+    /// [`MotionMode::Multitouch`].
+    tracking: HashMap<u32, i32>,
 }
 
 impl TakeoverMachine {
@@ -242,6 +249,7 @@ impl TakeoverMachine {
             last_y: None,
             slot: 0,
             slots: HashMap::new(),
+            tracking: HashMap::new(),
         }
     }
 
@@ -255,9 +263,9 @@ impl TakeoverMachine {
         }
     }
 
-    /// A device measured on the multitouch position axes (a touchpad that
-    /// reports only those), with the given per-axis thresholds in raw units
-    /// and one position reference per slot.
+    /// A device measured on the multitouch position axes (a touchpad), with
+    /// the given per-axis thresholds in raw units, one position reference
+    /// and one tracking id per contact.
     fn multitouch(x: f64, y: f64, has_touch: bool) -> Self {
         Self {
             mode: MotionMode::Multitouch { x, y },
@@ -296,16 +304,26 @@ impl TakeoverMachine {
             }
             EventType::ABSOLUTE => {
                 // A touchscreen reports the finger's position on ABS_X/ABS_Y
-                // or on the multitouch axes (some touchpads report only
-                // those): that is only motion while the finger is actually
-                // down (BTN_TOUCH). A device without a touch key reports a
-                // real pointer, which always counts. The two axis families
-                // never share a reference: a device measured on ABS_X/ABS_Y
-                // ignores the multitouch axes, and one measured on the
-                // multitouch axes keeps one reference per slot, so neither a
-                // mirrored ABS_X/ABS_MT report nor a slot switch counts as
-                // movement.
+                // or on the multitouch axes: that is only motion while the
+                // finger is actually down (BTN_TOUCH). A device without a
+                // touch key reports a real pointer, which always counts. The
+                // two axis families never share a reference: a device
+                // measured on ABS_X/ABS_Y ignores the multitouch axes, and
+                // one measured on the multitouch axes keeps one reference per
+                // contact, so neither a mirrored ABS_X/ABS_Y report (the
+                // kernel's single-pointer emulation jumps between contacts)
+                // nor a slot switch counts as movement.
                 let mode = self.mode;
+                // The slot bookkeeping is not motion and happens whether or
+                // not the touch key says a contact is down: a frame's
+                // tracking id arrives before its BTN_TOUCH press.
+                if matches!(mode, MotionMode::Multitouch { .. }) {
+                    if code == AbsoluteAxisCode::ABS_MT_SLOT.0 {
+                        self.slot = value as u32;
+                    } else if code == AbsoluteAxisCode::ABS_MT_TRACKING_ID.0 {
+                        self.feed_tracking(value);
+                    }
+                }
                 let counts = matches!(mode, MotionMode::Absolute { .. } | MotionMode::Multitouch { .. })
                     && (!self.has_touch || self.touch_down);
                 if counts {
@@ -318,9 +336,7 @@ impl TakeoverMachine {
                             }
                         }
                         MotionMode::Multitouch { x, y } => {
-                            if code == AbsoluteAxisCode::ABS_MT_SLOT.0 {
-                                self.slot = value as u32;
-                            } else if code == AbsoluteAxisCode::ABS_MT_POSITION_X.0
+                            if code == AbsoluteAxisCode::ABS_MT_POSITION_X.0
                                 || code == AbsoluteAxisCode::ABS_MT_POSITION_Y.0
                             {
                                 let pos = self.slots.entry(self.slot).or_insert((None, None));
@@ -368,12 +384,13 @@ impl TakeoverMachine {
                     .touch_down_at
                     .is_some_and(|at| now.duration_since(at) <= TAP_WINDOW);
                 self.touch_down_at = None;
-                // The position references go with the contact: a finger or
-                // palm set down again elsewhere must not have the jump to
-                // its old position counted as movement.
+                // The position references and the contacts go with the
+                // touch: a finger or palm set down again elsewhere must not
+                // have the jump to its old position counted as movement.
                 self.last_x = None;
                 self.last_y = None;
                 self.slots.clear();
+                self.tracking.clear();
                 if tap {
                     Decision::Takeover
                 } else {
@@ -386,11 +403,37 @@ impl TakeoverMachine {
         }
     }
 
+    /// ABS_MT_TRACKING_ID: -1 ends the contact in the current slot, a value
+    /// of 0 or more starts a new one. A new contact gets a fresh entry with
+    /// no position reference, so its first position only sets the reference
+    /// — a contact replaced by another one elsewhere is not a jump.
+    fn feed_tracking(&mut self, value: i32) {
+        if value < 0 {
+            self.tracking.remove(&self.slot);
+            self.slots.remove(&self.slot);
+        } else {
+            self.tracking.insert(self.slot, value);
+            self.slots.insert(self.slot, (None, None));
+        }
+    }
+
+    /// How many contacts are down right now: the slots whose tracking id is
+    /// non-negative.
+    fn active_contacts(&self) -> usize {
+        self.tracking.len()
+    }
+
     /// Closes the open batch (SYN_REPORT) and decides: enough motion within
     /// the window — at least [`MOTION_BATCHES`] batches totalling more than
     /// the threshold — is a takeover. The window is consumed on a decision,
     /// so one gesture cannot fire twice.
     fn close_batch(&mut self, now: Instant) -> Decision {
+        // Motion counts only while exactly one contact is down: a palm
+        // (several contacts) or a two-finger gesture is not pointer
+        // movement. Discard the open batch before it is recorded.
+        if matches!(self.mode, MotionMode::Multitouch { .. }) && self.active_contacts() != 1 {
+            self.pending = 0.0;
+        }
         if self.pending > 0.0 {
             self.batches.push(Batch {
                 at: now,
@@ -450,22 +493,52 @@ fn axis_threshold(info: AbsInfo) -> f64 {
     }
 }
 
+/// Which axis family measures a device's motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MotionFamily {
+    /// REL_X/REL_Y: raw |REL| sums.
+    Relative,
+    /// ABS_X/ABS_Y: per-axis thresholds.
+    Absolute,
+    /// ABS_MT_POSITION_X/Y with ABS_MT_SLOT: one reference and one tracking
+    /// id per contact. A device with the multitouch axes is measured on
+    /// them even when it also has ABS_X/ABS_Y: those are the kernel's
+    /// single-pointer emulation, and with several contacts down their
+    /// position jumps from one contact to another.
+    Multitouch,
+}
+
+/// Which family measures a device's motion, from what it advertises:
+/// relative axes win; otherwise the multitouch positions when the device
+/// has the multitouch position axes and a slot axis; otherwise
+/// ABS_X/ABS_Y; otherwise the multitouch family — its axes are not there
+/// to feed it, so nothing counts.
+fn motion_family(has_rel: bool, has_abs_xy: bool, has_mt: bool) -> MotionFamily {
+    if has_rel {
+        MotionFamily::Relative
+    } else if has_mt {
+        MotionFamily::Multitouch
+    } else if has_abs_xy {
+        MotionFamily::Absolute
+    } else {
+        MotionFamily::Multitouch
+    }
+}
+
 /// Builds the machine for one device from what it advertises: a device with
-/// relative axes measures raw |REL| sums; otherwise it is measured on one
-/// position axis family only — ABS_X/ABS_Y when it has them, else the
-/// multitouch positions (tracked per slot) — so the same physical movement
-/// is never counted twice and a slot switch is not a jump. The thresholds
-/// come from each axis's reported resolution, else its range.
+/// relative axes measures raw |REL| sums; otherwise [`motion_family`] picks
+/// one position axis family — the multitouch positions (tracked per
+/// contact) when the device has them, else ABS_X/ABS_Y — so the same
+/// physical movement is never counted twice and a slot switch is not a
+/// jump. The thresholds come from each axis's reported resolution, else its
+/// range.
 fn machine_for(dev: &Device) -> TakeoverMachine {
     let has_touch = dev
         .supported_keys()
         .is_some_and(|ks| ks.contains(KeyCode::BTN_TOUCH));
-    let relative = dev.supported_relative_axes().is_some_and(|ax| {
+    let has_rel = dev.supported_relative_axes().is_some_and(|ax| {
         ax.contains(RelativeAxisCode::REL_X) || ax.contains(RelativeAxisCode::REL_Y)
     });
-    if relative {
-        return TakeoverMachine::relative(has_touch);
-    }
     let abs: Vec<(AbsoluteAxisCode, AbsInfo)> = match dev.get_absinfo() {
         Ok(info) => info.collect(),
         Err(_) => Vec::new(),
@@ -476,20 +549,25 @@ fn machine_for(dev: &Device) -> TakeoverMachine {
             .map(|(_, info)| *info)
     };
     let threshold = |axis: AbsoluteAxisCode| info_of(axis).map(axis_threshold);
+    let has_abs_xy =
+        info_of(AbsoluteAxisCode::ABS_X).is_some() || info_of(AbsoluteAxisCode::ABS_Y).is_some();
+    let has_mt = info_of(AbsoluteAxisCode::ABS_MT_POSITION_X).is_some()
+        && info_of(AbsoluteAxisCode::ABS_MT_POSITION_Y).is_some()
+        && info_of(AbsoluteAxisCode::ABS_MT_SLOT).is_some();
     // An axis the device does not have gets an infinite threshold: it never
     // contributes.
-    if info_of(AbsoluteAxisCode::ABS_X).is_some() || info_of(AbsoluteAxisCode::ABS_Y).is_some() {
-        TakeoverMachine::absolute(
+    match motion_family(has_rel, has_abs_xy, has_mt) {
+        MotionFamily::Relative => TakeoverMachine::relative(has_touch),
+        MotionFamily::Absolute => TakeoverMachine::absolute(
             threshold(AbsoluteAxisCode::ABS_X).unwrap_or(f64::INFINITY),
             threshold(AbsoluteAxisCode::ABS_Y).unwrap_or(f64::INFINITY),
             has_touch,
-        )
-    } else {
-        TakeoverMachine::multitouch(
+        ),
+        MotionFamily::Multitouch => TakeoverMachine::multitouch(
             threshold(AbsoluteAxisCode::ABS_MT_POSITION_X).unwrap_or(f64::INFINITY),
             threshold(AbsoluteAxisCode::ABS_MT_POSITION_Y).unwrap_or(f64::INFINITY),
             has_touch,
-        )
+        ),
     }
 }
 
@@ -872,6 +950,16 @@ mod tests {
         TakeoverMachine::absolute(40.0, 40.0, true)
     }
 
+    /// A Magic-Trackpad-like machine: the real device advertises
+    /// ABS_X/ABS_Y (the kernel's single-pointer emulation) and the
+    /// multitouch position axes with slots, so it is measured on the
+    /// multitouch axes, with the thresholds its reported resolutions give —
+    /// 8 * 47 raw units on X, 8 * 44 on Y.
+    fn magic_trackpad() -> TakeoverMachine {
+        assert_eq!(motion_family(false, true, true), MotionFamily::Multitouch);
+        TakeoverMachine::multitouch(8.0 * 47.0, 8.0 * 44.0, true)
+    }
+
     fn rel(m: &mut TakeoverMachine, axis: RelativeAxisCode, value: i32, now: Instant) {
         m.feed(EventType::RELATIVE, axis.0, value, now);
     }
@@ -1126,6 +1214,24 @@ mod tests {
     }
 
     #[test]
+    fn motion_family_picks_one_axis_family() {
+        // A mouse: relative axes win over everything.
+        assert_eq!(motion_family(true, false, false), MotionFamily::Relative);
+        assert_eq!(motion_family(true, true, true), MotionFamily::Relative);
+        // The Magic Trackpad: it has ABS_X/ABS_Y and the multitouch axes,
+        // and is measured on the multitouch axes — its ABS_X/ABS_Y are the
+        // kernel's single-pointer emulation, which jumps between contacts.
+        assert_eq!(motion_family(false, true, true), MotionFamily::Multitouch);
+        // A touchpad with only the multitouch axes.
+        assert_eq!(motion_family(false, false, true), MotionFamily::Multitouch);
+        // A touchscreen without slots: ABS_X/ABS_Y, as before.
+        assert_eq!(motion_family(false, true, false), MotionFamily::Absolute);
+        // Neither family advertised: the multitouch machine, whose axes are
+        // not there to feed it.
+        assert_eq!(motion_family(false, false, false), MotionFamily::Multitouch);
+    }
+
+    #[test]
     fn batches_outside_the_window_do_not_count() {
         let now = Instant::now();
         let mut m = mouse();
@@ -1216,6 +1322,10 @@ mod tests {
         abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 100, now);
         assert_eq!(syn(&mut m, now), Decision::None);
         assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, now), Decision::None);
+        // The contact declares itself: one active contact, so its motion
+        // counts.
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, now);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 7, now);
         abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 100, now);
         assert_eq!(syn(&mut m, now), Decision::None); // the reference only
         for (i, x) in [120, 140, 160].into_iter().enumerate() {
@@ -1240,11 +1350,14 @@ mod tests {
         // positions as motion on every report.
         let mut m = TakeoverMachine::multitouch(40.0, 40.0, true);
         assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
-        // Each contact establishes its own reference, far apart.
+        // Each contact declares itself and establishes its own reference,
+        // far apart.
         abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 7, t0);
         abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 100, t0);
         assert_eq!(syn(&mut m, t0), Decision::None);
         abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 1, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 8, t0);
         abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 900, t0);
         assert_eq!(syn(&mut m, t0), Decision::None);
         // Alternating between the two contacts, holding each position: the
@@ -1256,8 +1369,10 @@ mod tests {
             abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, if slot == 0 { 100 } else { 900 }, now);
             assert_eq!(syn(&mut m, now), Decision::None, "slot switch at {i}");
         }
-        // Real movement within one slot still fires once it passes the
-        // threshold over enough batches.
+        // One of the two lifts; the remaining contact's real movement still
+        // fires once it passes the threshold over enough batches.
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 1, t0 + Duration::from_millis(300));
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, -1, t0 + Duration::from_millis(300));
         for (i, x) in [140, 180, 220].into_iter().enumerate() {
             let now = t0 + Duration::from_millis(400 + i as u64 * 20);
             abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, now);
@@ -1269,6 +1384,130 @@ mod tests {
                 Decision::None
             };
             assert_eq!(decision, expected, "slot movement at {i}");
+        }
+    }
+
+    #[test]
+    fn a_resting_palm_is_not_a_takeover() {
+        let t0 = Instant::now();
+        let mut m = magic_trackpad();
+        // A palm rests on the pad: BTN_TOUCH down and two contacts.
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 10, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 1, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 11, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 2000, t0);
+        assert_eq!(syn(&mut m, t0), Decision::None);
+        // Over two seconds the kernel's emulated ABS_X/ABS_Y jump between
+        // the two contacts' positions, while each contact's own position
+        // drifts a couple of units — well under the threshold. Neither is
+        // pointer movement: a palm is several contacts.
+        for i in 1..100 {
+            let now = t0 + Duration::from_millis(i * 20);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, if i % 2 == 0 { 2 } else { -2 }, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 1, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 2000 + if i % 2 == 0 { -2 } else { 2 }, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_X, if i % 2 == 0 { 0 } else { 2000 }, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_Y, if i % 2 == 0 { 0 } else { 2000 }, now);
+            assert_eq!(syn(&mut m, now), Decision::None, "palm at {i}");
+        }
+        // Lifted after two seconds: not a tap either.
+        let lift = t0 + Duration::from_millis(2000);
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 0, lift), Decision::None);
+    }
+
+    #[test]
+    fn a_replaced_contact_is_not_a_jump() {
+        let t0 = Instant::now();
+        let mut m = magic_trackpad();
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 10, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 0, t0);
+        assert_eq!(syn(&mut m, t0), Decision::None);
+        // The contact slides a couple of units per report: no takeover.
+        let mut x = 0;
+        for i in 1..20 {
+            let now = t0 + Duration::from_millis(i * 20);
+            x += 2;
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, x, now);
+            assert_eq!(syn(&mut m, now), Decision::None, "slide at {i}");
+        }
+        // The contact is replaced by a new one 3000 units away in the same
+        // slot: the new contact has no position reference, so its first
+        // position only sets the reference — the jump to where the old
+        // contact was is not movement.
+        let replace = t0 + Duration::from_millis(500);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, -1, replace);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 11, replace);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 3000, replace);
+        assert_eq!(syn(&mut m, replace), Decision::None);
+        // The new contact rests, jitters a unit or two as sensors do: still
+        // no takeover.
+        for i in 1..20 {
+            let now = replace + Duration::from_millis(i * 20);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 3000 + if i % 2 == 0 { 1 } else { -1 }, now);
+            assert_eq!(syn(&mut m, now), Decision::None, "still at {i}");
+        }
+    }
+
+    #[test]
+    fn one_finger_moving_quickly_is_a_takeover() {
+        let t0 = Instant::now();
+        let mut m = magic_trackpad();
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 10, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 0, t0);
+        assert_eq!(syn(&mut m, t0), Decision::None); // the reference only
+        // One contact moving 600 raw units over five batches within
+        // 150 ms: over the 8 * 47 = 376-unit X threshold, one contact
+        // down, so it counts.
+        let mut x = 0;
+        for i in 0..5 {
+            let now = t0 + Duration::from_millis(10 + i as u64 * 30);
+            x += 120;
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, x, now);
+            let decision = syn(&mut m, now);
+            let expected = if i == 3 {
+                // Four batches, 480/376 = 1.28 > 1.
+                Decision::Takeover
+            } else {
+                Decision::None
+            };
+            assert_eq!(decision, expected, "finger at {i}");
+        }
+    }
+
+    #[test]
+    fn two_fingers_moving_together_are_not_a_takeover() {
+        let t0 = Instant::now();
+        let mut m = magic_trackpad();
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 10, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 1, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 11, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 300, t0);
+        assert_eq!(syn(&mut m, t0), Decision::None);
+        // Two contacts moving together the way the one finger did: 600 raw
+        // units between them over five batches within 150 ms — a
+        // two-finger gesture is not a pointer move.
+        let mut x0 = 0;
+        let mut x1 = 300;
+        for i in 0..5 {
+            let now = t0 + Duration::from_millis(10 + i as u64 * 30);
+            x0 += 60;
+            x1 += 60;
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, x0, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 1, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, x1, now);
+            assert_eq!(syn(&mut m, now), Decision::None, "two fingers at {i}");
         }
     }
 
