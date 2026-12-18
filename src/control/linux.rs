@@ -1,8 +1,9 @@
 //! The Linux uinput backend: a virtual kernel mouse and keyboard.
 //!
 //! Pure geometry/keyboard helpers (`Rect`, `parse_hyprctl_monitors`, `to_abs`,
-//! `char_key`, `enigo_key`) plus [`Uinput`], which drives them through
-//! `/dev/uinput` so input also reaches native Wayland windows.
+//! `clamp_point`, `char_key`, `enigo_key`, `unicode_press_allowed`,
+//! `typed_shift`) plus [`Uinput`], which drives them through `/dev/uinput` so
+//! input also reaches native Wayland windows.
 
 use anyhow::{anyhow, bail};
 use enigo::{Button, Key};
@@ -178,6 +179,17 @@ pub fn to_abs(x: f64, y: f64, target: Rect, layout: Rect, max: i32) -> (i32, i32
     (ax.clamp(0, max), ay.clamp(0, max))
 }
 
+/// Clamp a point relative to a monitor's top-left into that monitor: the
+/// pointer may sit on another monitor, and an unclamped point would make a
+/// move ease in from off-screen. `size` is the monitor's logical size.
+fn clamp_point(pos: (i32, i32), size: (i32, i32)) -> (i32, i32) {
+    let (w, h) = size;
+    (
+        pos.0.clamp(0, (w - 1).max(0)),
+        pos.1.clamp(0, (h - 1).max(0)),
+    )
+}
+
 /// Map a character to its US-layout key and whether Shift is required.
 ///
 /// Covers a-z, A-Z (Shift), 0-9, space, the punctuation row and its shifted
@@ -288,6 +300,17 @@ pub fn char_key(c: char) -> Option<(KeyCode, bool)> {
     Some((key, shift))
 }
 
+/// The Shift flag a typed character needs with CapsLock taken into account:
+/// CapsLock inverts the case of letters, so the flag flips for letters and
+/// stays as it is for everything else (digits and punctuation have no case).
+fn typed_shift(c: char, shift: bool, capslock_on: bool) -> bool {
+    if capslock_on && c.is_ascii_alphabetic() {
+        !shift
+    } else {
+        shift
+    }
+}
+
 /// Map an enigo key to its keycode and whether it needs Shift.
 ///
 /// Covers exactly the keys `name_to_key` in the controller can produce.
@@ -329,6 +352,25 @@ pub fn enigo_key(k: Key) -> Option<(KeyCode, bool)> {
         Key::Unicode(c) => char_key(c),
         _ => None,
     }
+}
+
+/// The modifiers a combo can hold down: the device advertises only the left
+/// ones ([`setup_keys`]), and [`enigo_key`] produces only those. A character
+/// press with one of them held is a shortcut, not typed text.
+const MODIFIER_CODES: [KeyCode; 4] = [
+    KeyCode::KEY_LEFTCTRL,
+    KeyCode::KEY_LEFTSHIFT,
+    KeyCode::KEY_LEFTALT,
+    KeyCode::KEY_LEFTMETA,
+];
+
+/// Whether a `Key::Unicode` press may go out on the active layout: a combo
+/// (a modifier held down) always goes — evdev codes are layout-independent
+/// positions, and Hyprland applies the active layout on top, so ctrl+<letter>
+/// presses the key in the US position, which is what most apps bind. A lone
+/// character is typed text and only goes on a confirmed US layout.
+fn unicode_press_allowed(modified: bool, layout_us: bool) -> bool {
+    modified || layout_us
 }
 
 /// Name advertised for the virtual device (visible in input device lists).
@@ -468,6 +510,10 @@ pub struct Uinput {
 /// hung hyprctl must not stall input forever. `None` if it cannot be spawned,
 /// exits non-zero, or times out (the child is killed); `Some(stdout)` on
 /// success. Screen capture uses it too (see `crate::capture::linux`).
+///
+/// stdout is read on its own thread while the child runs: output larger than
+/// the pipe buffer (~64 KB) would otherwise block the child on the full pipe
+/// until the timeout kills it, and the output would be lost with it.
 pub(crate) fn hyprctl(args: &[&str]) -> Option<String> {
     let mut child = std::process::Command::new("hyprctl")
         .args(args)
@@ -475,28 +521,48 @@ pub(crate) fn hyprctl(args: &[&str]) -> Option<String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Read stdout while waiting for the child, so a full pipe cannot block
+    // it. The reader ends when the child closes stdout, which happens on
+    // exit, on the kill below, and on the wait's error path alike.
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        let ok = stdout.read_to_string(&mut out).is_ok();
+        (ok, out)
+    });
+    let deadline = Instant::now() + Duration::from_secs(1);
     let mut status = None;
-    for _ in 0..100 {
+    loop {
         match child.try_wait() {
             Ok(Some(s)) => {
                 status = Some(s);
                 break;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
             Err(_) => break,
         }
     }
     let Some(status) = status else {
-        // Timed out (or the wait failed): kill it so nothing is left behind.
+        // Timed out (or the wait failed): kill it so nothing is left behind;
+        // the reader sees the closed pipe and finishes.
         let _ = child.kill();
         let _ = child.wait();
+        let _ = reader.join();
         return None;
     };
     if !status.success() {
+        let _ = reader.join();
         return None;
     }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    let (ok, out) = reader.join().ok()?;
+    if !ok {
+        return None;
+    }
     Some(out)
 }
 
@@ -550,6 +616,35 @@ fn read_layout() -> Option<(String, bool)> {
     let keymap = active_keymap(&json, KEYBOARD_NAME)?;
     let us = layout_is_us(&json, KEYBOARD_NAME) == Some(true);
     Some((keymap, us))
+}
+
+/// Whether CapsLock is on, read from the sysfs LED: any `/sys/class/leds`
+/// entry named `*::capslock` whose `brightness` holds a non-zero value means
+/// on. The virtual device's own LED state cannot be read — evdev's
+/// `VirtualDeviceBuilder` has no LED setup, so the device is created without
+/// LEDs — so the system LED is the source.
+///
+/// `None` when no such LED exists or the directory cannot be read; callers
+/// then treat CapsLock as off.
+fn capslock_led_on() -> Option<bool> {
+    let entries = std::fs::read_dir("/sys/class/leds").ok()?;
+    let mut seen = false;
+    let mut on = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().ends_with("::capslock") {
+            continue;
+        }
+        seen = true;
+        // Any non-zero brightness means on; a file that cannot be read or
+        // parsed counts as off for that entry.
+        if let Ok(value) = std::fs::read_to_string(entry.path().join("brightness"))
+            && value.trim().parse::<u32>().is_ok_and(|v| v != 0)
+        {
+            on = true;
+        }
+    }
+    seen.then_some(on)
 }
 
 /// The key and button codes currently held down on the device, so a failed
@@ -643,10 +738,18 @@ impl Uinput {
         // events reach them.
         std::thread::sleep(Duration::from_millis(250));
         // Seed the fallback from the real cursor position; the target's centre
-        // if that read fails.
+        // if that read fails. Clamped into the target: the pointer may start
+        // on another monitor.
+        let size = (target.w.round() as i32, target.h.round() as i32);
         let last = match cursorpos() {
-            Some((x, y)) => ((x - target.x).round() as i32, (y - target.y).round() as i32),
-            None => ((target.w / 2.0).round() as i32, (target.h / 2.0).round() as i32),
+            Some((x, y)) => clamp_point(
+                ((x - target.x).round() as i32, (y - target.y).round() as i32),
+                size,
+            ),
+            None => clamp_point(
+                ((target.w / 2.0).round() as i32, (target.h / 2.0).round() as i32),
+                size,
+            ),
         };
         // Screen capture aims at this monitor too (see `target_output`).
         set_target(&name);
@@ -667,17 +770,23 @@ impl Uinput {
         (self.target.w.round() as i32, self.target.h.round() as i32)
     }
 
-    /// Current cursor position relative to the target monitor's top-left.
+    /// Current cursor position relative to the target monitor's top-left,
+    /// clamped into it: the pointer may sit on another monitor, and an
+    /// unclamped start would make a move ease in from off-screen.
     ///
     /// Reads `hyprctl cursorpos` (global logical points) and remembers the
-    /// result; on any failure returns the last position seen.
+    /// result; on any failure returns the last position seen, clamped too.
     pub fn cursor(&self) -> (i32, i32) {
+        let size = self.screen_size();
         if let Some((x, y)) = cursorpos() {
-            let pos = ((x - self.target.x).round() as i32, (y - self.target.y).round() as i32);
+            let pos = clamp_point(
+                ((x - self.target.x).round() as i32, (y - self.target.y).round() as i32),
+                size,
+            );
             self.last.set(pos);
             return pos;
         }
-        self.last.get()
+        clamp_point(self.last.get(), size)
     }
 
     /// Re-read the monitor layout at most every 2 s, so a scale change,
@@ -723,11 +832,28 @@ impl Uinput {
         }
     }
 
-    /// Refuse to send text or Unicode keys unless the virtual keyboard is
-    /// confirmed on a US layout: the codes sent are US-layout codes, and
-    /// Hyprland applies the user's layout on top (on German QWERTZ, "yes"
-    /// would come out "zes"). Only a confirmed US layout is cached, for 2 s;
-    /// a verdict that cannot be told is re-read once after 200 ms, then
+    /// Whether a modifier is held down on the device: a character press with
+    /// one held is a combo, not typed text (see [`unicode_press_allowed`]).
+    fn holds_modifier(&self) -> bool {
+        self.held
+            .codes
+            .iter()
+            .any(|code| MODIFIER_CODES.contains(&KeyCode(*code)))
+    }
+
+    /// Whether a layout read within the 2 s cache confirmed the US layout;
+    /// only a confirmed layout is cached (see [`Uinput::ensure_us_layout`]).
+    fn layout_us_confirmed(&self) -> bool {
+        self.layout_checked_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+    }
+
+    /// Refuse typed text unless the virtual keyboard is confirmed on a US
+    /// layout: the codes sent are US-layout codes, and Hyprland applies the
+    /// user's layout on top (on German QWERTZ, "yes" would come out "zes").
+    /// Character presses that are combos are exempt — see
+    /// [`unicode_press_allowed`]. Only a confirmed US layout is cached, for
+    /// 2 s; a verdict that cannot be told is re-read once after 200 ms, then
     /// refused — the check fails closed.
     fn ensure_us_layout(&mut self) -> anyhow::Result<()> {
         if self
@@ -742,8 +868,8 @@ impl Uinput {
                 Ok(())
             }
             Some((keymap, false)) => bail!(
-                "cannot type: the active keyboard layout is {keymap}, \
-                 and this backend sends US key codes"
+                "typing text needs the English (US) keyboard layout (active: {keymap}); \
+                 switch layout or use enigo"
             ),
             None => {
                 // Cannot tell yet (hyprctl failed, bad JSON, or the keyboard
@@ -755,8 +881,8 @@ impl Uinput {
                     return Ok(());
                 }
                 bail!(
-                    "cannot type: could not confirm a US keyboard layout for \
-                     the virtual keyboard"
+                    "typing text needs the English (US) keyboard layout (active: could not \
+                     be read); switch layout or use enigo"
                 )
             }
         }
@@ -853,7 +979,8 @@ impl Uinput {
     }
 
     /// Press or release a key. Keys that need Shift (shifted characters) get
-    /// KEY_LEFTSHIFT pressed before them on down, released after on up.
+    /// KEY_LEFTSHIFT pressed before them on down, released after on up. A
+    /// lone character press accounts for CapsLock, as [`Uinput::text`] does.
     ///
     /// On error, only what this call started to press is released.
     pub fn key(&mut self, k: Key, down: bool) -> anyhow::Result<()> {
@@ -863,21 +990,41 @@ impl Uinput {
     }
 
     fn key_inner(&mut self, k: Key, down: bool) -> anyhow::Result<()> {
-        let Some((code, shift)) = enigo_key(k) else {
+        let Some((code, mut shift)) = enigo_key(k) else {
             bail!("unsupported key: {k:?}");
         };
-        // Named keys are layout-independent; a lone character is not.
-        if matches!(k, Key::Unicode(_)) {
-            self.ensure_us_layout()?;
+        // Named keys are layout-independent. A character press is typed text
+        // unless a modifier is held, making it a combo: combos go on any
+        // layout, so the layout is not even read for one — a layout read must
+        // never stall a shortcut.
+        if let Key::Unicode(c) = k {
+            if down
+                && !unicode_press_allowed(self.holds_modifier(), self.layout_us_confirmed())
+            {
+                self.ensure_us_layout()?;
+            }
+            if !self.holds_modifier() {
+                // A lone character is typed text, so CapsLock inverts the
+                // case of letters exactly as it does in [`Uinput::text_inner`].
+                // The state is re-read on the release too; a toggle between
+                // press and release is a race no bookkeeping can catch.
+                let capslock_on = capslock_led_on().unwrap_or(false);
+                shift = typed_shift(c, shift, capslock_on);
+            }
         }
         if shift && down {
             self.emit_key(KeyCode::KEY_LEFTSHIFT, true)?;
         }
-        self.emit_key(code, down)?;
+        let result = self.emit_key(code, down);
         if shift && !down {
-            self.emit_key(KeyCode::KEY_LEFTSHIFT, false)?;
+            // The Shift release must run even when the key's own release
+            // failed: Shift was already held when this call started, so the
+            // caller's cleanup cannot retry it.
+            let shift_result = self.emit_key(KeyCode::KEY_LEFTSHIFT, false);
+            result.and(shift_result)
+        } else {
+            result
         }
-        Ok(())
     }
 
     /// Type a string. Every character is checked first: if one is not on the
@@ -894,12 +1041,18 @@ impl Uinput {
         let mut mapped = Vec::with_capacity(s.chars().count());
         for c in s.chars() {
             match char_key(c) {
-                Some(pair) => mapped.push(pair),
+                Some(pair) => mapped.push((c, pair)),
                 None => bail!("cannot type {c:?}: not on a US keyboard layout"),
             }
         }
         self.ensure_us_layout()?;
-        for (code, shift) in mapped {
+        // CapsLock inverts the case of typed letters: when it is on, the
+        // shift flag of every letter flips ([`typed_shift`]). When the state
+        // cannot be read — no capslock LED found — it is treated as off, and
+        // the text keeps the case it was given.
+        let capslock_on = capslock_led_on().unwrap_or(false);
+        for (c, (code, shift)) in mapped {
+            let shift = typed_shift(c, shift, capslock_on);
             if shift {
                 self.emit_key(KeyCode::KEY_LEFTSHIFT, true)?;
             }
@@ -927,11 +1080,11 @@ impl Uinput {
     /// stay held — another Controller may still be holding them.
     fn release_pressed_since(&mut self, snapshot: &[u16]) {
         for code in self.held.pressed_since(snapshot) {
-            let event = InputEvent::new(EventType::KEY.0, code, 0);
-            // A release that fails stays held, so a later cleanup retries it.
-            if self.dev.emit(&[event]).is_ok() {
-                self.held.release(code);
-            }
+            // Cleanup errors are ignored, but the bookkeeping is
+            // [`Uinput::emit_key`]'s: a failed release still forgets the
+            // code, or it would sit in every later snapshot and no cleanup
+            // would ever retry it.
+            let _ = self.emit_key(KeyCode(code), false);
         }
     }
 
@@ -939,12 +1092,13 @@ impl Uinput {
         let event = InputEvent::new(EventType::KEY.0, code.0, i32::from(down));
         let result = self.dev.emit(&[event]);
         match (down, &result) {
-            // Record a press only once the kernel accepted it; a release is
-            // forgotten only once it succeeds, so a failed one is retried by
-            // a later cleanup.
+            // Record a press only once the kernel accepted it. A release is
+            // forgotten whether it succeeded or not: the device lives as long
+            // as the process, and a code stuck in `held` would sit in every
+            // later snapshot, so no cleanup would ever retry it.
             (true, Ok(())) => self.held.press(code.0),
-            (false, Ok(())) => self.held.release(code.0),
-            _ => {}
+            (true, Err(_)) => {}
+            (false, _) => self.held.release(code.0),
         }
         result.map_err(|e| anyhow!("uinput: {e}"))
     }
@@ -1434,6 +1588,42 @@ mod tests {
         // Not listed, or not parseable: cannot tell.
         assert_eq!(layout_is_us(US, "some-other-keyboard"), None);
         assert_eq!(layout_is_us("not json", "open-skydive-virtual-input"), None);
+    }
+
+    #[test]
+    fn unicode_press_gate_allows_combos_on_any_layout() {
+        // A combo goes out on any layout: the codes are positions, and
+        // Hyprland applies the active layout on top, so ctrl+<letter>
+        // presses the key in the US position.
+        assert!(unicode_press_allowed(true, true));
+        assert!(unicode_press_allowed(true, false));
+        // Typed text only on a confirmed US layout.
+        assert!(unicode_press_allowed(false, true));
+        assert!(!unicode_press_allowed(false, false));
+    }
+
+    #[test]
+    fn typed_shift_inverts_letters_under_capslock() {
+        // CapsLock off: the shift flag stands.
+        assert!(!typed_shift('a', false, false));
+        assert!(typed_shift('A', true, false));
+        // CapsLock on: the case of letters flips.
+        assert!(typed_shift('a', false, true));
+        assert!(!typed_shift('A', true, true));
+        // Everything else stands: digits and punctuation have no case.
+        assert!(!typed_shift('1', false, true));
+        assert!(typed_shift('!', true, true));
+        assert!(!typed_shift(' ', false, true));
+    }
+
+    #[test]
+    fn clamp_point_clamps_into_the_target() {
+        // Inside stays.
+        assert_eq!(clamp_point((3, 4), (10, 10)), (3, 4));
+        // Outside is pulled to the edges: a pointer on another monitor.
+        assert_eq!(clamp_point((-5, 12), (10, 10)), (0, 9));
+        // A degenerate size cannot panic.
+        assert_eq!(clamp_point((3, 4), (0, 0)), (0, 0));
     }
 
     /// Hardware test: on every monitor, the real pointer must land where it
