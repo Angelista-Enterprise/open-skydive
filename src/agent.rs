@@ -23,6 +23,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod live;
+#[cfg(target_os = "linux")]
+mod linux_apps;
 
 #[derive(Debug, Clone)]
 pub enum AgentCmd {
@@ -2521,7 +2523,12 @@ fn open_app(name: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+fn open_app(name: &str) -> Result<()> {
+    linux_apps::open_app(name)
+}
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
 fn open_app(name: &str) -> Result<()> {
     let bin = name.to_lowercase().replace(' ', "-");
     std::process::Command::new("gtk-launch")
@@ -2572,7 +2579,11 @@ fn open_url_in(url: &str, browser: &str) -> Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_apps::open_url_in(url, browser)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = browser;
         open_target(url)
