@@ -1,8 +1,8 @@
 //! The Linux capture backend: `grim` grabs on Hyprland.
 //!
 //! On Hyprland xcap's screenshot-portal capture takes seconds per frame and
-//! returns a wrongly cropped, offset image; `grim -o <output> -s 1 -t ppm -`
-//! captures one monitor at its logical size correctly in a fraction of that.
+//! returns a wrongly cropped, offset image; `grim -o <output> -t ppm -`
+//! captures one monitor correctly at its physical size in a fraction of that.
 //! [`grab`] runs it and [`parse_ppm`] turns its binary PPM (P6, 8-bit RGB)
 //! into an RGBA image.
 
@@ -153,14 +153,16 @@ impl Drop for ReapGuard {
 }
 
 /// One `grim` grab of the monitor named `output`, as an RGBA image at the
-/// monitor's logical size.
+/// monitor's physical size.
 ///
-/// Runs `grim -o <output> -s 1 -t ppm -` and reads its PPM from stdout while
-/// grim runs. The `-s 1` scale factor captures at the monitor's logical size
-/// — the size actions use — and is the only fast factor (smaller ones scale
-/// in software); even so the image is ~14 MB for a 4K monitor, far larger
-/// than a pipe buffer, so waiting for the child to exit before reading would
-/// deadlock.
+/// Runs `grim -o <output> -t ppm -` and reads its PPM from stdout while grim
+/// runs. No `-s` scale factor is passed: grim scales in software, and that
+/// is slow on some scales (measured on a 4K monitor: 0.35 s per frame at
+/// scale 1.5, against 0.04 s at full physical resolution). The image is
+/// ~25 MB for a 4K monitor, far larger than a pipe buffer, so waiting for
+/// the child to exit before reading would deadlock. The frames are scaled
+/// down before they are encoded or shown (`encode_frame`), and input works
+/// in logical points, not frame pixels.
 ///
 /// # Errors
 ///
@@ -169,7 +171,7 @@ impl Drop for ReapGuard {
 /// includes grim's stderr), or writes something [`parse_ppm`] cannot parse.
 pub fn grab(output: &str) -> anyhow::Result<RgbaImage> {
     let child = std::process::Command::new("grim")
-        .args(["-o", output, "-s", "1", "-t", "ppm", "-"])
+        .args(["-o", output, "-t", "ppm", "-"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -327,7 +329,7 @@ mod tests {
     }
 
     /// Hardware test: `grab_main` captures the input backend's target
-    /// monitor at its logical size, with real (not flat) content, and the
+    /// monitor at its physical size, with real (not flat) content, and the
     /// feed's per-frame work stays quick. Only reads the screen; needs
     /// Hyprland and grim.
     #[test]
@@ -335,19 +337,28 @@ mod tests {
     fn hardware_grabs_the_target_monitor() {
         let _serial = crate::control::linux::HARDWARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = crate::control::linux::target_output().expect("no target monitor");
-        // The target's logical size, from the same hyprctl output the input
-        // backend reads: `parse_hyprctl_monitors` already applies the
-        // transform and the scale snapping.
+        // The target's physical size, from the same hyprctl output the input
+        // backend reads.
         let out = std::process::Command::new("hyprctl")
             .args(["monitors", "-j"])
             .output()
             .expect("could not run hyprctl");
         assert!(out.status.success(), "hyprctl monitors failed");
-        let json = String::from_utf8(out.stdout).expect("hyprctl JSON is not UTF-8");
-        let (_, target, _) =
-            crate::control::linux::parse_hyprctl_monitors(&json, Some(&name))
-                .expect("the target monitor is not listed");
-        let (w, h) = (target.w.round() as u32, target.h.round() as u32);
+        let monitors: Vec<serde_json::Value> =
+            serde_json::from_slice(&out.stdout).expect("invalid hyprctl JSON");
+        let monitor = monitors
+            .iter()
+            .find(|m| m["name"].as_str() == Some(name.as_str()))
+            .unwrap_or_else(|| panic!("hyprctl lists no monitor named {name}"));
+        let (width, height) = (
+            monitor["width"].as_u64().expect("monitor has no width"),
+            monitor["height"].as_u64().expect("monitor has no height"),
+        );
+        // A 90/270-degree rotation (transform 1/3/5/7) swaps the axes.
+        let (w, h) = match monitor["transform"].as_i64().unwrap_or(0) {
+            1 | 3 | 5 | 7 => (height as u32, width as u32),
+            _ => (width as u32, height as u32),
+        };
 
         for _ in 0..10 {
             let img = crate::capture::grab_main().expect("grab_main failed");
