@@ -990,12 +990,13 @@ fn hypr_monitor_names() -> Vec<String> {
     monitors.into_iter().map(|m| m.name).collect()
 }
 
+// The hardware tests move the real pointer and keyboard; parallel runs would interfere.
+#[cfg(test)]
+pub(crate) static HARDWARE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // The hardware tests move the real pointer and keyboard; parallel runs would interfere.
-    static HARDWARE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Real `hyprctl monitors -j` output: two 4K monitors at fractional scale.
     const MONITORS_JSON: &str = r#"[{"id":0,"name":"DP-6","width":3840,"height":2160,"scale":1.33,"x":2560,"y":0,"transform":0,"focused":false},{"id":1,"name":"DP-10","width":3840,"height":2160,"scale":1.50,"x":0,"y":184,"transform":0,"focused":true}]"#;
@@ -1345,7 +1346,7 @@ mod tests {
     #[test]
     #[ignore = "moves the real pointer; needs Hyprland and write access to /dev/uinput"]
     fn hardware_pointer_lands_where_asked() {
-        let _serial = HARDWARE.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = HARDWARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // (monitor, asked point, cursor read back), monitor-relative points.
         type Record = (String, (i32, i32), (i32, i32));
         let mut records: Vec<Record> = Vec::new();
@@ -1386,10 +1387,11 @@ mod tests {
     #[test]
     #[ignore = "opens a kitty window, clicks and types into it; needs Hyprland, kitty and /dev/uinput"]
     fn hardware_click_and_type_into_a_terminal() {
-        let _serial = HARDWARE.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = HARDWARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         #[derive(serde::Deserialize)]
         struct ProbeClient {
             class: String,
+            address: String,
             at: [f64; 2],
             size: [f64; 2],
             monitor: i32,
@@ -1443,6 +1445,15 @@ mod tests {
                 bail!("osd-probe window never appeared: is kitty installed? is this Hyprland?");
             };
 
+            // The probe must not depend on window stacking: float and pin
+            // it, so whatever else is on the screen cannot cover it.
+            let addr = format!("address:{}", client.address);
+            let _ = hyprctl(&["dispatch", "setfloating", &addr]);
+            let _ = hyprctl(&["dispatch", "pin", &addr]);
+            std::thread::sleep(Duration::from_millis(200));
+            // Floating moves and resizes the window: read its place again.
+            let client = find_client().unwrap_or(client);
+
             // The monitor the window sits on, the device for it, and the
             // window's centre in monitor-relative points.
             let monitors_out = std::process::Command::new("hyprctl")
@@ -1489,13 +1500,15 @@ mod tests {
         }
         let _ = child.kill();
 
-        // Only now may asserts run.
+        // Only now may asserts run. The file is read, then removed, so it
+        // is gone even when the assert fails.
         if let Err(e) = probe {
+            let _ = std::fs::remove_file(&path);
             panic!("the hardware probe failed: {e:#}");
         }
         let content = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
-        assert_eq!(content, "Hello, World! 123 _+{}\n");
         let _ = std::fs::remove_file(&path);
+        assert_eq!(content, "Hello, World! 123 _+{}\n");
     }
 }
