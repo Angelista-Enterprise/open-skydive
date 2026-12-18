@@ -5,7 +5,17 @@
 //! captures one monitor correctly at its physical size in a fraction of that.
 //! [`grab`] runs it and [`parse_ppm`] turns its binary PPM (P6, 8-bit RGB)
 //! into an RGBA image.
+//!
+//! The blanking of Open Skydive's own windows is Hyprland-only; everywhere
+//! else the capture excludes them itself (`excludes_own_windows` in
+//! [`crate::capture`]). [`own_windows`] finds our windows by this process's
+//! pid — all of open-skydive's windows are viewports of one process, so a
+//! second instance's windows are not blanked — and [`blank_rects`] paints
+//! them over, except the full-screen overlay, which would blank the whole
+//! frame.
 
+use crate::control::linux::Rect;
+use crate::ui::OVERLAY_TITLE;
 use anyhow::{Context, anyhow, bail};
 use image::RgbaImage;
 use std::io::Read;
@@ -258,6 +268,244 @@ pub fn grab(output: &str) -> anyhow::Result<RgbaImage> {
     parse_ppm(&bytes)
 }
 
+/// One entry of `hyprctl clients -j`, as far as the blanking cares: which
+/// process owns it (Hyprland can report -1 or 0), its title, its place and
+/// size in global logical points, whether it is mapped, shown, pinned or
+/// fullscreen, and the workspace it is on. Entries missing a required field
+/// (`at`, `size` or `workspace`) or with a wrong type are skipped by the
+/// caller; unknown fields are ignored.
+#[derive(serde::Deserialize)]
+struct Client {
+    #[serde(default)]
+    pid: i64,
+    #[serde(default)]
+    title: String,
+    at: [f64; 2],
+    size: [f64; 2],
+    #[serde(default)]
+    mapped: bool,
+    /// A build of Hyprland that does not report it leaves it out; then the
+    /// window counts as shown.
+    #[serde(default)]
+    hidden: bool,
+    /// Pinned windows stay on every workspace of their monitor, so they are
+    /// visible whatever workspace they belong to.
+    #[serde(default)]
+    pinned: bool,
+    /// A number, not a bool: non-zero means fullscreen.
+    #[serde(default)]
+    fullscreen: i64,
+    workspace: Workspace,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct Workspace {
+    #[serde(default)]
+    id: i64,
+}
+
+/// The rects of this process's own windows that must not show up in the
+/// frames, relative to `monitor` and clipped to it, as whole pixels.
+///
+/// A client counts when its `pid` is `pid`, it is mapped and not hidden, its
+/// title is not [`OVERLAY_TITLE`], and it is on the workspace
+/// `active_workspace_id`, on the open special workspace
+/// (`special_workspace_id`; 0 when none is open), or pinned — pinned windows
+/// are visible on every workspace of their monitor, so they count wherever
+/// they intersect `monitor`.
+///
+/// Exception: when no special workspace is open and another process has a
+/// fullscreen window on the active workspace, only our pinned windows count:
+/// the fullscreen app is drawn over our unpinned windows, so blanking them
+/// would paint grey over the visible app.
+///
+/// `at`/`size` are global logical points; the rect is `at` minus the
+/// monitor's top-left, clipped to the monitor (the start floored, the end
+/// ceiled); rects that end up empty are skipped. Bad JSON gives an empty
+/// Vec.
+fn own_window_rects(
+    clients_json: &str,
+    pid: i64,
+    monitor: Rect,
+    active_workspace_id: i64,
+    special_workspace_id: i64,
+) -> Vec<(u32, u32, u32, u32)> {
+    let values: Vec<serde_json::Value> =
+        serde_json::from_str(clients_json).unwrap_or_default();
+    // Entries that do not parse are skipped, not fatal for the rest.
+    let clients: Vec<Client> = values
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect();
+    // Another process's fullscreen window on the active workspace is drawn
+    // over our unpinned windows (see above); an open special workspace is
+    // drawn over everything, so then the exception does not apply.
+    let covered = special_workspace_id == 0
+        && clients
+            .iter()
+            .any(|c| c.pid != pid && c.workspace.id == active_workspace_id && c.fullscreen != 0);
+    let mut out = Vec::new();
+    for c in clients {
+        if c.pid != pid || !c.mapped || c.hidden || c.title == OVERLAY_TITLE {
+            continue;
+        }
+        if covered && !c.pinned {
+            continue;
+        }
+        // Into monitor-relative points, then clipped to the monitor.
+        let gx = c.at[0] - monitor.x;
+        let gy = c.at[1] - monitor.y;
+        let x0 = gx.floor().max(0.0);
+        let y0 = gy.floor().max(0.0);
+        let x1 = (gx + c.size[0]).ceil().min(monitor.w);
+        let y1 = (gy + c.size[1]).ceil().min(monitor.h);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let on_workspace = c.workspace.id == active_workspace_id
+            || (special_workspace_id != 0 && c.workspace.id == special_workspace_id);
+        if on_workspace || c.pinned {
+            out.push((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32));
+        }
+    }
+    out
+}
+
+/// Paint each rect of `img` a flat dark grey, so Open Skydive's own windows
+/// do not show up in the frames the model sees. A rect is (x, y, w, h) in
+/// image pixels and may hang off any edge; the part inside the image is
+/// filled.
+pub fn blank_rects(img: &mut RgbaImage, rects: &[(u32, u32, u32, u32)]) {
+    let blank = image::Rgba([24, 24, 27, 255]);
+    for &(x, y, w, h) in rects {
+        // Clip to the image first; a rect that misses it entirely is empty.
+        let x1 = x.saturating_add(w).min(img.width());
+        let y1 = y.saturating_add(h).min(img.height());
+        if x1 <= x || y1 <= y {
+            continue;
+        }
+        // Only the rows and columns the rect covers.
+        for (_, row) in img.enumerate_rows_mut().skip(y as usize).take((y1 - y) as usize) {
+            for (_, _, p) in row.skip(x as usize).take((x1 - x) as usize) {
+                *p = blank;
+            }
+        }
+    }
+}
+
+/// How long a read of the own-window rects is cached — and how long a failed
+/// attempt is left alone: windows move rarely and each read spawns two
+/// hyprctl processes, so neither a success nor a failure is retried within
+/// this window.
+const OWN_WINDOW_REFRESH: Duration = Duration::from_millis(500);
+
+/// A monitor nobody could read: zero-sized, so nothing is scaled or blanked
+/// with it.
+const NO_MONITOR: Rect = Rect {
+    x: 0.0,
+    y: 0.0,
+    w: 0.0,
+    h: 0.0,
+};
+
+/// The own-window rects of the last target, the state they were computed
+/// for, and when the last read was attempted.
+struct OwnWindowCache {
+    /// The target name, the monitor rect the rects are relative to, the
+    /// active workspace id and the open special workspace id (0 when none):
+    /// a change in any of them means a refresh.
+    key: (String, Rect, i64, i64),
+    /// The last read attempt, success or failure.
+    last_attempt: Option<Instant>,
+    rects: Vec<(u32, u32, u32, u32)>,
+}
+
+static OWN_WINDOWS: parking_lot::Mutex<OwnWindowCache> = parking_lot::Mutex::new(OwnWindowCache {
+    key: (String::new(), NO_MONITOR, 0, 0),
+    last_attempt: None,
+    rects: Vec::new(),
+});
+
+/// The active and the open special workspace ids of the monitor named
+/// `name`, from `hyprctl monitors -j` output; `None` if that monitor is not
+/// listed or the JSON cannot be parsed. A missing `specialWorkspace` (or id
+/// 0) means none is open, reported as 0.
+fn workspaces(monitors_json: &str, name: &str) -> Option<(i64, i64)> {
+    #[derive(serde::Deserialize)]
+    struct Monitor {
+        name: String,
+        #[serde(rename = "activeWorkspace", default)]
+        active_workspace: Workspace,
+        #[serde(rename = "specialWorkspace", default)]
+        special_workspace: Workspace,
+    }
+    let monitors: Vec<Monitor> = serde_json::from_str(monitors_json).ok()?;
+    monitors
+        .iter()
+        .find(|m| m.name == name)
+        .map(|m| (m.active_workspace.id, m.special_workspace.id))
+}
+
+/// The rects of this process's own windows on the target monitor `target`
+/// (relative to it, clipped to it), with the monitor's logical rect.
+///
+/// Our windows are found by this process's pid: all of open-skydive's
+/// windows are viewports of one process (the bar is the main viewport, the
+/// chat window and the overlay deferred ones), so a second instance's
+/// windows have another pid and are not blanked.
+///
+/// Reads `hyprctl monitors -j` and `hyprctl clients -j` — two processes per
+/// refresh — at most every [`OWN_WINDOW_REFRESH`]. The cache holds the rects
+/// with the target monitor's rect, its active workspace id and its open
+/// special workspace id; a change in any of them means a refresh. No read
+/// starts within [`OWN_WINDOW_REFRESH`] of the last attempt, success or
+/// failure; on failure the last good rects are kept while the target name
+/// still matches, else none are returned: the frame then simply still shows
+/// our windows, as it does without this.
+pub fn own_windows(target: &str) -> (Vec<(u32, u32, u32, u32)>, Rect) {
+    {
+        let cache = OWN_WINDOWS.lock();
+        if cache.last_attempt.is_some_and(|t| t.elapsed() < OWN_WINDOW_REFRESH) {
+            // Within the window: no new read, success or failure. Serve the
+            // cache while its target still matches.
+            if cache.key.0 == target {
+                return (cache.rects.clone(), cache.key.1);
+            }
+            return (Vec::new(), NO_MONITOR);
+        }
+    }
+    // Stamp before the reads, so a hyprctl that fails is not retried on
+    // every frame (the choice `Uinput::refresh` makes).
+    OWN_WINDOWS.lock().last_attempt = Some(Instant::now());
+    let read = (|| {
+        let monitors = crate::control::linux::hyprctl(&["monitors", "-j"])?;
+        let clients = crate::control::linux::hyprctl(&["clients", "-j"])?;
+        let (_, monitor, _) =
+            crate::control::linux::parse_hyprctl_monitors(&monitors, Some(target)).ok()?;
+        let (active, special) = workspaces(&monitors, target)?;
+        let rects =
+            own_window_rects(&clients, std::process::id() as i64, monitor, active, special);
+        Some((rects, monitor, active, special))
+    })();
+    match read {
+        Some((rects, monitor, active, special)) => {
+            let mut cache = OWN_WINDOWS.lock();
+            cache.key = (target.to_string(), monitor, active, special);
+            cache.rects = rects.clone();
+            (rects, monitor)
+        }
+        // A failed read keeps the last rects for this target, else none.
+        None => {
+            let cache = OWN_WINDOWS.lock();
+            if cache.key.0 == target {
+                (cache.rects.clone(), cache.key.1)
+            } else {
+                (Vec::new(), NO_MONITOR)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +535,153 @@ mod tests {
     fn rejects_truncated_pixel_data() {
         // The header says 6 bytes of pixels; only 3 follow.
         assert!(parse_ppm(b"P6\n2 1\n255\n\xFF\x00\x00").is_err());
+    }
+
+    /// A `hyprctl clients -j` sample: our bar and our chat on the active
+    /// workspace (the chat hangs off the monitor's right edge and its edges
+    /// are fractional), our overlay (full screen: must not be blanked),
+    /// another app's window, one of ours on another workspace, and one of
+    /// ours hidden.
+    const CLIENTS_JSON: &str = r#"[
+      {"pid":4242,"title":"Open Skydive Bar","at":[2600,40],"size":[800,60],"mapped":true,"hidden":false,"workspace":{"id":2,"name":"2"}},
+      {"pid":4242,"title":"Open Skydive","at":[5300.5,100.5],"size":[399.2,199.7],"mapped":true,"hidden":false,"workspace":{"id":2,"name":"2"}},
+      {"pid":4242,"title":"Open Skydive Overlay","at":[0,0],"size":[2880,1620],"mapped":true,"hidden":false,"workspace":{"id":2,"name":"2"}},
+      {"pid":999,"title":"Firefox","at":[2700,300],"size":[600,400],"mapped":true,"hidden":false,"workspace":{"id":2,"name":"2"}},
+      {"pid":4242,"title":"Open Skydive","at":[2600,800],"size":[400,300],"mapped":true,"hidden":false,"workspace":{"id":7,"name":"7"}},
+      {"pid":4242,"title":"Open Skydive Bar","at":[3000,900],"size":[400,300],"mapped":true,"hidden":true,"workspace":{"id":2,"name":"2"}}
+    ]"#;
+
+    /// The monitor of the sample: DP-6's place in the two-monitor layout of
+    /// `control::linux`'s tests (2560, 0, 2880, 1620).
+    fn sample_monitor() -> Rect {
+        Rect {
+            x: 2560.0,
+            y: 0.0,
+            w: 2880.0,
+            h: 1620.0,
+        }
+    }
+
+    #[test]
+    fn own_window_rects_keeps_only_bar_and_chat() {
+        // Only the bar and the chat come back: not the overlay, not another
+        // app's window, not ours on another workspace, not ours hidden. The
+        // bar is monitor-relative (2600 - 2560 = 40); the chat starts
+        // fractional (floored) and hangs off the right edge (its end,
+        // 2740.5 + 399.2 = 3139.7, ceiled to 3140 and clipped to 2880).
+        // No special workspace is open (0).
+        assert_eq!(
+            own_window_rects(CLIENTS_JSON, 4242, sample_monitor(), 2, 0),
+            vec![(40, 40, 800, 60), (2740, 100, 140, 201)]
+        );
+    }
+
+    #[test]
+    fn own_window_rects_on_bad_json_is_empty() {
+        assert!(own_window_rects("not json", 4242, sample_monitor(), 2, 0).is_empty());
+        assert!(own_window_rects("[]", 4242, sample_monitor(), 2, 0).is_empty());
+    }
+
+    #[test]
+    fn own_window_rects_include_a_pinned_window_on_another_workspace() {
+        // A pinned window stays visible on every workspace of its monitor,
+        // so it counts on another workspace too — but only where it
+        // intersects the monitor: the one at (0, 0) is left of it.
+        let json = r#"[
+          {"pid":4242,"title":"Open Skydive Bar","at":[2600,40],"size":[800,60],"mapped":true,"pinned":true,"workspace":{"id":7}},
+          {"pid":4242,"title":"Open Skydive","at":[0,0],"size":[100,100],"mapped":true,"pinned":true,"workspace":{"id":7}}
+        ]"#;
+        assert_eq!(
+            own_window_rects(json, 4242, sample_monitor(), 2, 0),
+            vec![(40, 40, 800, 60)]
+        );
+    }
+
+    #[test]
+    fn own_window_rects_include_a_window_on_the_open_special_workspace() {
+        let json = r#"[
+          {"pid":4242,"title":"Open Skydive","at":[2700,200],"size":[300,200],"mapped":true,"workspace":{"id":5}}
+        ]"#;
+        // The special workspace is open (id 5): the window counts.
+        assert_eq!(
+            own_window_rects(json, 4242, sample_monitor(), 2, 5),
+            vec![(140, 200, 300, 200)]
+        );
+        // No special workspace open: it does not.
+        assert!(own_window_rects(json, 4242, sample_monitor(), 2, 0).is_empty());
+    }
+
+    #[test]
+    fn own_window_rects_under_a_fullscreen_app_keep_only_pinned_ones() {
+        let json = r#"[
+          {"pid":4242,"title":"Open Skydive Bar","at":[2600,40],"size":[800,60],"mapped":true,"workspace":{"id":2}},
+          {"pid":4242,"title":"Open Skydive Bar","at":[3000,900],"size":[400,300],"mapped":true,"pinned":true,"workspace":{"id":7}},
+          {"pid":999,"title":"Firefox","at":[2560,0],"size":[2880,1620],"mapped":true,"fullscreen":1,"workspace":{"id":2}}
+        ]"#;
+        // No special workspace open and another app fullscreen on the active
+        // workspace: only our pinned window is blanked, the fullscreen app
+        // is drawn over the unpinned bar.
+        assert_eq!(
+            own_window_rects(json, 4242, sample_monitor(), 2, 0),
+            vec![(440, 900, 400, 300)]
+        );
+        // With the special workspace open the exception does not apply: the
+        // bar counts again.
+        assert_eq!(
+            own_window_rects(json, 4242, sample_monitor(), 2, 5),
+            vec![(40, 40, 800, 60), (440, 900, 400, 300)]
+        );
+    }
+
+    #[test]
+    fn own_window_rects_skip_entries_that_do_not_parse() {
+        // pid -1 (Hyprland can report it) and a missing title parse and are
+        // handled; an entry with a wrong field type is skipped without
+        // stopping the others.
+        let json = r#"[
+          {"pid":-1,"title":"Open Skydive Bar","at":[2600,40],"size":[800,60],"mapped":true,"workspace":{"id":2}},
+          {"pid":4242,"at":[2600,300],"size":[100,50],"mapped":true,"workspace":{"id":2}},
+          {"pid":4242,"title":"Open Skydive Bar","at":[2600,700],"size":"big","mapped":true,"workspace":{"id":2}},
+          {"pid":4242,"title":"Open Skydive","at":[2600,500],"size":[200,100],"mapped":true,"workspace":{"id":2}}
+        ]"#;
+        assert_eq!(
+            own_window_rects(json, 4242, sample_monitor(), 2, 0),
+            vec![(40, 300, 100, 50), (40, 500, 200, 100)]
+        );
+    }
+
+    #[test]
+    fn blank_rects_fills_the_rect_and_leaves_the_rest() {
+        let mut img = RgbaImage::from_pixel(10, 10, image::Rgba([200, 100, 50, 255]));
+        blank_rects(&mut img, &[(2, 3, 4, 4)]);
+        for y in 3..7 {
+            for x in 2..6 {
+                assert_eq!(
+                    img.get_pixel(x, y),
+                    &image::Rgba([24, 24, 27, 255]),
+                    "pixel {x},{y} inside the rect"
+                );
+            }
+        }
+        // Outside: untouched, on every side of the rect.
+        for (x, y) in [(0, 0), (1, 3), (6, 3), (2, 2), (2, 7), (9, 9)] {
+            assert_eq!(
+                img.get_pixel(x, y),
+                &image::Rgba([200, 100, 50, 255]),
+                "pixel {x},{y} outside the rect"
+            );
+        }
+    }
+
+    #[test]
+    fn blank_rects_clip_a_rect_that_hangs_off_the_image() {
+        let mut img = RgbaImage::from_pixel(10, 10, image::Rgba([200, 100, 50, 255]));
+        // Off the bottom-right corner: no panic, only the part inside is
+        // filled; an empty rect changes nothing.
+        blank_rects(&mut img, &[(8, 8, 100, 100), (0, 0, 0, 0)]);
+        assert_eq!(img.get_pixel(8, 8), &image::Rgba([24, 24, 27, 255]));
+        assert_eq!(img.get_pixel(9, 9), &image::Rgba([24, 24, 27, 255]));
+        assert_eq!(img.get_pixel(0, 0), &image::Rgba([200, 100, 50, 255]));
     }
 
     /// Wait (up to 1 s) for the process with `pid` to leave /proc: a reaped
