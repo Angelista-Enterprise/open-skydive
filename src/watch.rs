@@ -17,10 +17,15 @@ mod linux;
 const POLL: Duration = Duration::from_millis(12);
 const DOUBLE_ESC: Duration = Duration::from_millis(600);
 /// Movement beyond this many points from where the agent left the cursor
-/// counts as the user taking over.
-const TAKEOVER_DISTANCE: i32 = 8;
+/// counts as the user taking over; on the Linux evdev path it is also the
+/// total distance the user's motion must add up to within the motion window.
+pub(crate) const TAKEOVER_DISTANCE: i32 = 8;
 /// After our own input, how long the pointer may still be moving because of it.
 const SETTLE: Duration = Duration::from_millis(120);
+/// Shown when no input device could be read at startup; withdrawn again as
+/// soon as a reader is running, so it does not outlive the problem.
+#[cfg(target_os = "linux")]
+const NO_INPUT_NOTICE: &str = "Cannot read the input devices, so takeover detection, double-Esc and the hotkey are off. Add your user to the `input` group, log out and back in, then restart.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hotkey {
@@ -163,17 +168,11 @@ pub fn start(shared: Arc<Shared>) {
 fn run(shared: Arc<Shared>) {
     #[cfg(target_os = "linux")]
     if std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.is_empty()) {
-        match linux::EvdevInput::start() {
-            Some(input) => return run_evdev(shared, input),
-            None => {
-                shared.notice(
-                    "Cannot read the input devices, so takeover detection, double-Esc and the \
-                     hotkey are off. Add your user to the `input` group, log out and back in, \
-                     then restart.",
-                );
-                return;
-            }
+        let input = linux::EvdevInput::start();
+        if !input.has_readers() {
+            shared.notice(NO_INPUT_NOTICE);
         }
+        return run_evdev(shared, input);
     }
     let Some(dev) = DeviceState::checked_new() else {
         shared.notice(
@@ -242,15 +241,6 @@ fn run(shared: Arc<Shared>) {
     }
 }
 
-/// The takeover motion window: a deliberate nudge produces many motion
-/// batches within 150 ms; a single stray event does not.
-#[cfg(target_os = "linux")]
-const USER_MOTION_WINDOW: Duration = Duration::from_millis(150);
-/// How many batches within [`USER_MOTION_WINDOW`] count as a takeover: a
-/// deliberate nudge produces many batches within that time; a single stray
-/// event does not.
-#[cfg(target_os = "linux")]
-const USER_MOTION_BATCHES: usize = 3;
 /// After a review is approved, a pause is resumed or the agent first acts,
 /// input that was meant for that (moving to the button, the click) must not
 /// count as taking over again.
@@ -281,16 +271,31 @@ impl Rearm {
 
 /// The Wayland path: the user's input comes from the kernel devices through
 /// [`linux::EvdevInput`], which skips the agent's own virtual device, so any
-/// motion it sees is the user's.
+/// motion it sees is the user's. The takeover decision itself — the motion
+/// threshold, the tap window, the button presses — is made in [`linux`]'s
+/// state machine; this loop only gates its signals on the session state.
 #[cfg(target_os = "linux")]
 fn run_evdev(shared: Arc<Shared>, input: linux::EvdevInput) {
     let mut keywatch = KeyWatch::default();
     let mut rearm = Rearm {
         armed_at: Instant::now(),
     };
-    let mut last_clicks = input.clicks();
+    let mut last_takeovers = input.takeovers();
+    // If startup said the input devices could not be read, withdraw that
+    // notice as soon as a reader is actually running, so it does not claim
+    // the features are off once they work.
+    let mut notice_live = shared
+        .ui
+        .lock()
+        .notices
+        .iter()
+        .any(|n| n == NO_INPUT_NOTICE);
     loop {
         std::thread::sleep(POLL);
+        if notice_live && input.has_readers() {
+            shared.ui.lock().notices.retain(|n| n != NO_INPUT_NOTICE);
+            notice_live = false;
+        }
         let running = shared.running.load(Ordering::SeqCst);
         keywatch.step(&shared, input.keys(), false, running);
 
@@ -314,20 +319,13 @@ fn run_evdev(shared: Arc<Shared>, input: linux::EvdevInput) {
             && !live
             && !shared.takeover.load(Ordering::SeqCst)
             && !yielding;
-        let clicks = input.clicks();
-        if rearm.update(eligible, Instant::now()) {
-            let moved =
-                input.motions_since(rearm.armed_at, USER_MOTION_WINDOW) >= USER_MOTION_BATCHES;
-            let clicked = clicks > last_clicks;
-            last_clicks = clicks;
-            if moved || clicked {
-                log::info!("user took over");
-                shared.takeover.store(true, Ordering::SeqCst);
-                shared.set_status(Status::Paused);
-            }
-        } else {
-            last_clicks = clicks;
+        let takeovers = input.takeovers();
+        if rearm.update(eligible, Instant::now()) && takeovers > last_takeovers {
+            log::info!("user took over");
+            shared.takeover.store(true, Ordering::SeqCst);
+            shared.set_status(Status::Paused);
         }
+        last_takeovers = takeovers;
     }
 }
 
