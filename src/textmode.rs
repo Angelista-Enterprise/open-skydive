@@ -17,6 +17,9 @@ const KEEP: [&str; 10] = ["click", "scroll", "type_text", "key", "wait", "open_a
 
 /// The controls to list: those that act first (buttons, fields, links), plain text after, at most `MAX_LISTED`.
 pub fn lean(mut elements: Vec<Element>) -> Vec<Element> {
+    // A table's cell is a child of its row and of its column: listed once.
+    let mut seen = std::collections::BTreeSet::new();
+    elements.retain(|e| seen.insert(format!("{} {} {:?}", e.role, e.label, e.frame)));
     elements.sort_by_key(|e| e.role == "AXStaticText");
     elements.truncate(MAX_LISTED);
     elements
@@ -38,6 +41,25 @@ pub fn list(window: Option<&str>, elements: &[Element]) -> String {
         out.push_str(&format!("[{}] {}\n", i + 1, e.describe()));
     }
     out
+}
+
+/// Texts of a window kept when the model leaves it, and letters of each.
+const LEFT_MAX: usize = 40;
+const LEFT_LABEL_MAX: usize = 300;
+
+/// What a window showed, as one line for the history, when the next turn is in another window. The list goes with
+/// its turn: a 35B read a delivery date in Chrome, went to TextEdit, and typed a date it made up (bench 2026-12-19).
+/// Only what it says (texts, rows, fields), not its buttons.
+pub fn left(window: &str, elements: &[Element]) -> Option<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let texts: Vec<String> = elements
+        .iter()
+        .filter(|e| matches!(e.role.as_str(), "AXStaticText" | "AXRow" | "AXCell" | "AXTextArea" | "AXTextField"))
+        .filter(|e| seen.insert(e.label.as_str()))
+        .take(LEFT_MAX)
+        .map(|e| e.label.chars().take(LEFT_LABEL_MAX).collect())
+        .collect();
+    (!texts.is_empty()).then(|| format!("You left {window}. What it showed then (its list is gone now): {}", texts.join(" | ")))
 }
 
 /// At most this many changes are said; more means a new screen, which the list itself shows.
@@ -106,25 +128,31 @@ pub fn on_text_box(call: &ToolCall, listed: &[Element]) -> bool {
 /// A click by id as the click the rest of the agent knows: the control's centre (through `to_model`) and its label.
 /// An error when the id is not in the newest list. The target names the control too: when only one is listed by
 /// that name, the name wins over the id (a 35B clicked [10] “1” for “2” on Calculator's keypad, where ids and labels
-/// are both numbers, bench 2026-12-19) and serves alone without an id. None with neither, or a target alone that
-/// is not listed once (then x and y, from a picture).
+/// are both numbers, bench 2026-12-19) and serves alone without an id. None on a picture turn with no id (then x
+/// and y); on a list turn a click must name a listed control.
 pub fn by_id(
     call: &ToolCall,
     elements: &[Element],
     to_model: impl Fn(f64, f64) -> (f64, f64),
 ) -> Option<Result<ToolCall, String>> {
     let target = call.args.get("target").and_then(Value::as_str).map(label_of);
-    let named = target.and_then(|t| {
-        let mut hits = elements.iter().take(MAX_LISTED).filter(|x| x.label.eq_ignore_ascii_case(t));
-        match (hits.next(), hits.next()) {
-            (Some(only), None) => Some(only),
-            _ => None,
-        }
-    });
+    let hits: Vec<&Element> =
+        target.map(|t| elements.iter().take(MAX_LISTED).filter(|x| x.label.eq_ignore_ascii_case(t)).collect()).unwrap_or_default();
+    // One control by that name, or one listed twice at one spot (Finder lists a file's row and the name field in it).
+    let named = hits.first().copied().filter(|f| hits.iter().all(|h| h.contains(f.center()) || f.contains(h.center())));
     // A bare number as the only target is a listed id when no control has that label (a 35B wrote {"target": "3"} for [3]).
     let numeric = target.filter(|t| named.is_none() && t.trim_matches(['[', ']']).parse::<u64>().is_ok()).map(|t| json!(t));
     let e = match call.args.get("id").cloned().or(numeric).as_ref() {
-        None => named?,
+        None if elements.is_empty() => return None,
+        // A list turn has no picture: a point would be made up (a 35B clicked x 22 y 159 for a listed file name,
+        // twice listed, and hit Chrome behind Finder, bench 2026-12-19).
+        None => match named {
+            Some(e) => e,
+            None if hits.len() > 1 => {
+                return Some(Err(format!("error: {} controls are named \u{201c}{}\u{201d} in the newest list: click one by its id", hits.len(), target.unwrap_or_default())))
+            }
+            None => return Some(Err("error: that is not in the newest list, and a list turn has no picture to click by x and y: click a listed control by its id, or call look for a picture".into())),
+        },
         Some(id) => {
             let n = id.as_u64().or_else(|| id.as_str().and_then(|s| s.trim().trim_matches(['[', ']']).parse().ok()));
             if elements.is_empty() {
@@ -183,7 +211,8 @@ mod tests {
         assert!(by_id(&call(json!({"id": 0})), &els, |x, y| (x, y)).unwrap().is_err());
         assert!(by_id(&call(json!({"id": 9})), &els, |x, y| (x, y)).unwrap().is_err());
         assert!(by_id(&call(json!({"id": 1})), &[], |x, y| (x, y)).unwrap().unwrap_err().contains("picture"));
-        assert!(by_id(&call(json!({"x": 1, "y": 2})), &els, |x, y| (x, y)).is_none());
+        assert!(by_id(&call(json!({"x": 1, "y": 2})), &[], |x, y| (x, y)).is_none(), "a picture turn clicks by x and y");
+        assert!(by_id(&call(json!({"x": 1, "y": 2, "target": "Send"})), &els, |x, y| (x, y)).unwrap().is_err(), "a list turn has no picture");
     }
 
     #[test]
@@ -194,10 +223,25 @@ mod tests {
         assert_eq!(got(json!({"id": 1, "target": "Go"})), "1", "two named Go: the id stays");
         assert_eq!(got(json!({"id": 1, "target": "Stop"})), "1");
         assert_eq!(got(json!({"target": "2"})), "2", "a listed name alone is enough");
-        assert!(by_id(&call(json!({"target": "Go"})), &els, |x, y| (x, y)).is_none());
+        assert!(by_id(&call(json!({"target": "Go"})), &els, |x, y| (x, y)).unwrap().unwrap_err().contains("2 controls"));
         assert_eq!(got(json!({"target": "3"})), "Go", "a number no control is labelled is its id");
         assert_eq!(got(json!({"target": "[4] button “2”"})), "2", "a copied list line names its label");
         assert!(by_id(&call(json!({"target": "9"})), &els, |x, y| (x, y)).unwrap().is_err());
+    }
+
+    #[test]
+    fn a_name_listed_twice_at_one_spot_is_one_control() {
+        let els = [el("AXRow", "note.txt", 0.0), el("AXTextField", "note.txt", 5.0)];
+        let got = by_id(&call(json!({"target": "note.txt", "x": 22, "y": 159})), &els, |x, y| (x, y)).unwrap().unwrap();
+        assert_eq!(got.args["x"], json!(10.0));
+    }
+
+    #[test]
+    fn a_window_left_keeps_what_it_said_once() {
+        let els = [el("AXButton", "Back", 0.0), el("AXRow", "BOX-1", 0.0), el("AXRow", "1 March", 0.0), el("AXRow", "BOX-1", 0.0)];
+        assert_eq!(left("Chrome | Deliveries", &els).unwrap(), "You left Chrome | Deliveries. What it showed then (its list is gone now): BOX-1 | 1 March");
+        assert!(left("x", &els[..1]).is_none());
+        assert_eq!(lean(els.to_vec()).len(), 3, "the same cell twice is listed once");
     }
 
     #[test]

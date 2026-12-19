@@ -995,7 +995,8 @@ mod mac {
                     out.push(Element { role, label: l.to_string(), frame });
                 }
             }
-            stack.extend(children(e.0));
+            // Reversed onto the stack, so they come off in reading order (a table listed bottom row first).
+            stack.extend(children(e.0).into_iter().rev());
         }
         out
     }

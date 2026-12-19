@@ -154,7 +154,14 @@ pub struct Agent {
     turn_sigs: Vec<u64>,
     /// A line for the next turn from the guard ("you repeated this, do something else").
     nudge: Option<String>,
+    /// Each finished task of this session as one line: what was asked and how it ended.
+    past: Vec<String>,
+    /// The window `listed` was read from.
+    listed_in: Option<String>,
 }
+
+/// Finished tasks a new task from another app is told about.
+const PAST_MAX: usize = 5;
 
 /// Earlier turns with the same actions on the same screen: this many and the next turn is told so; this many
 /// more and the task stops as failed (a 35B clicked one button 150 times, proof run 2026-12-19). By picture the
@@ -356,6 +363,8 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 state_key: 0,
                 turn_sigs: Vec::new(),
                 nudge: None,
+                past: Vec::new(),
+                listed_in: None,
             };
             agent.main_loop();
         })
@@ -540,6 +549,7 @@ impl Agent {
 
     fn reset(&mut self) {
         self.history.clear();
+        self.past.clear();
         self.pending.clear();
         self.force_hermes = false;
         let save = self.shared.config.read().privacy.save_transcripts;
@@ -745,8 +755,25 @@ impl Agent {
         self.last_turn_at = started - Duration::from_secs(2);
         self.last_input_at = None;
         self.replied = false;
+        // A task from another app is a new task: earlier ones are over, one line each, not their steps. Their steps
+        // steered it: a 35B typed the last task's 26 x 8 into an order's sum, and wrote into the note a follow-up
+        // had named (bench 2026-12-19).
+        let asked = self.pending.join(" ");
+        self.listed_in = None;
+        if self.for_app {
+            self.history.clear();
+        }
 
         let outcome = self.turns(&cfg, started);
+        let ended = match &outcome {
+            Err(e) => format!("failed: {e:#}"),
+            Ok(()) if self.shared.stop_requested() => "stopped by the user".into(),
+            Ok(()) => ended_as(&self.history),
+        };
+        self.past.push(format!("\u{201c}{asked}\u{201d}: {ended}"));
+        if self.past.len() > PAST_MAX {
+            self.past.remove(0);
+        }
         if let Err(e) = outcome {
             self.shared.push_feed(FeedKind::Error, format!("{e:#}"));
             self.log("error", &format!("{e:#}"));
@@ -823,14 +850,18 @@ impl Agent {
             // history, so the session knows what the user was doing before they asked.
             // Only with the user's words: mid-task the notes are echoes of our own actions, seconds old, and a model
             // that read them beside the fresh list redid a right sum three times (proof run, 2026-12-19).
+            if first && !self.past.is_empty() {
+                parts.push(Part::Text(format!("Earlier tasks in this session, all finished (use them only when the task below refers to them):\n{}", self.past.join("\n"))));
+            }
             let notes = self.shared.take_notes();
             if !notes.is_empty() && !said.is_empty() {
-                let mut log = format!("What happened on this Mac before now (oldest first). It is the past: an app may have closed since, so act on the screen now, not on these lines:\n{}", notes.join("\n"));
-                if notes.iter().any(|n| hides_a_value(n)) {
-                    log.push_str("\nA word in square brackets such as [amount] is a value hidden from these lines: never guess it; bring the app that line names to the front with open_app (its window is likely still open) and read the real value there first.");
-                }
+                let log = format!("What happened on this Mac before now (oldest first). It is the past: an app may have closed since, so act on the screen now, not on these lines:\n{}", notes.join("\n"));
                 self.log("notes", &log);
                 parts.push(Part::Text(log));
+            }
+            // The asking app's task can hold a hidden value too ("type 20 * [amount]", bench 2026-12-19).
+            if notes.iter().chain(said.iter()).any(|n| hides_a_value(n)) {
+                parts.push(Part::Text("A word in square brackets such as [amount] is a value hidden from these lines and the task: never guess it; bring the app that line names to the front with open_app (its window is likely still open) and read the real value there first.".into()));
             }
             for p in said.iter() {
                 if !self.replaying {
@@ -862,9 +893,14 @@ impl Agent {
                 if let Some(changed) = said.is_empty().then(|| crate::textmode::changes(&self.listed, &listed, acted == Some(true))).flatten() {
                     parts.push(Part::Text(changed));
                 }
+                let window = ax::screen_key(None);
+                if let Some(left) = self.listed_in.as_deref().filter(|w| window.as_deref() != Some(*w)).and_then(|w| crate::textmode::left(w, &self.listed)) {
+                    parts.push(Part::Text(left));
+                }
                 parts.push(Part::Text("The screen now, as a list of controls:".into()));
-                self.frames.push(Part::Text(crate::textmode::list(ax::screen_key(None).as_deref(), &listed)));
+                self.frames.push(Part::Text(crate::textmode::list(window.as_deref(), &listed)));
                 self.listed = listed;
+                self.listed_in = window;
             } else if use_eyes && cfg.eyes.is_none() && cfg.capture.text_first {
                 // A blind small model and an empty list (an app still opening, 4B bench 2026-12-19): say so, not fail.
                 self.listed.clear();
@@ -2849,6 +2885,19 @@ fn open_target(target: &str) -> Result<()> {
 /// The conversation as plain text messages, for chat mode: no images, and
 /// tool calls/results folded into text so any server accepts it without a
 /// tool list.
+/// How a task ended, from its history: the summary it was done with, else its last words.
+fn ended_as(history: &[Message]) -> String {
+    let said = history.iter().rev().find_map(|m| match m {
+        Message::Assistant { calls, text } => calls
+            .iter()
+            .find(|c| c.name == "done")
+            .and_then(|c| c.args.get("summary").and_then(|s| s.as_str()).map(str::to_string))
+            .or_else(|| Some(text.trim().to_string()).filter(|t| !t.is_empty())),
+        _ => None,
+    });
+    said.map_or("ended with no summary".into(), |s| format!("done: {s}"))
+}
+
 fn plain_history(history: &[Message]) -> Vec<Message> {
     let mut out = Vec::new();
     for m in history {

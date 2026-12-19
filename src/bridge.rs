@@ -123,8 +123,12 @@ fn pick(task: &str, said: &str) -> String {
     if task.split_whitespace().any(found) {
         return task.to_string();
     }
-    format!("{said}\n(The asking app's note: {task})")
+    // The note is the app's own reading of its memory, which can be old: a 35B computed 17 x 84 from a Calculator
+    // screen of an earlier task the note carried, not the order on screen (bench 2026-12-19).
+    format!("{said}\n({NOTE}{task})")
 }
+
+const NOTE: &str = "The asking app's note, from its memory, which can be old: take every value from the screen, not from this note: ";
 
 fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
     if !shared.config.read().behavior.allow_other_apps {
@@ -360,8 +364,8 @@ mod tests {
         assert_eq!(pick("open https://www.youtube.com/results", "search YouTube for lofi"), "search YouTube for lofi", "instant as said");
         assert_eq!(pick("open https://en.wikipedia.org/wiki/Rust", "go to Wikipedia and look up Rust"), "open https://en.wikipedia.org/wiki/Rust");
         assert_eq!(pick("play spotify:track:0U9", "play the last song I listened to"), "play spotify:track:0U9");
-        assert_eq!(pick("open Calculator", "in Calculator, compute 12 times 7"), "in Calculator, compute 12 times 7\n(The asking app's note: open Calculator)");
-        assert_eq!(pick("open ~/a/order.txt in TextEdit", "add the total to that note"), "add the total to that note\n(The asking app's note: open ~/a/order.txt in TextEdit)");
+        assert_eq!(pick("open Calculator", "in Calculator, compute 12 times 7"), format!("in Calculator, compute 12 times 7\n({NOTE}open Calculator)"));
+        assert_eq!(pick("open ~/a/order.txt in TextEdit", "add the total to that note"), format!("add the total to that note\n({NOTE}open ~/a/order.txt in TextEdit)"));
         assert_eq!(pick("open LinkedIn", ""), "open LinkedIn");
         assert_eq!(pick("", "open Notes"), "open Notes");
     }
