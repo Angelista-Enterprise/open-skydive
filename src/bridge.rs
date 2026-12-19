@@ -128,7 +128,9 @@ fn pick(task: &str, said: &str) -> String {
     format!("{said}\n({NOTE}{task})")
 }
 
-const NOTE: &str = "The asking app's note, from its memory, which can be old: take every value from the screen, not from this note: ";
+const NOTE: &str = "The asking app's note, from its memory, which can be old and was written without reading the screen: \
+its file paths and app names say where things are, but a number, total or new name in it is a guess: do the user's words \
+above and take every value from the screen: ";
 
 fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
     if !shared.config.read().behavior.allow_other_apps {
