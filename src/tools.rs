@@ -434,6 +434,8 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
             clicks: match name.as_str() {
                 "double_click" => 2,
                 "triple_click" => 3,
+                // A 35B wrote {"double_click": "True"} nine times and got single clicks (bench 2026-12-19).
+                _ if a.get("double_click").is_some_and(|v| v.as_bool() == Some(true) || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true"))) => 2,
                 _ => num(&a, "clicks").map(|c| c.clamp(1.0, 3.0) as u32).unwrap_or(1),
             },
             target,
@@ -626,6 +628,8 @@ mod tests {
         assert_eq!(p.action, Action::Click { at: Some((5.0, 6.0)), button: "left".into(), clicks: 2, target: None });
         let p = parse(&call("click", json!({"x": 1, "y": 2, "target": "Polish"}))).unwrap();
         assert_eq!(p.action, Action::Click { at: Some((1.0, 2.0)), button: "left".into(), clicks: 1, target: Some("Polish".into()) });
+        let p = parse(&call("click", json!({"x": 1, "y": 2, "double_click": "True"}))).unwrap();
+        assert!(matches!(p.action, Action::Click { clicks: 2, .. }), "a double_click flag is two clicks");
     }
 
     #[test]
