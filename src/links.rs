@@ -15,6 +15,18 @@ pub const INVALID: &str = "refused: not a valid address; check it and encode spa
 
 const TLDS: &str = include_str!("tlds.txt");
 
+/// App links that open in their own app, not a browser: a media player's item (Sundial hands over the song the user
+/// last played as `spotify:track:…`). Nothing here runs code or reaches files.
+const APP_SCHEMES: &[&str] = &["spotify"];
+
+/// `u` is a link for one of the `APP_SCHEMES` apps, made of plain characters only.
+pub fn app_link(u: &str) -> bool {
+    let u = u.trim();
+    scheme_of(u).is_some_and(|s| APP_SCHEMES.contains(&s.as_str()))
+        && u.len() > 10
+        && u.bytes().all(|c| c.is_ascii_alphanumeric() || b":-_./".contains(&c))
+}
+
 fn real_tld(tld: &str) -> bool {
     let tld = tld.to_ascii_lowercase();
     TLDS.lines().filter(|l| !l.starts_with('#')).flat_map(str::split_whitespace).any(|t| t == tld)
@@ -43,6 +55,9 @@ pub fn link_error(url: &str) -> Option<&'static str> {
     let u = url.trim();
     if u.is_empty() {
         return Some(INVALID);
+    }
+    if app_link(u) {
+        return None;
     }
     let scheme = scheme_of(u);
     match scheme.as_deref() {
@@ -125,6 +140,9 @@ pub fn web_link(name: &str) -> Option<String> {
     if matches!(scheme_of(name).as_deref(), Some("http" | "https")) {
         return link_error(name).is_none().then(|| name.to_string());
     }
+    if app_link(name) {
+        return Some(name.to_string());
+    }
     if scheme_of(name).is_some() {
         return None;
     }
@@ -172,6 +190,7 @@ mod tests {
             "mailto:a@b.com?subject=Hi%20there&body=x",
             "mailto:a@b.com,c@d.org",
             "https://example.com/a%20b",
+            "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
         ] {
             assert_eq!(link_error(ok), None, "{ok}");
         }
