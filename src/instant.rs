@@ -264,7 +264,12 @@ fn settings_pane(lower: &str) -> Option<String> {
     ];
     let rest = ["open ", "show ", "go to "].iter().find_map(|p| lower.strip_prefix(p))?;
     let rest = rest.strip_prefix("the ").or_else(|| rest.strip_prefix("my ")).unwrap_or(rest);
-    let name = [" settings", " preferences", " settings pane"].iter().find_map(|s| rest.strip_suffix(s))?;
+    // "System Settings > Network > Wi-Fi" (a 4B model's way, 2026-12-19): the last step is the pane.
+    let path = ["system settings >", "system preferences >"].iter().find_map(|p| rest.strip_prefix(p));
+    let name = match path {
+        Some(p) => p.rsplit('>').next()?,
+        None => [" settings", " preferences", " settings pane"].iter().find_map(|s| rest.strip_suffix(s))?,
+    };
     let (_, id) = PANES.iter().find(|(names, _)| names.contains(&name.trim()))?;
     Some(format!("{SETTINGS}{id}"))
 }
@@ -389,6 +394,7 @@ mod tests {
         assert_eq!(p("open Finder and navigate to ~/"), Some(Cmd::Link(format!("{home}/"))));
         assert_eq!(p("open ~/ and delete the old files"), None);
         assert_eq!(p("open the Wi-Fi settings"), Some(Cmd::Link(format!("{SETTINGS}com.apple.wifi-settings-extension"))));
+        assert_eq!(p("open System Settings > Network > Wi-Fi"), Some(Cmd::Link(format!("{SETTINGS}com.apple.wifi-settings-extension"))));
         assert_eq!(p("open the Wi-Fi settings and turn it off"), None);
     }
 
