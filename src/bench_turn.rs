@@ -96,6 +96,7 @@ fn run(path: &str, rounds: usize, task: &str, text: bool) -> Result<()> {
                 parts.push(Part::Image(f.base64()));
             }
         } else {
+            let elements = crate::textmode::lean(elements.clone());
             let list = crate::textmode::list(crate::ax::screen_key(None).as_deref(), &elements);
             if std::env::var_os("BENCH_SHOW_LIST").is_some() {
                 eprintln!("{list}");

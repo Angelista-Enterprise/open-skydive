@@ -6,8 +6,21 @@ use crate::ax::Element;
 use crate::llm::{ToolCall, ToolSpec};
 use serde_json::{json, Value};
 
-/// At most this many controls go in one list: a long web page has hundreds, and each costs about 10 tokens.
-pub const MAX_LISTED: usize = 150;
+/// At most this many controls go in one list: a long web page has hundreds, and each costs about 10 tokens. A 4B
+/// model picked a neighbour of the right control on a list of 150 (bench, 2026-12-19).
+pub const MAX_LISTED: usize = 80;
+/// Letters of a label in the list: a chat line or a page paragraph is a label too, and the start names it.
+const LABEL_MAX: usize = 60;
+/// The tools of a text turn: the hands and nothing else (no overlay, voice, scripts or memory), so a small model
+/// reads a short tool list.
+const KEEP: [&str; 10] = ["click", "scroll", "type_text", "key", "wait", "open_app", "open_url", "quit_app", "ask_user", "done"];
+
+/// The controls to list: those that act first (buttons, fields, links), plain text after, at most `MAX_LISTED`.
+pub fn lean(mut elements: Vec<Element>) -> Vec<Element> {
+    elements.sort_by_key(|e| e.role == "AXStaticText");
+    elements.truncate(MAX_LISTED);
+    elements
+}
 
 pub const PROMPT: &str = "\n\nTEXT MODE: each turn lists the controls of the front window as `[n] kind \u{201c}label\u{201d}`, \
 not a picture. To click one, call click with its id n. To type in a field, click its id, then call type_text. \
@@ -17,6 +30,10 @@ When the list does not show what you need, call look: the next turn then has a s
 pub fn list(window: Option<&str>, elements: &[Element]) -> String {
     let mut out = format!("Front window: {}\nControls:\n", window.unwrap_or("unknown"));
     for (i, e) in elements.iter().take(MAX_LISTED).enumerate() {
+        let mut e = e.clone();
+        if let Some((cut, _)) = e.label.char_indices().nth(LABEL_MAX) {
+            e.label = format!("{}…", &e.label[..cut]);
+        }
         out.push_str(&format!("[{}] {}\n", i + 1, e.describe()));
     }
     out
@@ -24,6 +41,7 @@ pub fn list(window: Option<&str>, elements: &[Element]) -> String {
 
 /// The tool list for text mode: click takes an id, and `look` asks for a picture.
 pub fn specs(mut specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    specs.retain(|s| KEEP.contains(&s.name));
     for s in specs.iter_mut().filter(|s| s.name == "click") {
         s.description = "Click a control of the newest list by its id. button right or clicks 2 when needed.";
         s.parameters = json!({"type": "object", "properties": {
@@ -109,5 +127,14 @@ mod tests {
         let click = s.iter().find(|s| s.name == "click").unwrap();
         assert_eq!(click.parameters["required"], json!(["id"]));
         assert!(s.iter().any(|s| s.name == "look"));
+        assert!(!s.iter().any(|s| s.name == "annotate" || s.name == "blender_script"));
+    }
+
+    #[test]
+    fn controls_come_before_text_and_long_labels_are_cut() {
+        let got = lean(vec![el("AXStaticText", "hi", 0.0), el("AXButton", "Send", 0.0)]);
+        assert_eq!(got[0].label, "Send");
+        let l = list(None, &[el("AXStaticText", &"a".repeat(90), 0.0)]);
+        assert!(l.contains(&format!("{}…", "a".repeat(60))) && !l.contains(&"a".repeat(61)));
     }
 }

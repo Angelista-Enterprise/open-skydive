@@ -1118,7 +1118,7 @@ impl Agent {
         let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
         let mut listed = ax::named_on_screen(None);
         listed.retain(|e| ax::on_display(e, (w as f64, h as f64)));
-        Some(listed).filter(|l| !l.is_empty())
+        Some(crate::textmode::lean(listed)).filter(|l| !l.is_empty())
     }
 
     fn system_prompt(&mut self, cfg: &Config, m: &ModelConfig, text_only: bool) -> String {
