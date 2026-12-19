@@ -337,7 +337,8 @@ mod tests {
     #[test]
     fn the_users_own_words_win_over_a_task_that_drops_them() {
         assert_eq!(pick("open ~/Documents/Notes.app", "open Notes"), "open Notes", "instant as said");
-        assert_eq!(pick("open https://www.youtube.com/results?search_query=lofi", "search YouTube for lofi"), "open https://www.youtube.com/results?search_query=lofi");
+        assert_eq!(pick("open https://www.youtube.com/results", "search YouTube for lofi"), "search YouTube for lofi", "instant as said");
+        assert_eq!(pick("open https://en.wikipedia.org/wiki/Rust", "go to Wikipedia and look up Rust"), "open https://en.wikipedia.org/wiki/Rust");
         assert_eq!(pick("play spotify:track:0U9", "play the last song I listened to"), "play spotify:track:0U9");
         assert_eq!(pick("open Calculator", "in Calculator, compute 12 times 7"), "in Calculator, compute 12 times 7\n(The asking app's note: open Calculator)");
         assert_eq!(pick("open LinkedIn", ""), "open LinkedIn");

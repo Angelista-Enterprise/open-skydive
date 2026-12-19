@@ -199,7 +199,8 @@ fn link(text: &str) -> Option<Cmd> {
     let lower = t.to_ascii_lowercase();
     let lower = lower.strip_prefix("please ").unwrap_or(&lower);
     let t = &t[t.len() - lower.len()..];
-    if let Some(l) = app_link_task(lower, t).or_else(|| folder_task(lower, t)).or_else(|| settings_pane(lower)) {
+    let found = app_link_task(lower, t).or_else(|| folder_task(lower, t)).or_else(|| settings_pane(lower));
+    if let Some(l) = found.or_else(|| site_search(t)) {
         return Some(Cmd::Link(l));
     }
     let n = ["open ", "go to ", "visit ", "navigate to ", "load "].iter().find(|p| lower.starts_with(**p))?.len();
@@ -245,6 +246,25 @@ fn folder_task(lower: &str, t: &str) -> Option<String> {
     let home = std::env::var("HOME").ok()?;
     let full = path.strip_prefix("~").map_or(path.to_string(), |rest| format!("{home}{rest}"));
     std::path::Path::new(&full).exists().then_some(full)
+}
+
+/// "search YouTube for lofi music", "search Google Maps for Amsterdam Centraal": the site's own results page, with
+/// no model (a small model dropped the search words from its task, bench 2026-12-19).
+fn site_search(t: &str) -> Option<String> {
+    const SITES: &[(&str, &str)] = &[
+        ("youtube", "https://www.youtube.com/results?search_query="),
+        ("google maps", "https://www.google.com/maps/search/"),
+        ("maps", "https://www.google.com/maps/search/"),
+        ("google", "https://www.google.com/search?q="),
+        ("wikipedia", "https://en.wikipedia.org/wiki/Special:Search?search="),
+    ];
+    let lower = t.to_ascii_lowercase();
+    let rest = lower.strip_prefix("search ")?;
+    let rest = rest.strip_prefix("on ").unwrap_or(rest);
+    let (site, base) = SITES.iter().find(|(s, _)| rest.starts_with(&format!("{s} for ")))?;
+    let query = t[t.len() - rest.len() + site.len() + " for ".len()..].trim();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    (!words.is_empty()).then(|| format!("{base}{}", words.iter().map(|w| percent_encoding::utf8_percent_encode(w, percent_encoding::NON_ALPHANUMERIC).to_string()).collect::<Vec<_>>().join("+")))
 }
 
 /// A System Settings pane by its name: "open the Wi-Fi settings", "open Bluetooth settings". Its own link opens it
@@ -394,6 +414,9 @@ mod tests {
         assert_eq!(p("open Finder and navigate to ~/"), Some(Cmd::Link(format!("{home}/"))));
         assert_eq!(p("open ~/ and delete the old files"), None);
         assert_eq!(p("open the Wi-Fi settings"), Some(Cmd::Link(format!("{SETTINGS}com.apple.wifi-settings-extension"))));
+        assert_eq!(p("search YouTube for lofi music"), Some(Cmd::Link("https://www.youtube.com/results?search_query=lofi+music".into())));
+        assert_eq!(p("search Google Maps for Amsterdam Centraal"), Some(Cmd::Link("https://www.google.com/maps/search/Amsterdam+Centraal".into())));
+        assert_eq!(p("search YouTube for"), None);
         assert_eq!(p("open System Settings > Network > Wi-Fi"), Some(Cmd::Link(format!("{SETTINGS}com.apple.wifi-settings-extension"))));
         assert_eq!(p("open the Wi-Fi settings and turn it off"), None);
     }

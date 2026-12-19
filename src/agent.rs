@@ -766,6 +766,10 @@ impl Agent {
                 parts.push(Part::Text("The screen now, as a list of controls:".into()));
                 self.frames.push(Part::Text(crate::textmode::list(ax::screen_key(None).as_deref(), &listed)));
                 self.listed = listed;
+            } else if use_eyes && cfg.eyes.is_none() && cfg.capture.text_first {
+                // A blind small model and an empty list (an app still opening, 4B bench 2026-12-19): say so, not fail.
+                self.listed.clear();
+                parts.push(Part::Text("The screen now: no controls are listed yet (an app may still be opening). Wait, then go on.".into()));
             } else if use_eyes {
                 self.listed.clear();
                 let desc = self.describe_screen(cfg, &frames)?;
@@ -1119,7 +1123,10 @@ impl Agent {
     /// Text mode's list for this turn: the front window's controls, unless the model asked to look or none are
     /// listed (then the turn has a picture).
     fn text_turn(&mut self, cfg: &Config) -> Option<Vec<ax::Element>> {
-        if !cfg.capture.text_first || std::mem::take(&mut self.want_look) {
+        // A text-only brain with no eyes cannot use a picture: it keeps the list even when it asked to look.
+        let blind = !cfg.active_model().vision && cfg.eyes.is_none();
+        let look = std::mem::take(&mut self.want_look);
+        if !cfg.capture.text_first || (look && !blind) {
             return None;
         }
         // Only what is on the main display: a control off it (another display, scrolled away) cannot be clicked
@@ -2674,6 +2681,9 @@ fn mailto_url(to: &str, subject: &str, body: &str) -> String {
 fn open_url_in(url: &str, browser: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        // "Chrome" is "Google Chrome" on disk (bench 2026-12-19: `open -a Chrome` failed).
+        let picked = crate::apps::pick_app(&crate::apps::installed(), browser);
+        let browser = picked.as_deref().unwrap_or(browser);
         if crate::page::show_open_tab(browser, url) {
             return Ok(());
         }
