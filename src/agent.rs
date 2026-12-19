@@ -1108,7 +1108,12 @@ impl Agent {
         if !cfg.capture.text_first || std::mem::take(&mut self.want_look) {
             return None;
         }
-        Some(ax::named_on_screen(None)).filter(|l| !l.is_empty())
+        // Only what is on the main display: a control off it (another display, scrolled away) cannot be clicked
+        // (live, 2026-12-19: a click at y -112).
+        let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
+        let mut listed = ax::named_on_screen(None);
+        listed.retain(|e| ax::on_display(e, (w as f64, h as f64)));
+        Some(listed).filter(|l| !l.is_empty())
     }
 
     fn system_prompt(&mut self, cfg: &Config, m: &ModelConfig, text_only: bool) -> String {
