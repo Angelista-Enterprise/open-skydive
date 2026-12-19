@@ -199,7 +199,7 @@ fn link(text: &str) -> Option<Cmd> {
     let lower = t.to_ascii_lowercase();
     let lower = lower.strip_prefix("please ").unwrap_or(&lower);
     let t = &t[t.len() - lower.len()..];
-    if let Some(l) = app_link_task(lower, t).or_else(|| folder_task(lower, t)) {
+    if let Some(l) = app_link_task(lower, t).or_else(|| folder_task(lower, t)).or_else(|| settings_pane(lower)) {
         return Some(Cmd::Link(l));
     }
     let n = ["open ", "go to ", "visit ", "navigate to ", "load "].iter().find(|p| lower.starts_with(**p))?.len();
@@ -245,6 +245,28 @@ fn folder_task(lower: &str, t: &str) -> Option<String> {
     let home = std::env::var("HOME").ok()?;
     let full = path.strip_prefix("~").map_or(path.to_string(), |rest| format!("{home}{rest}"));
     std::path::Path::new(&full).exists().then_some(full)
+}
+
+/// A System Settings pane by its name: "open the Wi-Fi settings", "open Bluetooth settings". Its own link opens it
+/// in one step; a small model lost its way clicking through the sidebar (19 turns, bench 2026-12-19).
+pub const SETTINGS: &str = "x-apple.systempreferences:";
+fn settings_pane(lower: &str) -> Option<String> {
+    const PANES: &[(&[&str], &str)] = &[
+        (&["wi-fi", "wifi"], "com.apple.wifi-settings-extension"),
+        (&["bluetooth"], "com.apple.BluetoothSettings"),
+        (&["sound"], "com.apple.Sound-Settings.extension"),
+        (&["display", "displays"], "com.apple.Displays-Settings.extension"),
+        (&["network"], "com.apple.Network-Settings.extension"),
+        (&["battery"], "com.apple.Battery-Settings.extension"),
+        (&["notification", "notifications"], "com.apple.Notifications-Settings.extension"),
+        (&["keyboard"], "com.apple.Keyboard-Settings.extension"),
+        (&["appearance"], "com.apple.Appearance-Settings.extension"),
+    ];
+    let rest = ["open ", "show ", "go to "].iter().find_map(|p| lower.strip_prefix(p))?;
+    let rest = rest.strip_prefix("the ").or_else(|| rest.strip_prefix("my ")).unwrap_or(rest);
+    let name = [" settings", " preferences", " settings pane"].iter().find_map(|s| rest.strip_suffix(s))?;
+    let (_, id) = PANES.iter().find(|(names, _)| names.contains(&name.trim()))?;
+    Some(format!("{SETTINGS}{id}"))
 }
 
 /// "click", "click here", "double click", "right click" at the pointer.
@@ -366,6 +388,8 @@ mod tests {
         let home = std::env::var("HOME").unwrap();
         assert_eq!(p("open Finder and navigate to ~/"), Some(Cmd::Link(format!("{home}/"))));
         assert_eq!(p("open ~/ and delete the old files"), None);
+        assert_eq!(p("open the Wi-Fi settings"), Some(Cmd::Link(format!("{SETTINGS}com.apple.wifi-settings-extension"))));
+        assert_eq!(p("open the Wi-Fi settings and turn it off"), None);
     }
 
     #[test]

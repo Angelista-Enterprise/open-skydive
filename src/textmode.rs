@@ -24,6 +24,7 @@ pub fn lean(mut elements: Vec<Element>) -> Vec<Element> {
 
 pub const PROMPT: &str = "\n\nTEXT MODE: each turn lists the controls of the front window as `[n] kind \u{201c}label\u{201d}`, \
 not a picture. To click one, call click with its id n. To type in a field, click its id, then call type_text. \
+To enter numbers or text into an app (a calculator, a form), type them with type_text and key, not by clicking each button. \
 When the list does not show what you need, call look: the next turn then has a screenshot.\n";
 
 /// The turn's text: the window, then one line per control.
