@@ -158,6 +158,8 @@ pub struct Agent {
     past: Vec<String>,
     /// The window `listed` was read from.
     listed_in: Option<String>,
+    /// Focus and full screen when `listed` was read: what the next turn's change line compares with.
+    around: crate::textmode::Around,
     /// This task was told once to type a number, not click its digits.
     digits_told: bool,
 }
@@ -197,6 +199,17 @@ fn hides_a_value(line: &str) -> bool {
 /// An action that changes what is on screen in place (not leaving the app, not looking).
 fn acts(name: &str) -> bool {
     matches!(name, "click" | "type_text" | "key")
+}
+
+/// The stuck guard's keys for a turn: actions that ran. A call refused or not run changed nothing on screen, and the
+/// guard stopped a task for six clicks refused as "not in the newest list" (live, 2026-12-19); the refusal itself
+/// tells the model.
+fn ran_keys(executed: &[(ToolCall, String)]) -> Vec<String> {
+    let refused = |r: &str| {
+        let r = r.trim_start().to_lowercase();
+        ["not ", "error", "skipped", "cancelled", "stopped", "blocked", "refused", "interrupted", "the user cancelled"].iter().any(|p| r.starts_with(p))
+    };
+    executed.iter().filter(|(c, r)| acts(&c.name) && !refused(r)).map(|(c, _)| act_key(c)).collect()
 }
 
 fn hash_of(parts: impl Iterator<Item = String>) -> u64 {
@@ -367,6 +380,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 nudge: None,
                 past: Vec::new(),
                 listed_in: None,
+                around: Default::default(),
                 digits_told: false,
             };
             agent.main_loop();
@@ -849,6 +863,10 @@ impl Agent {
             let mut parts = Vec::new();
             self.frames.clear();
             let said: Vec<String> = std::mem::take(&mut self.pending);
+            if !said.is_empty() {
+                // New words from the user are a new ask: earlier repeats say nothing about it.
+                self.turn_sigs.clear();
+            }
             let first = !self.history.iter().any(|m| matches!(m, Message::User(_)));
             // The live log: what an app that watches this Mac (Sundial) noted since the last turn. It stays in the
             // history, so the session knows what the user was doing before they asked.
@@ -894,10 +912,11 @@ impl Agent {
                     }
                     _ => None,
                 });
-                if let Some(changed) = said.is_empty().then(|| crate::textmode::changes(&self.listed, &listed, acted == Some(true))).flatten() {
+                let window = ax::screen_key(None);
+                let around = crate::textmode::Around::read(window.clone());
+                if let Some(changed) = said.is_empty().then(|| crate::textmode::changes(&self.listed, &listed, &self.around, &around, acted == Some(true))).flatten() {
                     parts.push(Part::Text(changed));
                 }
-                let window = ax::screen_key(None);
                 if let Some(left) = self.listed_in.as_deref().filter(|w| window.as_deref() != Some(*w)).and_then(|w| crate::textmode::left(w, &self.listed)) {
                     parts.push(Part::Text(left));
                 }
@@ -905,6 +924,7 @@ impl Agent {
                 self.frames.push(Part::Text(crate::textmode::list(window.as_deref(), &listed)));
                 self.listed = listed;
                 self.listed_in = window;
+                self.around = around;
             } else if use_eyes && cfg.eyes.is_none() && cfg.capture.text_first {
                 // A blind small model and an empty list (an app still opening, 4B bench 2026-12-19): say so, not fail.
                 self.listed.clear();
@@ -1000,7 +1020,7 @@ impl Agent {
             self.trim_history();
 
             // The stuck guard: the same actions on the same screen again changed nothing the times before.
-            let keys: Vec<String> = executed.iter().filter(|(c, _)| acts(&c.name)).map(|(c, _)| act_key(c)).collect();
+            let keys = ran_keys(&executed);
             if !keys.is_empty() {
                 let sig = hash_of(std::iter::once(self.state_key.to_string()).chain(keys));
                 let limits = if self.listed.is_empty() { STUCK_PICTURE } else { STUCK_LIST };
@@ -1189,9 +1209,8 @@ impl Agent {
                         let acted = Instant::now();
                         // Text mode: no leaving the app and no "done" in the turn that clicked or typed. The model
                         // has not seen what that did (it pressed "=" on an old sum, moved on and said 84 over 77,
-                        // 2026-12-19). The next turn shows the change first.
-                        let unseen = !self.listed.is_empty()
-                            && matches!(c.name.as_str(), "open_app" | "open_url" | "quit_app" | "done")
+                        // 2026-12-19). The next turn shows the change first. A turn with a picture too: it is as old.
+                        let unseen = matches!(c.name.as_str(), "open_app" | "open_url" | "quit_app" | "done")
                             && executed.iter().any(|(p, _)| acts(&p.name));
                         let (result, a) = if unseen {
                             ("not run: you have not seen what your last action did. The next turn shows the screen: check the result there, then go on.".to_string(), After::Continue)
@@ -1904,7 +1923,7 @@ impl Agent {
             return ("ok; the next turn has a screenshot".into(), After::Continue);
         }
         let by_id = if call.name == "click" {
-            crate::textmode::by_id(call, &self.listed, |x, y| self.screen_to_model(x.round() as i32, y.round() as i32))
+            crate::textmode::by_id(call, &self.listed, |x, y| self.screen_to_model(x.round() as i32, y.round() as i32), ax::can_press)
         } else {
             None
         };
@@ -2290,7 +2309,7 @@ impl Agent {
                 self.ctl_mut()?.key_combo(combo)?;
                 match front {
                     Some(app) => ok(&format!("ok; that quit {app}, the app in front. To quit a named app use quit_app.")),
-                    None => ok("ok"),
+                    None => ok(&key_result()),
                 }
             }
             Action::Wait { seconds } => {
@@ -3042,12 +3061,14 @@ fn typed_result(text: &str) -> String {
     }
     // Fields update a moment after the last key.
     std::thread::sleep(std::time::Duration::from_millis(120));
-    let verdict = ax::typed(ax::focused(), text);
+    let focused = ax::focused();
+    let holds = focused.as_ref().map(holds).unwrap_or_default();
+    let verdict = ax::typed(focused, text);
     log::info!("typed check: {verdict:?}");
     match verdict {
-        ax::Typed::Landed(e) => format!("ok; typed into {}", e.describe()),
+        ax::Typed::Landed(e) => format!("ok; typed into {}{holds}", e.describe()),
         ax::Typed::Missing(e) => format!(
-            "typed, but {} has focus and doesn't contain the text. Check the newest frame: the text may \
+            "typed, but {} has focus and doesn't contain the text{holds}. Check the newest frame: the text may \
              have gone somewhere else; click the right field and type again.",
             e.describe()
         ),
@@ -3057,6 +3078,28 @@ fn typed_result(text: &str) -> String {
             e.map(|e| e.describe()).unwrap_or_else(|| "nothing".into())
         ),
         ax::Typed::Unknown => "ok".into(),
+    }
+}
+
+/// ", which now holds “…its end”" for a focused text box (not a password field): what typing or a key did, so the
+/// model need not look again to know.
+fn holds((e, value, secure): &(ax::Element, Option<String>, bool)) -> String {
+    match value.as_deref().filter(|_| !secure && ax::takes_text(&e.role)).map(crate::textmode::end_of) {
+        Some(v) if v.is_empty() => ", which is now empty".into(),
+        Some(v) => format!(", which now holds \u{201c}{v}\u{201d}"),
+        None => String::new(),
+    }
+}
+
+/// The result of a key: what the focused text box holds after it, when one has focus.
+fn key_result() -> String {
+    if !ax::trusted() {
+        return "ok".into();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    match ax::focused() {
+        Some(f) if !holds(&f).is_empty() => format!("ok; focus is on {}{}", f.0.describe(), holds(&f)),
+        _ => "ok".into(),
     }
 }
 
@@ -3248,6 +3291,24 @@ mod stuck_tests {
         assert_eq!(stuck(&[1; 5], 1, l), Stuck::Stop);
         assert_eq!(stuck(&[1; 5], 1, STUCK_PICTURE), Stuck::Warn);
         assert_eq!(stuck(&[1; 5], 2, l), Stuck::Go);
+    }
+
+    #[test]
+    fn only_actions_that_ran_count_as_repeats() {
+        let click = call("click", json!({"target": "Spotify"}));
+        let turn = |result: &str| vec![(click.clone(), result.to_string()), (call("open_app", json!({"name": "Spotify"})), "ok".into())];
+        assert_eq!(ran_keys(&turn("ok; clicked button \u{201c}Spotify\u{201d}")).len(), 1);
+        assert_eq!(ran_keys(&turn("typed, but text box has focus")).len(), 1, "a doubtful result still ran");
+        for no in [
+            "error: that is not in the newest list",
+            "not clicked: text \u{201c}x\u{201d} is plain text",
+            "not run: you have not seen what your last action did",
+            "skipped: \"click\" was just done a moment ago",
+            "refused: the last two clicks here didn't change the screen",
+            "The user cancelled this action during review.",
+        ] {
+            assert!(ran_keys(&turn(no)).is_empty(), "{no}");
+        }
     }
 
     #[test]

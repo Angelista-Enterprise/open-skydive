@@ -28,6 +28,7 @@ pub fn lean(mut elements: Vec<Element>) -> Vec<Element> {
 pub const PROMPT: &str = "\n\nTEXT MODE: each turn lists the controls of the front window as `[n] kind \u{201c}label\u{201d}`, \
 not a picture. To click one, call click with its id n. To type in a field, click its id, then call type_text. \
 To enter numbers or text into an app (a calculator, a form), type them with type_text and key, not by clicking each button. \
+A `text` line is words on screen, not a control. \
 When the list does not show what you need, call look: the next turn then has a screenshot.\n";
 
 /// The turn's text: the window, then one line per control.
@@ -70,22 +71,90 @@ pub fn left(window: &str, elements: &[Element]) -> Option<String> {
 /// At most this many changes are said; more means a new screen, which the list itself shows.
 const CHANGES_MAX: usize = 6;
 
-/// What the last action did to the screen: the controls and texts of `new` that `old` did not have, as one line.
-/// None when too much changed, or nothing did after no action. A model that only reads the list missed a display
-/// that held an old sum, and said 84 over a wrong result (bench 2026-12-19): this line puts the change in front of
-/// it. After a click (`acted`) that changed nothing, it says so: a 35B clicked one button 150 times.
-pub fn changes(old: &[Element], new: &[Element], acted: bool) -> Option<String> {
-    let key = |e: &Element| (e.role.clone(), e.label.clone());
-    let had: std::collections::BTreeSet<_> = old.iter().map(key).collect();
-    let fresh: Vec<String> = new.iter().filter(|e| !e.label.is_empty() && !had.contains(&key(e))).map(Element::describe).collect();
-    if old.is_empty() || fresh.len() > CHANGES_MAX {
+/// What a turn's list does not show but an action can change: the front window, the focused control, and whether
+/// the window fills the screen. A 35B hit the green window button, Spotify went full screen, and it never knew
+/// (live, 2026-12-19).
+#[derive(Debug, Default, Clone)]
+pub struct Around {
+    pub window: Option<String>,
+    pub focus: Option<Element>,
+    pub full: bool,
+}
+
+impl Around {
+    pub fn read(window: Option<String>) -> Self {
+        Around { window, focus: crate::ax::focused().map(|(e, _, _)| e), full: crate::ax::full_screen() }
+    }
+}
+
+/// What the last action did to the screen, as one line: the window, full screen, focus, a control whose label (a
+/// value) changed in place, and controls that came or went. None when too much changed in the window (the list
+/// shows it), or nothing did after no action. A model that only reads the list missed a display that held an old
+/// sum, and said 84 over a wrong result (bench 2026-12-19): this line puts the change in front of it. After a click
+/// (`acted`) that changed nothing, it says so: a 35B clicked one button 150 times.
+pub fn changes(old: &[Element], new: &[Element], was: &Around, now: &Around, acted: bool) -> Option<String> {
+    if old.is_empty() {
         return None;
     }
-    if fresh.is_empty() {
-        let same = acted && had == new.iter().map(key).collect();
-        return same.then(|| "Nothing on screen changed since your last action.".to_string());
+    let mut said = Vec::new();
+    let other_window = was.window.is_some() && now.window.is_some() && was.window != now.window;
+    if let Some(w) = now.window.as_deref().filter(|_| other_window) {
+        said.push(format!("the front window is now {w}"));
     }
-    Some(format!("New on screen since your last action: {}", fresh.join(", ")))
+    if now.full != was.full {
+        said.push(if now.full { "the window went full screen (esc or ctrl+cmd+f leaves it)" } else { "the window left full screen" }.into());
+    }
+    // By where it starts: a text box grows as it fills.
+    let same = |a: &Element, b: &Element| a.role == b.role && (a.frame.0 - b.frame.0).abs() <= 2.0 && (a.frame.1 - b.frame.1).abs() <= 2.0;
+    if let Some(f) = now.focus.as_ref().filter(|f| !was.focus.as_ref().is_some_and(|w| same(w, f))) {
+        said.push(format!("focus moved to {}", f.describe()));
+    }
+    let key = |e: &Element| (e.role.clone(), e.label.clone());
+    let had: std::collections::BTreeSet<_> = old.iter().map(key).collect();
+    let has: std::collections::BTreeSet<_> = new.iter().map(key).collect();
+    let fresh: Vec<&Element> = new.iter().filter(|e| !e.label.is_empty() && !had.contains(&key(e))).collect();
+    let gone: Vec<&Element> = old.iter().filter(|e| !e.label.is_empty() && !has.contains(&key(e))).collect();
+    // The same control at the same place with another label: its value changed.
+    let now_is: Vec<(&Element, &Element)> = fresh.iter().filter_map(|n| gone.iter().find(|o| same(o, n)).map(|o| (*o, *n))).collect();
+    let fresh: Vec<String> = fresh.iter().filter(|n| !now_is.iter().any(|(_, m)| std::ptr::eq(*m, **n))).map(|e| e.describe()).collect();
+    let gone: Vec<String> = gone.iter().filter(|o| !now_is.iter().any(|(m, _)| std::ptr::eq(*m, **o))).map(|e| e.describe()).collect();
+    if !other_window && now_is.len() + fresh.len() + gone.len() <= CHANGES_MAX {
+        said.extend(now_is.iter().map(|(o, n)| format!("{} is now \u{201c}{}\u{201d}", o.describe(), n.label)));
+        if !fresh.is_empty() {
+            said.push(format!("new: {}", fresh.join(", ")));
+        }
+        if !gone.is_empty() {
+            said.push(format!("gone: {}", gone.join(", ")));
+        }
+    }
+    if !said.is_empty() {
+        return Some(format!("Since your last action: {}", said.join("; ")));
+    }
+    (acted && had == has).then(|| "Nothing on screen changed since your last action.".to_string())
+}
+
+/// The end of a field's text for a result line: new text goes there. Line breaks stay visible as ⏎.
+pub fn end_of(text: &str) -> String {
+    let t = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ⏎ ");
+    let n = t.chars().count();
+    if n > LABEL_MAX { format!("…{}", t.chars().skip(n - LABEL_MAX).collect::<String>()) } else { t }
+}
+
+/// A click on plain text with nothing to press under it does nothing: the result names the listed controls nearest
+/// to it instead.
+fn plain_text(e: &Element, elements: &[Element]) -> String {
+    let (x, y) = e.center();
+    let mut near: Vec<(f64, usize)> = elements
+        .iter()
+        .take(MAX_LISTED)
+        .enumerate()
+        .filter(|(_, c)| crate::ax::actionable(&c.role) && !c.label.is_empty())
+        .map(|(i, c)| ((c.center().0 - x).hypot(c.center().1 - y), i))
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let names: Vec<String> = near.iter().take(3).map(|(_, i)| format!("[{}] {}", i + 1, elements[*i].describe())).collect();
+    let near = if names.is_empty() { String::new() } else { format!(" Nearest controls: {}.", names.join(", ")) };
+    format!("not clicked: {} is plain text with nothing to press under it, so a click there does nothing.{near} Or use the keyboard (esc, tab, return, a shortcut).", e.describe())
 }
 
 /// The tool list for text mode: click takes an id, and `look` asks for a picture.
@@ -124,7 +193,7 @@ pub fn label_of(t: &str) -> &str {
 
 /// Whether a click's target is a listed text box: a click there sets the caret and shows no change.
 pub fn on_text_box(call: &ToolCall, listed: &[Element]) -> bool {
-    let is_box = |e: &Element| e.role.contains("TextArea") || e.role.contains("TextField");
+    let is_box = |e: &Element| crate::ax::takes_text(&e.role);
     let t = call.args.get("target").and_then(Value::as_str).map(label_of).unwrap_or_default();
     let by_id = call.args.get("id").and_then(Value::as_u64).and_then(|n| listed.get((n as usize).checked_sub(1)?));
     listed.iter().any(|e| e.label == t && is_box(e)) || by_id.is_some_and(is_box)
@@ -135,10 +204,12 @@ pub fn on_text_box(call: &ToolCall, listed: &[Element]) -> bool {
 /// that name, the name wins over the id (a 35B clicked [10] “1” for “2” on Calculator's keypad, where ids and labels
 /// are both numbers, bench 2026-12-19) and serves alone without an id. None on a picture turn with no id (then x
 /// and y); on a list turn a click must name a listed control.
+/// `presses` says whether a click on a listed text can do anything (`ax::can_press`): plain text is refused.
 pub fn by_id(
     call: &ToolCall,
     elements: &[Element],
     to_model: impl Fn(f64, f64) -> (f64, f64),
+    presses: impl Fn(&Element) -> bool,
 ) -> Option<Result<ToolCall, String>> {
     let target = call.args.get("target").and_then(Value::as_str).map(label_of);
     let hits: Vec<&Element> =
@@ -170,6 +241,9 @@ pub fn by_id(
             named.unwrap_or(e)
         }
     };
+    if e.role == "AXStaticText" && !presses(e) {
+        return Some(Err(plain_text(e, elements)));
+    }
     let (cx, cy) = e.center();
     let (x, y) = to_model(cx, cy);
     let mut args = match &call.args {
@@ -201,43 +275,56 @@ mod tests {
         assert_eq!(l, "Front window: Mail | Inbox\nControls:\n[1] button \u{201c}Compose\u{201d}\n[2] text box \u{201c}Search\u{201d}\n");
     }
 
+    fn pick(c: &ToolCall, els: &[Element]) -> Option<Result<ToolCall, String>> {
+        by_id(c, els, |x, y| (x, y), |_| true)
+    }
+
     #[test]
     fn a_click_by_id_becomes_a_click_at_the_centre_with_the_label() {
         let els = [el("AXButton", "Compose", 0.0), el("AXButton", "Send", 100.0)];
-        let got = by_id(&call(json!({"id": 2, "clicks": 2})), &els, |x, y| (x / 2.0, y / 2.0)).unwrap().unwrap();
+        let got = by_id(&call(json!({"id": 2, "clicks": 2})), &els, |x, y| (x / 2.0, y / 2.0), |_| true).unwrap().unwrap();
         assert_eq!(got.args, json!({"x": 55.0, "y": 7.5, "target": "Send", "clicks": 2}));
-        let as_text = by_id(&call(json!({"id": "[1]"})), &els, |x, y| (x, y)).unwrap().unwrap();
+        let as_text = pick(&call(json!({"id": "[1]"})), &els).unwrap().unwrap();
         assert_eq!(as_text.args["target"], "Compose");
     }
 
     #[test]
     fn an_unknown_id_is_an_error_and_no_id_is_left_alone() {
         let els = [el("AXButton", "Compose", 0.0)];
-        assert!(by_id(&call(json!({"id": 0})), &els, |x, y| (x, y)).unwrap().is_err());
-        assert!(by_id(&call(json!({"id": 9})), &els, |x, y| (x, y)).unwrap().is_err());
-        assert!(by_id(&call(json!({"id": 1})), &[], |x, y| (x, y)).unwrap().unwrap_err().contains("picture"));
-        assert!(by_id(&call(json!({"x": 1, "y": 2})), &[], |x, y| (x, y)).is_none(), "a picture turn clicks by x and y");
-        assert!(by_id(&call(json!({"x": 1, "y": 2, "target": "Send"})), &els, |x, y| (x, y)).unwrap().is_err(), "a list turn has no picture");
+        assert!(pick(&call(json!({"id": 0})), &els).unwrap().is_err());
+        assert!(pick(&call(json!({"id": 9})), &els).unwrap().is_err());
+        assert!(pick(&call(json!({"id": 1})), &[]).unwrap().unwrap_err().contains("picture"));
+        assert!(pick(&call(json!({"x": 1, "y": 2})), &[]).is_none(), "a picture turn clicks by x and y");
+        assert!(pick(&call(json!({"x": 1, "y": 2, "target": "Send"})), &els).unwrap().is_err(), "a list turn has no picture");
     }
 
     #[test]
     fn the_label_wins_over_a_slipped_id() {
         let els = [el("AXButton", "1", 0.0), el("AXButton", "2", 100.0), el("AXButton", "Go", 200.0), el("AXButton", "Go", 300.0)];
-        let got = |args| by_id(&call(args), &els, |x, y| (x, y)).unwrap().unwrap().args["target"].clone();
+        let got = |args| pick(&call(args), &els).unwrap().unwrap().args["target"].clone();
         assert_eq!(got(json!({"id": 1, "target": "2"})), "2");
         assert_eq!(got(json!({"id": 1, "target": "Go"})), "1", "two named Go: the id stays");
         assert_eq!(got(json!({"id": 1, "target": "Stop"})), "1");
         assert_eq!(got(json!({"target": "2"})), "2", "a listed name alone is enough");
-        assert!(by_id(&call(json!({"target": "Go"})), &els, |x, y| (x, y)).unwrap().unwrap_err().contains("2 controls"));
+        assert!(pick(&call(json!({"target": "Go"})), &els).unwrap().unwrap_err().contains("2 controls"));
         assert_eq!(got(json!({"target": "3"})), "Go", "a number no control is labelled is its id");
         assert_eq!(got(json!({"target": "[4] button “2”"})), "2", "a copied list line names its label");
-        assert!(by_id(&call(json!({"target": "9"})), &els, |x, y| (x, y)).unwrap().is_err());
+        assert!(pick(&call(json!({"target": "9"})), &els).unwrap().is_err());
+    }
+
+    #[test]
+    fn plain_text_with_nothing_to_press_is_not_clicked() {
+        let els = [el("AXButton", "Search", 0.0), el("AXFullScreenButton", "zoom", 400.0), el("AXStaticText", "To exit full screen, press and hold", 30.0)];
+        let no = by_id(&call(json!({"id": 3})), &els, |x, y| (x, y), |_| false).unwrap().unwrap_err();
+        assert!(no.starts_with("not clicked: text") && no.contains("[1] button \u{201c}Search\u{201d}, [2] window full screen button"), "{no}");
+        assert!(pick(&call(json!({"id": 3})), &els).unwrap().is_ok(), "text inside a link or button is clicked");
+        assert!(by_id(&call(json!({"id": 1})), &els, |x, y| (x, y), |_| false).unwrap().is_ok(), "only text is checked");
     }
 
     #[test]
     fn a_name_listed_twice_at_one_spot_is_one_control() {
         let els = [el("AXRow", "note.txt", 0.0), el("AXTextField", "note.txt", 5.0)];
-        let got = by_id(&call(json!({"target": "note.txt", "x": 22, "y": 159})), &els, |x, y| (x, y)).unwrap().unwrap();
+        let got = pick(&call(json!({"target": "note.txt", "x": 22, "y": 159})), &els).unwrap().unwrap();
         assert_eq!(got.args["x"], json!(10.0));
     }
 
@@ -270,12 +357,28 @@ mod tests {
     fn what_an_action_changed_is_said_in_one_line() {
         let old = [el("AXButton", "Equals", 0.0), el("AXStaticText", "11 x 12", 0.0)];
         let new = [el("AXButton", "Equals", 0.0), el("AXStaticText", "924", 0.0)];
-        assert!(changes(&old, &new, true).unwrap().ends_with("924\u{201d}"));
-        assert!(changes(&old, &old, false).is_none() && changes(&[], &new, true).is_none());
-        assert_eq!(changes(&old, &old, true).unwrap(), "Nothing on screen changed since your last action.");
-        assert!(changes(&old, &old[..1], true).is_none(), "something went away: not nothing");
+        let a = Around::default();
+        assert_eq!(changes(&old, &new, &a, &a, true).unwrap(), "Since your last action: text \u{201c}11 x 12\u{201d} is now \u{201c}924\u{201d}");
+        assert!(changes(&old, &old, &a, &a, false).is_none() && changes(&[], &new, &a, &a, true).is_none());
+        assert_eq!(changes(&old, &old, &a, &a, true).unwrap(), "Nothing on screen changed since your last action.");
+        assert_eq!(changes(&old, &old[..1], &a, &a, true).unwrap(), "Since your last action: gone: text \u{201c}11 x 12\u{201d}");
         let many: Vec<Element> = (0..9).map(|i| el("AXButton", &format!("b{i}"), 0.0)).collect();
-        assert!(changes(&old, &many, true).is_none(), "a new screen is not a change line");
+        assert!(changes(&old, &many, &a, &a, true).is_none(), "a new screen is not a change line");
+    }
+
+    #[test]
+    fn the_window_full_screen_and_focus_are_said_too() {
+        let old = [el("AXSearchField", "What do you want to play?", 0.0), el("AXFullScreenButton", "zoom", 400.0)];
+        let was = Around { window: Some("Spotify | Spotify".into()), ..Around::default() };
+        let full = Around { full: true, focus: Some(old[0].clone()), ..was.clone() };
+        let got = changes(&old, &old, &was, &full, true).unwrap();
+        assert_eq!(got, "Since your last action: the window went full screen (esc or ctrl+cmd+f leaves it); focus moved to search field \u{201c}What do you want to play?\u{201d}");
+        assert_eq!(changes(&old, &old, &full, &full, true).unwrap(), "Nothing on screen changed since your last action.", "the same focus is not a move");
+        let other = Around { window: Some("Finder | Downloads".into()), ..was.clone() };
+        let many: Vec<Element> = (0..9).map(|i| el("AXButton", &format!("b{i}"), 0.0)).collect();
+        assert_eq!(changes(&old, &many, &was, &other, true).unwrap(), "Since your last action: the front window is now Finder | Downloads");
+        assert_eq!(end_of("Dear Mira,\n\nthanks"), "Dear Mira, ⏎ thanks");
+        assert!(end_of(&"x".repeat(90)).starts_with('…'));
     }
 
     #[test]

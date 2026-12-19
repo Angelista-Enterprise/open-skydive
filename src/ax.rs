@@ -35,10 +35,18 @@ impl Element {
             return "nothing that looks like it on the newest frame".into();
         }
         let kind = match self.role.trim_start_matches("AX") {
+            // A window's own buttons: their label is a help text ("this button also has an action to zoom the
+            // window"), and a 35B clicked it as "the search field" (live, 2026-12-19). The kind alone names them.
+            "CloseButton" => return "window close button".into(),
+            "MinimizeButton" => return "window minimize button".into(),
+            "ZoomButton" => return "window zoom button".into(),
+            "FullScreenButton" => return "window full screen button".into(),
             "StaticText" => "text",
-            "TextField" | "TextArea" => "text box",
-            "PopUpButton" => "menu button",
+            "TextField" | "TextArea" | "ComboBox" => "text box",
+            "SearchField" => "search field",
+            "PopUpButton" | "MenuButton" => "menu button",
             "MenuItem" => "menu item",
+            "MenuBarItem" => "menu",
             "CheckBox" => "checkbox",
             "RadioButton" => "option",
             "Button" => "button",
@@ -64,7 +72,12 @@ const ACTIONABLE: &[&str] = &[
     "AXButton", "AXLink", "AXMenuItem", "AXMenuBarItem", "AXMenuButton", "AXCheckBox", "AXRadioButton",
     "AXPopUpButton", "AXComboBox", "AXTextField", "AXTextArea", "AXTab", "AXDisclosureTriangle",
     "AXIncrementor", "AXSlider", "AXCell", "AXRow", "AXSearchField", "AXSwitch", "AXToggle",
+    "AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton",
 ];
+
+/// Subroles that say what a control is better than its role (a button, a text field): an element with one is
+/// known by it, as its `role`.
+pub const SUBROLES: &[&str] = &["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton", "AXSearchField"];
 
 pub fn actionable(role: &str) -> bool {
     ACTIONABLE.contains(&role)
@@ -103,6 +116,7 @@ pub fn tile_above(caption: &Element, near: &[Element]) -> Option<Element> {
 const PRESSABLE: &[&str] = &[
     "AXButton", "AXLink", "AXMenuItem", "AXMenuBarItem", "AXMenuButton", "AXCheckBox", "AXRadioButton",
     "AXPopUpButton", "AXTab", "AXDisclosureTriangle", "AXSwitch", "AXToggle",
+    "AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton",
 ];
 
 pub fn pressable(role: &str) -> bool {
@@ -436,7 +450,7 @@ pub enum Typed {
 }
 
 /// Roles that take typed text.
-fn takes_text(role: &str) -> bool {
+pub fn takes_text(role: &str) -> bool {
     matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
 }
 
@@ -470,8 +484,8 @@ pub fn typed(focused: Option<(Element, Option<String>, bool)>, text: &str) -> Ty
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    board_labels, controls_near, element_at, focused, labelled_near, named_on_screen, on_top, press, screen_key, trusted,
-    web_area,
+    board_labels, can_press, controls_near, element_at, focused, full_screen, labelled_near, named_on_screen, on_top, press,
+    screen_key, trusted, web_area,
 };
 
 
@@ -612,6 +626,14 @@ pub fn screen_key(_: Option<(f64, f64)>) -> Option<String> {
 #[cfg(not(target_os = "macos"))]
 pub fn web_area() -> Option<(f64, f64, f64, f64)> {
     None
+}
+#[cfg(not(target_os = "macos"))]
+pub fn can_press(_: &Element) -> bool {
+    true
+}
+#[cfg(not(target_os = "macos"))]
+pub fn full_screen() -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -780,8 +802,19 @@ mod mac {
         String::new()
     }
 
-    fn element(e: CFTypeRef) -> Option<Element> {
+    /// The role, or the subrole when that says more (`SUBROLES`): read on a button or text field only.
+    fn role_of(e: CFTypeRef) -> String {
         let role = attr_string(e, "AXRole").unwrap_or_default();
+        if matches!(role.as_str(), "AXButton" | "AXTextField")
+            && let Some(sub) = attr_string(e, "AXSubrole").filter(|s| super::SUBROLES.contains(&s.as_str()))
+        {
+            return sub;
+        }
+        role
+    }
+
+    fn element(e: CFTypeRef) -> Option<Element> {
+        let role = role_of(e);
         let frame = frame(e)?;
         Some(Element { label: label(e, &role), role, frame })
     }
@@ -817,7 +850,7 @@ mod mac {
         }
         let f = attr(app.0, "AXFocusedUIElement")?;
         let e = element(f.0).or_else(|| {
-            let role = attr_string(f.0, "AXRole").unwrap_or_default();
+            let role = role_of(f.0);
             Some(Element { label: label(f.0, &role), role, frame: (0.0, 0.0, 0.0, 0.0) })
         })?;
         let secure = attr_string(f.0, "AXSubrole").as_deref() == Some("AXSecureTextField");
@@ -871,7 +904,7 @@ mod mac {
         let h = hit(cx, cy).ok_or("nothing there")?;
         let mut cur = retained(h.0);
         for _ in 0..5 {
-            let role = attr_string(cur.0, "AXRole").unwrap_or_default();
+            let role = role_of(cur.0);
             if role == target.role {
                 if !frame(cur.0).is_some_and(|f| super::same_frame(f, target.frame)) {
                     return Err("a different element is there now");
@@ -901,7 +934,7 @@ mod mac {
         let Some(h) = hit(cx, cy) else { return true };
         let mut cur = retained(h.0);
         for _ in 0..6 {
-            if attr_string(cur.0, "AXRole").as_deref() == Some(target.role.as_str())
+            if role_of(cur.0) == target.role
                 && frame(cur.0).is_some_and(|f| super::same_frame(f, target.frame))
             {
                 return true;
@@ -921,7 +954,7 @@ mod mac {
         let deepest = element(h.0);
         let mut cur = retained(h.0);
         for _ in 0..5 {
-            let role = attr_string(cur.0, "AXRole").unwrap_or_default();
+            let role = role_of(cur.0);
             if actionable(&role) {
                 return element(cur.0);
             }
@@ -985,7 +1018,7 @@ mod mac {
             if seen > 6000 || Instant::now() > deadline || out.len() > cap {
                 break;
             }
-            let role = attr_string(e.0, "AXRole").unwrap_or_default();
+            let role = role_of(e.0);
             if (actionable(&role) || role == "AXStaticText")
                 && let Some(frame) = frame(e.0)
             {
@@ -999,6 +1032,35 @@ mod mac {
             stack.extend(children(e.0).into_iter().rev());
         }
         out
+    }
+
+    /// Whether a click on `target` can do something: it, or what holds it, is a control or has a press action.
+    /// Plain text has neither: a 35B clicked "To exit full screen, press and hold" three times (live, 2026-12-19).
+    /// True when nothing can be read there.
+    pub fn can_press(target: &Element) -> bool {
+        let (cx, cy) = target.center();
+        let Some(h) = hit(cx, cy) else { return true };
+        let mut cur = retained(h.0);
+        for _ in 0..6 {
+            let role = role_of(cur.0);
+            if actionable(&role) || actions(cur.0).iter().any(|a| a == "AXPress") {
+                return true;
+            }
+            if role == "AXWindow" {
+                break;
+            }
+            match attr(cur.0, "AXParent") {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        false
+    }
+
+    /// Whether the front window fills the screen in its own space (its green button or ctrl+cmd+f).
+    pub fn full_screen() -> bool {
+        let Some(w) = front_window() else { return false };
+        attr(w.0, "AXFullScreen").is_some_and(|v| v.0 == unsafe { kCFBooleanTrue })
     }
 
     /// Which screen this is: the front app and its window's title. The
@@ -1095,7 +1157,7 @@ mod mac {
                     continue;
                 }
             }
-            let role = attr_string(e.0, "AXRole").unwrap_or_default();
+            let role = role_of(e.0);
             if (actionable(&role) || role == "AXStaticText" || role == "AXImage")
                 && let Some(frame) = fr
             {
