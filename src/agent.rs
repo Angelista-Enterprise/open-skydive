@@ -438,6 +438,7 @@ impl Agent {
             crate::instant::Cmd::Type(text) => self.focus_for_keys().and_then(|_| self.ctl_mut()?.type_text(text)),
             // The app the user was in (not Open Skydive, where they typed this).
             crate::instant::Cmd::Link(url) if crate::links::app_link(url) => open_target(url),
+            crate::instant::Cmd::LinkIn(url, browser) => open_url_in(url, browser),
             crate::instant::Cmd::Link(url) => match front.as_deref().filter(|f| crate::apps::is_browser(f)) {
                 Some(b) => open_url_in(url, b),
                 None => open_target(url),

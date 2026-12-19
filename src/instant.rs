@@ -32,6 +32,8 @@ pub enum Cmd {
     Open(String),
     /// Open a web address the user said ("open github.com"), already an https link.
     Link(String),
+    /// A web address in the browser the user named ("open github.com in Google Chrome").
+    LinkIn(String, String),
     /// Click where the pointer is: "left" or "right", once or twice.
     Click { button: &'static str, count: u32 },
     /// Type this text where the focus is.
@@ -48,6 +50,7 @@ impl Cmd {
             Cmd::Press(k) => format!("pressed {k}"),
             Cmd::Open(a) => format!("opened {a}"),
             Cmd::Link(u) => format!("opened {}", u.trim_start_matches("https://")),
+            Cmd::LinkIn(u, b) => format!("opened {} in {b}", u.trim_start_matches("https://")),
             Cmd::Click { button: "right", .. } => "right-clicked at the pointer".into(),
             Cmd::Click { count: 2, .. } => "double-clicked at the pointer".into(),
             Cmd::Click { .. } => "clicked at the pointer".into(),
@@ -201,6 +204,13 @@ fn link(text: &str) -> Option<Cmd> {
     }
     let n = ["open ", "go to ", "visit ", "navigate to ", "load "].iter().find(|p| lower.starts_with(**p))?.len();
     let name = t[n..].trim();
+    // "github.com in Google Chrome": a browser named after the address.
+    if let Some((url, app)) = name.rsplit_once(" in ")
+        && !url.contains(char::is_whitespace)
+        && crate::apps::is_browser(app)
+    {
+        return crate::links::web_link(url).map(|u| Cmd::LinkIn(u, app.to_string()));
+    }
     if name.is_empty() || name.contains(char::is_whitespace) {
         return None;
     }
@@ -330,6 +340,11 @@ mod tests {
         assert_eq!(p(&format!("open {l} in Spotify")), Some(Cmd::Link(l.into())));
         assert_eq!(p(&format!("Play Corner Piece by Mira Bakker ({l}) in Spotify")), Some(Cmd::Link(l.into())));
         assert_eq!(p(&format!("open {l} and share it with Mira")), None);
+        assert_eq!(
+            p("open https://github.com in Google Chrome"),
+            Some(Cmd::LinkIn("https://github.com".into(), "Google Chrome".into()))
+        );
+        assert_eq!(p("open github.com in my notes"), None);
     }
 
     #[test]
