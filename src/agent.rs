@@ -319,6 +319,7 @@ fn model_key(m: &ModelConfig, hermes: bool) -> String {
 impl Agent {
     fn main_loop(&mut self) {
         while let Ok(cmd) = self.rx.recv() {
+            let from_app = matches!(cmd, AgentCmd::FromApp(_));
             match cmd {
                 AgentCmd::Message(t) if self.instant(&t, false) => {}
                 // A task from another app gets the same shortcut, and its result in the feed.
@@ -339,6 +340,9 @@ impl Agent {
                 AgentCmd::OpenSession(path) => self.open_session(&path),
                 AgentCmd::Stop => self.shared.stop.store(false, Ordering::SeqCst),
                 _ => {}
+            }
+            if from_app {
+                crate::bridge::APP_TASKS_DONE.fetch_add(1, Ordering::SeqCst);
             }
         }
     }

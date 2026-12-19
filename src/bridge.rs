@@ -98,6 +98,10 @@ fn busy(shared: &Shared, last: Option<std::time::Instant>) -> Option<&'static st
     None
 }
 
+/// Tasks from other apps that have ended (instant or not). `run_task` gives the count before its task and
+/// `status` the count now: once it is higher, that task is over, with no wait to see `working` go true and false.
+pub static APP_TASKS_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
     if !shared.config.read().behavior.allow_other_apps {
         return json!({"error": "Open Skydive doesn't take requests from other apps. Turn on \"Let other apps use Open Skydive\" in its Settings."});
@@ -120,8 +124,9 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             *last = Some(std::time::Instant::now());
             drop(last);
             shared.push_feed(crate::shared::FeedKind::System, format!("From another app: {text}"));
+            let done = APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst);
             let _ = agent.send(AgentCmd::FromApp(text));
-            json!({"ok": true, "note": "started; poll skydive_status"})
+            json!({"ok": true, "note": "started; poll skydive_status", "done": done})
         }
         "status" => {
             let ui = shared.ui.lock();
@@ -137,6 +142,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             json!({
                 "status": format!("{:?}", shared.status()),
                 "working": shared.running.load(std::sync::atomic::Ordering::SeqCst),
+                "done": APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst),
                 "feed": feed
             })
         }

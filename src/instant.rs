@@ -196,12 +196,27 @@ fn link(text: &str) -> Option<Cmd> {
     let lower = t.to_ascii_lowercase();
     let lower = lower.strip_prefix("please ").unwrap_or(&lower);
     let t = &t[t.len() - lower.len()..];
+    if let Some(l) = app_link_task(lower, t) {
+        return Some(Cmd::Link(l));
+    }
     let n = ["open ", "go to ", "visit ", "navigate to ", "load "].iter().find(|p| lower.starts_with(**p))?.len();
     let name = t[n..].trim();
     if name.is_empty() || name.contains(char::is_whitespace) {
         return None;
     }
     crate::links::web_link(name).map(Cmd::Link)
+}
+
+/// "open spotify:track:x in Spotify", "play Corner Piece by Mira Bakker (spotify:track:x)": a task that only opens one
+/// app link, the words around it a name for people. A word that asks for more ("and add it to my list") is for the model.
+fn app_link_task(lower: &str, t: &str) -> Option<String> {
+    const MORE: &[&str] = &["and", "then", "add", "share", "save", "queue", "playlist", "send"];
+    if !["open ", "play "].iter().any(|p| lower.starts_with(p)) || lower.split(' ').any(|w| MORE.contains(&w)) {
+        return None;
+    }
+    let mut links = t.split_whitespace().map(|w| w.trim_matches(['(', ')', ',', '[', ']', '"'])).filter(|w| crate::links::app_link(w));
+    let first = links.next()?;
+    links.next().is_none().then(|| first.to_string())
 }
 
 /// "click", "click here", "double click", "right click" at the pointer.
@@ -306,6 +321,15 @@ mod tests {
         assert_eq!(p("scroll up half a page"), Some(Cmd::Scroll(-PAGE / 2)));
         assert_eq!(p("page down"), Some(Cmd::Scroll(PAGE)));
         assert_eq!(p("Can you scroll down, please?"), Some(Cmd::Scroll(STEP)));
+    }
+
+    #[test]
+    fn app_links_open_with_no_model() {
+        let l = "spotify:track:0U9LV40lRIlVi7cr11NKG2";
+        assert_eq!(p(&format!("open {l}")), Some(Cmd::Link(l.into())));
+        assert_eq!(p(&format!("open {l} in Spotify")), Some(Cmd::Link(l.into())));
+        assert_eq!(p(&format!("Play Corner Piece by Mira Bakker ({l}) in Spotify")), Some(Cmd::Link(l.into())));
+        assert_eq!(p(&format!("open {l} and share it with Mira")), None);
     }
 
     #[test]
