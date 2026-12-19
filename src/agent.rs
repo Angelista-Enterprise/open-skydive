@@ -197,6 +197,9 @@ const PAST_MAX: usize = 5;
 /// key is only the window, so the picture may change unseen: the limits are higher.
 const STUCK_LIST: (usize, usize) = (2, 5);
 const STUCK_PICTURE: (usize, usize) = (4, 8);
+/// A turn whose actions were all refused (the refusal tells the model): looser, but not none. With no count a 35B
+/// clicked one plain text 107 times in 90 s after each refusal (bench 2026-12-19).
+const STUCK_REFUSED: (usize, usize) = (4, 8);
 
 #[derive(Debug, PartialEq)]
 enum Stuck {
@@ -226,15 +229,29 @@ fn acts(name: &str) -> bool {
     matches!(name, "click" | "type_text" | "key")
 }
 
-/// The stuck guard's keys for a turn: actions that ran. A call refused or not run changed nothing on screen, and the
-/// guard stopped a task for six clicks refused as "not in the newest list" (live, 2026-12-19); the refusal itself
-/// tells the model.
-fn ran_keys(executed: &[(ToolCall, String)]) -> Vec<String> {
-    let refused = |r: &str| {
+/// The stuck guard's keys for a turn, and whether any action ran. A call the hands refused ("not clicked",
+/// "error") gets its own key: the guard stopped a task for six clicks refused as "not in the newest list" (live,
+/// 2026-12-19), so those count under `STUCK_REFUSED`. A call not run for the owner or the screen (a reflex, "not
+/// run", a stop) or a wait is not the model's repeat and has no key.
+fn ran_keys(executed: &[(ToolCall, String)]) -> (Vec<String>, bool) {
+    let starts = |r: &str, ps: &[&str]| {
         let r = r.trim_start().to_lowercase();
-        ["not ", "error", "skipped", "cancelled", "stopped", "blocked", "refused", "interrupted", "the user cancelled"].iter().any(|p| r.starts_with(p))
+        ps.iter().any(|p| r.starts_with(p))
     };
-    executed.iter().filter(|(c, r)| acts(&c.name) && !refused(r)).map(|(c, _)| act_key(c)).collect()
+    let mut ran = false;
+    let keys = executed
+        .iter()
+        .filter(|(c, r)| acts(&c.name) && !starts(r, &["not run", "not waited", "cancelled", "stopped", "interrupted", "the user cancelled"]))
+        .map(|(c, r)| {
+            if starts(r, &["not ", "error", "skipped", "blocked", "refused"]) {
+                format!("refused {}", act_key(c))
+            } else {
+                ran = true;
+                act_key(c)
+            }
+        })
+        .collect();
+    (keys, ran)
 }
 
 fn hash_of(parts: impl Iterator<Item = String>) -> u64 {
@@ -932,13 +949,25 @@ impl Agent {
                 // Text mode, before the eyes too: a text-only small model reads the list. It goes with the newest
                 // message only, like frames.
                 // Mid-task: what the last action changed, said outright (the list alone was not read closely).
+                // A click the hands refused ("not clicked: plain text") did nothing to say "nothing changed" about: a
+                // 35B read that line after each refusal and clicked the same text 107 times (bench 2026-12-19).
+                let refused: Vec<&str> = self
+                    .history
+                    .iter()
+                    .rev()
+                    .map_while(|m| match m {
+                        Message::ToolResult { call_id, text, .. } => Some((call_id.as_str(), text.starts_with("not ") || text.starts_with("error"))),
+                        _ => None,
+                    })
+                    .filter_map(|(id, no)| no.then_some(id))
+                    .collect();
                 let acted = self.history.iter().rev().find_map(|m| match m {
                     // Only a click: a field is listed by its name, not what it holds, so after typing or a key
                     // "nothing changed" would be false and the model would type it again. A click into a text box
                     // only sets the caret: "nothing changed" there made a 35B click it five times (bench 2026-12-19).
                     Message::Assistant { calls, .. } => {
                         Some(
-                            calls.iter().any(|c| c.name == "click" && !crate::textmode::on_text_box(c, &self.listed))
+                            calls.iter().any(|c| c.name == "click" && !refused.contains(&c.id.as_str()) && !crate::textmode::on_text_box(c, &self.listed))
                                 && calls.iter().all(|c| c.name != "type_text" && c.name != "key"),
                         )
                     }
@@ -1063,10 +1092,10 @@ impl Agent {
             self.trim_history();
 
             // The stuck guard: the same actions on the same screen again changed nothing the times before.
-            let keys = ran_keys(&executed);
+            let (keys, ran) = ran_keys(&executed);
             if !keys.is_empty() {
                 let sig = hash_of(std::iter::once(self.state_key.to_string()).chain(keys));
-                let limits = if self.listed.is_empty() { STUCK_PICTURE } else { STUCK_LIST };
+                let limits = if !ran { STUCK_REFUSED } else if self.listed.is_empty() { STUCK_PICTURE } else { STUCK_LIST };
                 let verdict = stuck(&self.turn_sigs, sig, limits);
                 self.turn_sigs.push(sig);
                 if verdict == Stuck::Warn {
@@ -3357,17 +3386,26 @@ mod stuck_tests {
     fn only_actions_that_ran_count_as_repeats() {
         let click = call("click", json!({"target": "Spotify"}));
         let turn = |result: &str| vec![(click.clone(), result.to_string()), (call("open_app", json!({"name": "Spotify"})), "ok".into())];
-        assert_eq!(ran_keys(&turn("ok; clicked button \u{201c}Spotify\u{201d}")).len(), 1);
-        assert_eq!(ran_keys(&turn("typed, but text box has focus")).len(), 1, "a doubtful result still ran");
+        let (keys, ran) = ran_keys(&turn("ok; clicked button \u{201c}Spotify\u{201d}"));
+        assert!(keys.len() == 1 && ran);
+        assert!(ran_keys(&turn("typed, but text box has focus")).1, "a doubtful result still ran");
         for no in [
             "error: that is not in the newest list",
             "not clicked: text \u{201c}x\u{201d} is plain text",
-            "not run: you have not seen what your last action did",
             "skipped: \"click\" was just done a moment ago",
             "refused: the last two clicks here didn't change the screen",
+        ] {
+            let (keys, ran) = ran_keys(&turn(no));
+            assert!(!ran && keys.len() == 1 && keys[0].starts_with("refused "), "{no}");
+            assert_ne!(keys, ran_keys(&turn("ok")).0, "a refusal is not the same step as a run");
+        }
+        for none in [
+            "not run: you have not seen what your last action did",
+            "not run: the owner is using the mouse or keyboard",
+            "not run: the screen changed since you chose this (now: Finder)",
             "The user cancelled this action during review.",
         ] {
-            assert!(ran_keys(&turn(no)).is_empty(), "{no}");
+            assert!(ran_keys(&turn(none)).0.is_empty(), "{none}");
         }
     }
 

@@ -37,11 +37,14 @@ pub fn list(window: Option<&str>, elements: &[Element]) -> String {
     for (i, e) in elements.iter().take(MAX_LISTED).enumerate() {
         let mut e = e.clone();
         let n = e.label.chars().count();
-        // A label already cut at its start (a text box keeps its end, where new text goes) keeps its end here too:
-        // cut at both ends, a note's last line was never shown and a 35B made up a sum (bench 2026-12-19).
-        if n > LABEL_MAX && e.label.starts_with('…') {
+        // What a text box holds is cut once, in `ax` (its end kept, where new text goes), not again here: a note of
+        // 70 letters lost its "Total: 81 euro" line to this cut and a 35B said the task was already done (bench
+        // 2026-12-19). A label already cut at its start keeps its end here too: cut at both ends, a note's last line
+        // was never shown and a 35B made up a sum (bench 2026-12-19).
+        let boxed = crate::ax::takes_text(&e.role);
+        if n > LABEL_MAX && !boxed && e.label.starts_with('…') {
             e.label = format!("…{}", e.label.chars().skip(n - LABEL_MAX).collect::<String>());
-        } else if let Some((cut, _)) = e.label.char_indices().nth(LABEL_MAX) {
+        } else if let Some((cut, _)) = e.label.char_indices().nth(LABEL_MAX).filter(|_| !boxed) {
             e.label = format!("{}…", &e.label[..cut]);
         }
         out.push_str(&format!("[{}] {}\n", i + 1, e.describe()));
@@ -110,8 +113,14 @@ pub fn changes(old: &[Element], new: &[Element], was: &Around, now: &Around, act
     if now.full != was.full {
         said.push(if now.full { "the window went full screen (esc or ctrl+cmd+f leaves it)" } else { "the window left full screen" }.into());
     }
-    // By where it starts: a text box grows as it fills.
-    let same = |a: &Element, b: &Element| a.role == b.role && (a.frame.0 - b.frame.0).abs() <= 2.0 && (a.frame.1 - b.frame.1).abs() <= 2.0;
+    // By where it starts or ends: a text box grows as it fills, to the right or (a right-aligned display) to the left:
+    // by its start only, Calculator's display "moved focus" on every digit (bench 2026-12-19).
+    let near = |a: f64, b: f64| (a - b).abs() <= 2.0;
+    let same = |a: &Element, b: &Element| {
+        let (x, y, w, h) = a.frame;
+        let (u, v, s, t) = b.frame;
+        a.role == b.role && (near(x, u) || near(x + w, u + s)) && (near(y, v) || near(y + h, v + t))
+    };
     if let Some(f) = now.focus.as_ref().filter(|f| !was.focus.as_ref().is_some_and(|w| same(w, f))) {
         said.push(format!("focus moved to {}", f.describe()));
     }
@@ -224,6 +233,19 @@ pub fn by_id(
     let named = hits.first().copied().filter(|f| hits.iter().all(|h| h.contains(f.center()) || f.contains(h.center())));
     // A bare number as the only target is a listed id when no control has that label (a 35B wrote {"target": "3"} for [3]).
     let numeric = target.filter(|t| named.is_none() && t.trim_matches(['[', ']']).parse::<u64>().is_ok()).map(|t| json!(t));
+    // A bare number with no id that is one control's label and another's id: either may be meant. A 35B said "I'll
+    // clear it" and sent {"target": "2"} for [2] “Clear”, pressed the digit 2 sixty times (bench 2026-12-19).
+    let as_id = target.and_then(|t| t.trim_matches(['[', ']']).parse::<usize>().ok()).filter(|n| (1..=MAX_LISTED).contains(n));
+    if let (None, Some(n), Some(by_name), Some(t)) = (call.args.get("id"), as_id, named, target) {
+        if let Some(other) = elements.get(n - 1).filter(|o| !std::ptr::eq(*o, by_name)) {
+            let at = elements.iter().position(|e| std::ptr::eq(e, by_name)).map_or(0, |i| i + 1);
+            return Some(Err(format!(
+                "error: \u{201c}{t}\u{201d} is the label of [{at}] {} and the id of [{n}] {}: click again with the id of the one you mean",
+                by_name.describe(),
+                other.describe()
+            )));
+        }
+    }
     let e = match call.args.get("id").cloned().or(numeric).as_ref() {
         None if elements.is_empty() => return None,
         // A list turn has no picture: a point would be made up (a 35B clicked x 22 y 159 for a listed file name,
@@ -316,6 +338,10 @@ mod tests {
         assert_eq!(got(json!({"target": "3"})), "Go", "a number no control is labelled is its id");
         assert_eq!(got(json!({"target": "[4] button “2”"})), "2", "a copied list line names its label");
         assert!(pick(&call(json!({"target": "9"})), &els).unwrap().is_err());
+        let pad = [el("AXButton", "Clear", 0.0), el("AXButton", "1", 100.0), el("AXButton", "2", 200.0)];
+        let both = pick(&call(json!({"target": "2"})), &pad).unwrap().unwrap_err();
+        assert!(both.contains("[3] button \u{201c}2\u{201d}") && both.contains("[2] button \u{201c}1\u{201d}"), "{both}");
+        assert_eq!(pick(&call(json!({"id": 1, "target": "2"})), &pad).unwrap().unwrap().args["target"], "2", "with an id the label still wins");
     }
 
     #[test]
@@ -384,6 +410,9 @@ mod tests {
         assert_eq!(got, "Since your last action: the window went full screen (esc or ctrl+cmd+f leaves it); focus moved to search field \u{201c}What do you want to play?\u{201d}");
         assert_eq!(changes(&old, &old, &was, &full, true, true).unwrap(), got, "a list delta does not hide what the list cannot show");
         assert_eq!(changes(&old, &old, &full, &full, true, false).unwrap(), "Nothing on screen changed since your last action.", "the same focus is not a move");
+        let display = |x: f64, w: f64| Some(Element { role: "AXTextField".into(), label: String::new(), frame: (x, 10.0, w, 20.0) });
+        let (short, long) = (Around { focus: display(300.0, 40.0), ..full.clone() }, Around { focus: display(260.0, 80.0), ..full.clone() });
+        assert!(changes(&old, &old, &short, &long, true, false).unwrap().starts_with("Nothing"), "a right-aligned display that grew left is the same focus");
         let other = Around { window: Some("Finder | Downloads".into()), ..was.clone() };
         let many: Vec<Element> = (0..9).map(|i| el("AXButton", &format!("b{i}"), 0.0)).collect();
         assert_eq!(changes(&old, &many, &was, &other, true, false).unwrap(), "Since your last action: the front window is now Finder | Downloads");
@@ -399,5 +428,7 @@ mod tests {
         assert!(l.contains(&format!("{}…", "a".repeat(60))) && !l.contains(&"a".repeat(61)));
         let l = list(None, &[el("AXTextArea", &format!("…{}Total: 9", "a".repeat(80)), 0.0)]);
         assert!(l.contains("Total: 9\u{201d}"), "an end-kept label keeps its end: {l}");
+        let note = "Order BOX-484 for Mira Bakker ⏎ 27 boxes at 3 euro each ⏎ Total: 81 euro";
+        assert!(list(None, &[el("AXTextArea", note, 0.0)]).contains(note), "a text box shows what ax kept of it, whole");
     }
 }
