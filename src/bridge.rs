@@ -82,17 +82,22 @@ pub fn start(_: Arc<Shared>, _: Sender<AgentCmd>) {}
 /// A task from another app may not start right after one was handed over:
 /// the agent sets `running` only once it picks the message up.
 const TASK_GAP: std::time::Duration = std::time::Duration::from_secs(2);
-static LAST_TASK: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+/// When the last task from another app was handed over, and the done count then.
+static LAST_TASK: parking_lot::Mutex<Option<(std::time::Instant, u64)>> = parking_lot::Mutex::new(None);
+/// The longest a `wait` holds its connection.
+const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// One agent acts at a time. Another app's task never joins a live call
 /// (it would reach the model as if the user had said it) or a task that is
 /// already running (two agents typing into the same screen).
-fn busy(shared: &Shared, last: Option<std::time::Instant>) -> Option<&'static str> {
+fn busy(shared: &Shared, last: Option<(std::time::Instant, u64)>) -> Option<&'static str> {
     use std::sync::atomic::Ordering::SeqCst;
     if shared.live.load(SeqCst) {
         return Some("Open Skydive is in a live call with its user; it takes no tasks from other apps until the call ends");
     }
-    if shared.running.load(SeqCst) || last.is_some_and(|t| t.elapsed() < TASK_GAP) {
+    // The gap covers a task not yet picked up; one that already ended (the done count moved) frees it at once.
+    let pending = last.is_some_and(|(t, n)| t.elapsed() < TASK_GAP && APP_TASKS_DONE.load(SeqCst) <= n);
+    if shared.running.load(SeqCst) || pending {
         return Some("Open Skydive is already doing a task; poll skydive_status and try again when working is false");
     }
     None
@@ -121,10 +126,10 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 log::info!("bridge: run_task refused: {why}");
                 return json!({"error": why});
             }
-            *last = Some(std::time::Instant::now());
+            let done = APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst);
+            *last = Some((std::time::Instant::now(), done));
             drop(last);
             shared.push_feed(crate::shared::FeedKind::System, format!("From another app: {text}"));
-            let done = APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst);
             let _ = agent.send(AgentCmd::FromApp(text));
             json!({"ok": true, "note": "started; poll skydive_status", "done": done})
         }
@@ -180,6 +185,16 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 }
                 _ => json!({"found": null, "note": format!("nothing named \u{201c}{target}\u{201d} in the front window")}),
             }
+        }
+        // Held until the done count passes `after` (the count `run_task` gave), then the status: the caller learns
+        // the end at once, with no polling.
+        "wait" => {
+            let after = req.get("after").and_then(Value::as_u64).unwrap_or(0);
+            let began = std::time::Instant::now();
+            while APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst) <= after && began.elapsed() < WAIT_MAX {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            handle(shared, agent, &json!({"op": "status"}))
         }
         _ => json!({"error": format!("unknown op {op:?}")}),
     }
