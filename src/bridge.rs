@@ -295,6 +295,25 @@ mod tests {
     }
 
     #[test]
+    fn an_instant_task_ends_with_a_line_a_poller_can_read() {
+        let mut cfg = crate::config::Config::default();
+        cfg.behavior.allow_other_apps = true;
+        let shared = crate::shared::Shared::new(cfg);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let cmd = crate::instant::Cmd::Scroll(-5);
+        crate::agent::report_instant(&shared, &cmd, Ok(()), true);
+        let s = handle(&shared, &tx, &json!({"op": "status"}));
+        assert_eq!(s["working"], false);
+        let last = s["feed"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["kind"], "Assistant");
+        assert!(last["text"].as_str().unwrap().contains(&cmd.describe()), "{last}");
+        // A failure is an Error line, not a silent end.
+        crate::agent::report_instant(&shared, &cmd, Err(anyhow::anyhow!("no way")), true);
+        let s = handle(&shared, &tx, &json!({"op": "status"}));
+        assert_eq!(s["feed"].as_array().unwrap().last().unwrap()["kind"], "Error");
+    }
+
+    #[test]
     fn mcp_handshake_lists_the_tools() {
         let mut never = |_: &Value| -> Value { panic!("no app call expected") };
         let init = mcp_reply(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}), &mut never).unwrap();

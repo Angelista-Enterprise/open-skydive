@@ -192,6 +192,18 @@ Gemini Live (`gemini-4-live`), all tools loaded:
 | Tool call for “open chrome and go to my linkedin messages” | ~500 ms |
 | Aim check on a new unlabelled screen | ~1.8 s, once per screen |
 
+## Turn speed on a local model
+
+`open-skydive --bench-turn shot.png [--rounds 3]` sends one screenshot from disk
+to the configured model, the way a turn does (real tool list, a short fixed
+system prompt, the task "Click the Save button."), with no clicking. Each
+variant runs `--rounds` times; the table gives the median image count, width,
+JPEG bytes, prompt and output tokens (if the server returns usage), time to
+first token and total time. Variants: A two frames at 1280 px (today), B one
+frame at 1280, C one at 960, D one at 768, E no image, only the front window's
+Accessibility labels (skipped when there are none). Make a shot with
+`open-skydive --screenshot shot.png`. OpenAI-compatible servers only.
+
 ## The advisor model
 
 When a call gets stuck, a stronger chat model is asked what to do next

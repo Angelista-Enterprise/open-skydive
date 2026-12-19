@@ -220,6 +220,21 @@ impl Repeats {
     }
 }
 
+/// Put an instant command's outcome in the feed. For another app's task it
+/// ends with an Assistant line, so a poller of the bridge `status` (`working`
+/// is false: no turn ran) can tell the task ended and how.
+pub(crate) fn report_instant(shared: &Shared, cmd: &crate::instant::Cmd, done: Result<()>, from_app: bool) {
+    match done {
+        Ok(()) => {
+            shared.push_feed(FeedKind::Action, cmd.describe());
+            if from_app {
+                shared.push_feed(FeedKind::Assistant, format!("Done, no model needed: {}", cmd.describe()));
+            }
+        }
+        Err(e) => shared.push_feed(FeedKind::Error, format!("{}: {e:#}", cmd.describe())),
+    }
+}
+
 pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sender<AgentCmd> {
     let (tx, rx) = crossbeam_channel::unbounded();
     std::thread::Builder::new()
@@ -290,7 +305,9 @@ impl Agent {
     fn main_loop(&mut self) {
         while let Ok(cmd) = self.rx.recv() {
             match cmd {
-                AgentCmd::Message(t) if self.instant(&t) => {}
+                AgentCmd::Message(t) if self.instant(&t, false) => {}
+                // A task from another app gets the same shortcut, and its result in the feed.
+                AgentCmd::FromApp(t) if self.instant(&t, true) => {}
                 AgentCmd::Message(t) | AgentCmd::FromApp(t) => {
                     self.repeats.user_asked(&t);
                     self.pending.push(t);
@@ -336,7 +353,7 @@ impl Agent {
 
     /// Run `text` at once if it is an instant command ("scroll down",
     /// "next tab", "again"): no model call. Only while idle and not live.
-    fn instant(&mut self, text: &str) -> bool {
+    fn instant(&mut self, text: &str, from_app: bool) -> bool {
         if self.shared.live.load(Ordering::SeqCst) {
             return false;
         }
@@ -413,13 +430,11 @@ impl Agent {
                 r
             }
         };
-        match done {
-            Ok(()) => {
-                log::info!("instant: {text:?} -> {cmd:?} in {} ms", started.elapsed().as_millis());
-                self.shared.push_feed(FeedKind::Action, cmd.describe());
-                self.last_instant = Some((Instant::now(), cmd));
-            }
-            Err(e) => self.shared.push_feed(FeedKind::Error, format!("{}: {e:#}", cmd.describe())),
+        let ok = done.is_ok();
+        report_instant(&self.shared, &cmd, done, from_app);
+        if ok {
+            log::info!("instant: {text:?} -> {cmd:?} in {} ms", started.elapsed().as_millis());
+            self.last_instant = Some((Instant::now(), cmd));
         }
         self.shared.stop.store(false, Ordering::SeqCst);
         self.shared.repaint();

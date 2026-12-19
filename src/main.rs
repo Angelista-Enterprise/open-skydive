@@ -13,6 +13,7 @@ mod awake;
 mod bridge;
 mod ax;
 mod bench;
+mod bench_turn;
 mod capture;
 mod config;
 mod control;
@@ -82,6 +83,9 @@ OPTIONS:
     --ax-press <X> <Y>
                       Test aid: press the button or link at (X, Y) through Accessibility
                       (the pointer stays put)
+    --bench-turn <SCREENSHOT> [--rounds N]
+                      Time one model turn per screen-input variant (2 frames, 1 frame at
+                      1280/960/768 px, text only) with a screenshot file; no clicking
     --timings         Print p50/p90 per tool from the actions logged in timings.jsonl
     --mcp             Run an MCP server on stdin/stdout that gives tasks to the running
                       app (turn on \"Let other apps use Open Skydive\" in Settings)
@@ -101,6 +105,9 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     if let Some(result) = bench::from_args(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        return result;
+    }
+    if let Some(result) = bench_turn::from_args(&std::env::args().skip(1).collect::<Vec<_>>()) {
         return result;
     }
     let mut args = std::env::args().skip(1);
