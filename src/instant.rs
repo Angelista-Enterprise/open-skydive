@@ -199,7 +199,7 @@ fn link(text: &str) -> Option<Cmd> {
     let lower = t.to_ascii_lowercase();
     let lower = lower.strip_prefix("please ").unwrap_or(&lower);
     let t = &t[t.len() - lower.len()..];
-    if let Some(l) = app_link_task(lower, t) {
+    if let Some(l) = app_link_task(lower, t).or_else(|| folder_task(lower, t)) {
         return Some(Cmd::Link(l));
     }
     let n = ["open ", "go to ", "visit ", "navigate to ", "load "].iter().find(|p| lower.starts_with(**p))?.len();
@@ -227,6 +227,24 @@ fn app_link_task(lower: &str, t: &str) -> Option<String> {
     let mut links = t.split_whitespace().map(|w| w.trim_matches(['(', ')', ',', '[', ']', '"'])).filter(|w| crate::links::app_link(w));
     let first = links.next()?;
     links.next().is_none().then(|| first.to_string())
+}
+
+/// "open ~/Downloads", "open Finder and navigate to ~/Downloads": a file or folder that exists, opened by the Mac
+/// (a folder in Finder). Words other than these few make it a task for the model.
+fn folder_task(lower: &str, t: &str) -> Option<String> {
+    const PLAIN: &[&str] = &["open", "show", "finder", "and", "navigate", "go", "to", "the", "folder", "in", "my"];
+    if !["open ", "show "].iter().any(|p| lower.starts_with(p)) {
+        return None;
+    }
+    let is_path = |w: &str| w.starts_with("~/") || w.starts_with('/');
+    let mut paths = t.split_whitespace().filter(|w| is_path(w));
+    let path = paths.next()?;
+    if paths.next().is_some() || !lower.split_whitespace().all(|w| is_path(w) || PLAIN.contains(&w)) {
+        return None;
+    }
+    let home = std::env::var("HOME").ok()?;
+    let full = path.strip_prefix("~").map_or(path.to_string(), |rest| format!("{home}{rest}"));
+    std::path::Path::new(&full).exists().then_some(full)
 }
 
 /// "click", "click here", "double click", "right click" at the pointer.
@@ -345,6 +363,9 @@ mod tests {
             Some(Cmd::LinkIn("https://github.com".into(), "Google Chrome".into()))
         );
         assert_eq!(p("open github.com in my notes"), None);
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(p("open Finder and navigate to ~/"), Some(Cmd::Link(format!("{home}/"))));
+        assert_eq!(p("open ~/ and delete the old files"), None);
     }
 
     #[test]
