@@ -107,6 +107,24 @@ fn busy(shared: &Shared, last: Option<(std::time::Instant, u64)>) -> Option<&'st
 /// `status` the count now: once it is higher, that task is over, with no wait to see `working` go true and false.
 pub static APP_TASKS_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The text to run when the asking app sends the user's own words (`said`) with its task. A small model's task
+/// can drop what the user said ("compute 12 times 7" became "open Calculator", bench 2026-12-19), so the
+/// user's words win: run as said when they are an instant command, else the task when it holds a link or a
+/// path the app looked up, else the model gets the user's words with the task as a note.
+fn pick(task: &str, said: &str) -> String {
+    if said.is_empty() || task.is_empty() || said.eq_ignore_ascii_case(task) {
+        return if task.is_empty() { said } else { task }.to_string();
+    }
+    if crate::instant::parse(said, None, None).is_some() {
+        return said.to_string();
+    }
+    let found = |w: &str| w.starts_with("~/") || w.starts_with('/') || w.contains("://") || w.starts_with(crate::instant::SETTINGS) || crate::links::app_link(w);
+    if task.split_whitespace().any(found) {
+        return task.to_string();
+    }
+    format!("{said}\n(The asking app's note: {task})")
+}
+
 fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
     if !shared.config.read().behavior.allow_other_apps {
         return json!({"error": "Open Skydive doesn't take requests from other apps. Turn on \"Let other apps use Open Skydive\" in its Settings."});
@@ -115,7 +133,8 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
     log::info!("bridge: {op}");
     match op {
         "run_task" => {
-            let text = req.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let text = req.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            let text = pick(text, req.get("said").and_then(Value::as_str).unwrap_or("").trim());
             if text.is_empty() {
                 return json!({"error": "give the task as text"});
             }
@@ -313,6 +332,16 @@ mod tests {
         // Stop always goes through.
         shared.live.store(true, SeqCst);
         assert_eq!(handle(&shared, &tx, &json!({"op": "stop"}))["ok"], true);
+    }
+
+    #[test]
+    fn the_users_own_words_win_over_a_task_that_drops_them() {
+        assert_eq!(pick("open ~/Documents/Notes.app", "open Notes"), "open Notes", "instant as said");
+        assert_eq!(pick("open https://www.youtube.com/results?search_query=lofi", "search YouTube for lofi"), "open https://www.youtube.com/results?search_query=lofi");
+        assert_eq!(pick("play spotify:track:0U9", "play the last song I listened to"), "play spotify:track:0U9");
+        assert_eq!(pick("open Calculator", "in Calculator, compute 12 times 7"), "in Calculator, compute 12 times 7\n(The asking app's note: open Calculator)");
+        assert_eq!(pick("open LinkedIn", ""), "open LinkedIn");
+        assert_eq!(pick("", "open Notes"), "open Notes");
     }
 
     #[test]
