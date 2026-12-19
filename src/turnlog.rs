@@ -1,7 +1,7 @@
 //! What a real agent turn sends to the model and where its time goes: one
 //! JSON line per model call in `turns.jsonl` (data folder, rotated at 5 MB),
 //! and with `OPEN_SKYDIVE_DUMP_TURNS=1` the exact request body of each call in
-//! `turn-dumps/` (images replaced by their size; the last 20 are kept).
+//! `turn-dumps/` (images replaced by their size; the last 300 are kept).
 
 use crate::llm::{Message, Part, ToolSpec, Usage};
 use serde::Serialize;
@@ -11,7 +11,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const KEEP_DUMPS: usize = 20;
+const KEEP_DUMPS: usize = 300;
 static TURN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Default, Serialize)]
@@ -163,7 +163,7 @@ mod tests {
         let s = strip_images(&body).to_string();
         assert!(!s.contains(&b64[..100]) && s.contains("<image 5023 bytes>") && s.contains("hi"), "{s}");
         let dir = std::env::temp_dir().join(format!("osd-dump-{}", std::process::id()));
-        for i in 0..25 {
+        for i in 0..KEEP_DUMPS + 5 {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(format!("{i}.json")), "{}").unwrap();
         }

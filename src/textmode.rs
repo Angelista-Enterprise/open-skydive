@@ -99,14 +99,21 @@ pub fn by_id(
     elements: &[Element],
     to_model: impl Fn(f64, f64) -> (f64, f64),
 ) -> Option<Result<ToolCall, String>> {
-    let named = call.args.get("target").and_then(Value::as_str).map(str::trim).and_then(|t| {
+    // A target copied from a list line (`text box “Name”`) names what is inside the quotes.
+    let target = call.args.get("target").and_then(Value::as_str).map(|t| {
+        let t = t.trim();
+        t.split_once('“').and_then(|(_, r)| r.rsplit_once('”')).map_or(t, |(inner, _)| inner)
+    });
+    let named = target.and_then(|t| {
         let mut hits = elements.iter().take(MAX_LISTED).filter(|x| x.label.eq_ignore_ascii_case(t));
         match (hits.next(), hits.next()) {
             (Some(only), None) => Some(only),
             _ => None,
         }
     });
-    let e = match call.args.get("id") {
+    // A bare number as the only target is a listed id when no control has that label (a 35B wrote {"target": "3"} for [3]).
+    let numeric = target.filter(|t| named.is_none() && t.trim_matches(['[', ']']).parse::<u64>().is_ok()).map(|t| json!(t));
+    let e = match call.args.get("id").cloned().or(numeric).as_ref() {
         None => named?,
         Some(id) => {
             let n = id.as_u64().or_else(|| id.as_str().and_then(|s| s.trim().trim_matches(['[', ']']).parse().ok()));
@@ -173,6 +180,9 @@ mod tests {
         assert_eq!(got(json!({"id": 1, "target": "Stop"})), "1");
         assert_eq!(got(json!({"target": "2"})), "2", "a listed name alone is enough");
         assert!(by_id(&call(json!({"target": "Go"})), &els, |x, y| (x, y)).is_none());
+        assert_eq!(got(json!({"target": "3"})), "Go", "a number no control is labelled is its id");
+        assert_eq!(got(json!({"target": "[4] button “2”"})), "2", "a copied list line names its label");
+        assert!(by_id(&call(json!({"target": "9"})), &els, |x, y| (x, y)).unwrap().is_err());
     }
 
     #[test]

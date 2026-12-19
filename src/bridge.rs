@@ -109,8 +109,9 @@ pub static APP_TASKS_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 /// The text to run when the asking app sends the user's own words (`said`) with its task. A small model's task
 /// can drop what the user said ("compute 12 times 7" became "open Calculator", bench 2026-12-19), so the
-/// user's words win: run as said when they are an instant command, else the task when it holds a link or a
-/// path the app looked up, else the model gets the user's words with the task as a note.
+/// user's words win: run as said when they are an instant command, else the task when it holds a link the app
+/// looked up, else the model gets the user's words with the task as a note. A file path does not win: it names a
+/// thing to work on ("open ~/x/order.txt" dropped "work out the total and type it in that note", bench 2026-12-19).
 fn pick(task: &str, said: &str) -> String {
     if said.is_empty() || task.is_empty() || said.eq_ignore_ascii_case(task) {
         return if task.is_empty() { said } else { task }.to_string();
@@ -118,7 +119,7 @@ fn pick(task: &str, said: &str) -> String {
     if crate::instant::parse(said, None, None).is_some() {
         return said.to_string();
     }
-    let found = |w: &str| w.starts_with("~/") || w.starts_with('/') || w.contains("://") || w.starts_with(crate::instant::SETTINGS) || crate::links::app_link(w);
+    let found = |w: &str| w.contains("://") || w.starts_with(crate::instant::SETTINGS) || crate::links::app_link(w);
     if task.split_whitespace().any(found) {
         return task.to_string();
     }
@@ -360,6 +361,7 @@ mod tests {
         assert_eq!(pick("open https://en.wikipedia.org/wiki/Rust", "go to Wikipedia and look up Rust"), "open https://en.wikipedia.org/wiki/Rust");
         assert_eq!(pick("play spotify:track:0U9", "play the last song I listened to"), "play spotify:track:0U9");
         assert_eq!(pick("open Calculator", "in Calculator, compute 12 times 7"), "in Calculator, compute 12 times 7\n(The asking app's note: open Calculator)");
+        assert_eq!(pick("open ~/a/order.txt in TextEdit", "add the total to that note"), "add the total to that note\n(The asking app's note: open ~/a/order.txt in TextEdit)");
         assert_eq!(pick("open LinkedIn", ""), "open LinkedIn");
         assert_eq!(pick("", "open Notes"), "open Notes");
     }

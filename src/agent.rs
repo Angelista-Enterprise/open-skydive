@@ -180,6 +180,11 @@ fn stuck(earlier: &[u64], sig: u64, (warn, stop): (usize, usize)) -> Stuck {
     }
 }
 
+/// A live-log line with a value the sender hid, written as a lowercase word in brackets: "[amount]", "[email]".
+fn hides_a_value(line: &str) -> bool {
+    line.split('[').skip(1).any(|s| s.split_once(']').is_some_and(|(w, _)| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c == ' ')))
+}
+
 /// An action that changes what is on screen in place (not leaving the app, not looking).
 fn acts(name: &str) -> bool {
     matches!(name, "click" | "type_text" | "key")
@@ -816,7 +821,10 @@ impl Agent {
             // that read them beside the fresh list redid a right sum three times (proof run, 2026-12-19).
             let notes = self.shared.take_notes();
             if !notes.is_empty() && !said.is_empty() {
-                let log = format!("What happened on this Mac before now (oldest first). It is the past: an app may have closed since, so act on the screen now, not on these lines:\n{}", notes.join("\n"));
+                let mut log = format!("What happened on this Mac before now (oldest first). It is the past: an app may have closed since, so act on the screen now, not on these lines:\n{}", notes.join("\n"));
+                if notes.iter().any(|n| hides_a_value(n)) {
+                    log.push_str("\nA word in square brackets such as [amount] is a value hidden from these lines: never guess it; open the app that shows it and read the real value on screen first.");
+                }
                 self.log("notes", &log);
                 parts.push(Part::Text(log));
             }
@@ -3179,6 +3187,13 @@ mod stuck_tests {
         assert_eq!(stuck(&[1; 5], 1, l), Stuck::Stop);
         assert_eq!(stuck(&[1; 5], 1, STUCK_PICTURE), Stuck::Warn);
         assert_eq!(stuck(&[1; 5], 2, l), Stuck::Go);
+    }
+
+    #[test]
+    fn a_hidden_value_is_a_bracketed_word() {
+        assert!(hides_a_value("TextEdit shows: 12 boxes at [amount] each."));
+        assert!(hides_a_value("mail to [email]"));
+        assert!(!hides_a_value("Order (BOX-484) [1] [OK] list[0]"));
     }
 }
 
