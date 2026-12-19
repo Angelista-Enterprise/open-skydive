@@ -744,7 +744,10 @@ mod mac {
         } else {
             "AXValue"
         };
-        for n in ["AXTitle", "AXDescription", value, "AXHelp"] {
+        // A text is what it says: Calculator's display is described as "Edit field", so the sum never showed in the
+        // list and a 35B said 84 over a 7 (bench 2026-12-19).
+        let order = if role == "AXStaticText" { [value, "AXTitle", "AXDescription", "AXHelp"] } else { ["AXTitle", "AXDescription", value, "AXHelp"] };
+        for n in order {
             if let Some(s) = attr_string(e, n) {
                 return crate::tools::ellipsize(&s, 80);
             }
@@ -754,8 +757,9 @@ mod mac {
         if value == "AXPlaceholderValue" {
             // Line breaks stay visible as ⏎ (joined into one line, the model "fixed" a new line that was there),
             // and the end is kept, not the start: new text goes there.
-            let held = attr_string(e, "AXValue").unwrap_or_default();
-            let held = held.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ⏎ ");
+            // Raw, not attr_string: that joins the lines first, so no ⏎ was ever shown (proof run 2026-12-19).
+            let held = attr(e, "AXValue").and_then(|v| string_of(v.0)).unwrap_or_default();
+            let held = held.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ⏎ ");
             let n = held.chars().count();
             return match n {
                 0 => "empty".into(),

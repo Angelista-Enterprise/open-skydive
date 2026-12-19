@@ -148,6 +148,62 @@ pub struct Agent {
     want_look: bool,
     /// The task came from another app (Gnomon): that app speaks the outcome, so the reply is not read aloud here too.
     for_app: bool,
+    /// The stuck guard: what the screen was at the start of this turn, and each earlier turn of the task as
+    /// (that screen, the actions it ran). The same pair again means the actions change nothing.
+    state_key: u64,
+    turn_sigs: Vec<u64>,
+    /// A line for the next turn from the guard ("you repeated this, do something else").
+    nudge: Option<String>,
+}
+
+/// Earlier turns with the same actions on the same screen: this many and the next turn is told so; this many
+/// more and the task stops as failed (a 35B clicked one button 150 times, proof run 2026-12-19). By picture the
+/// key is only the window, so the picture may change unseen: the limits are higher.
+const STUCK_LIST: (usize, usize) = (2, 5);
+const STUCK_PICTURE: (usize, usize) = (4, 8);
+
+#[derive(Debug, PartialEq)]
+enum Stuck {
+    Go,
+    Warn,
+    Stop,
+}
+
+fn stuck(earlier: &[u64], sig: u64, (warn, stop): (usize, usize)) -> Stuck {
+    let n = earlier.iter().filter(|s| **s == sig).count();
+    if n >= stop {
+        Stuck::Stop
+    } else if n >= warn {
+        Stuck::Warn
+    } else {
+        Stuck::Go
+    }
+}
+
+/// An action that changes what is on screen in place (not leaving the app, not looking).
+fn acts(name: &str) -> bool {
+    matches!(name, "click" | "type_text" | "key")
+}
+
+fn hash_of(parts: impl Iterator<Item = String>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    parts.for_each(|p| p.hash(&mut h));
+    h.finish()
+}
+
+/// An action as the stuck guard compares it: its name and arguments, without the model's reason, and a point
+/// rounded (a click by picture lands a few pixels apart each time).
+fn act_key(c: &ToolCall) -> String {
+    let mut m = c.args.as_object().cloned().unwrap_or_default();
+    m.remove("reason");
+    m.remove("sensitive");
+    for k in ["x", "y"] {
+        if let Some(v) = m.get(k).and_then(serde_json::Value::as_f64) {
+            m.insert(k.into(), serde_json::json!((v / 24.0).round()));
+        }
+    }
+    format!("{} {}", c.name, serde_json::Value::Object(m))
 }
 
 /// Opening or quitting the same thing again and again is a loop: the model
@@ -288,6 +344,9 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 listed: Vec::new(),
                 want_look: false,
                 for_app: false,
+                state_key: 0,
+                turn_sigs: Vec::new(),
+                nudge: None,
             };
             agent.main_loop();
         })
@@ -705,6 +764,8 @@ impl Agent {
         // First frame: the feed may still be spinning up.
         self.feed.wait_newer_than(started - Duration::from_millis(300), Duration::from_secs(3));
         let mut retried_protocol = false;
+        self.turn_sigs.clear();
+        self.nudge = None;
 
         for _ in 0..cfg.behavior.max_turns.max(1) {
             self.drain_commands();
@@ -755,7 +816,7 @@ impl Agent {
             // that read them beside the fresh list redid a right sum three times (proof run, 2026-12-19).
             let notes = self.shared.take_notes();
             if !notes.is_empty() && !said.is_empty() {
-                let log = format!("What happened on this Mac since your last turn (oldest first):\n{}", notes.join("\n"));
+                let log = format!("What happened on this Mac before now (oldest first). It is the past: an app may have closed since, so act on the screen now, not on these lines:\n{}", notes.join("\n"));
                 self.log("notes", &log);
                 parts.push(Part::Text(log));
             }
@@ -774,7 +835,15 @@ impl Agent {
                 // Text mode, before the eyes too: a text-only small model reads the list. It goes with the newest
                 // message only, like frames.
                 // Mid-task: what the last action changed, said outright (the list alone was not read closely).
-                if let Some(changed) = said.is_empty().then(|| crate::textmode::changes(&self.listed, &listed)).flatten() {
+                let acted = self.history.iter().rev().find_map(|m| match m {
+                    // Only a click: a field is listed by its name, not what it holds, so after typing or a key
+                    // "nothing changed" would be false and the model would type it again.
+                    Message::Assistant { calls, .. } => {
+                        Some(calls.iter().any(|c| c.name == "click") && calls.iter().all(|c| c.name != "type_text" && c.name != "key"))
+                    }
+                    _ => None,
+                });
+                if let Some(changed) = said.is_empty().then(|| crate::textmode::changes(&self.listed, &listed, acted == Some(true))).flatten() {
                     parts.push(Part::Text(changed));
                 }
                 parts.push(Part::Text("The screen now, as a list of controls:".into()));
@@ -809,6 +878,10 @@ impl Agent {
                     self.frames.push(Part::Image(f.base64()));
                 }
             }
+            if let Some(n) = self.nudge.take() {
+                parts.push(Part::Text(n));
+            }
+            self.state_key = hash_of(ax::screen_key(None).into_iter().chain(self.listed.iter().map(ax::Element::describe)));
             self.replaying = false;
             self.history.push(Message::User(parts));
 
@@ -869,6 +942,24 @@ impl Agent {
                 });
             }
             self.trim_history();
+
+            // The stuck guard: the same actions on the same screen again changed nothing the times before.
+            let keys: Vec<String> = executed.iter().filter(|(c, _)| acts(&c.name)).map(|(c, _)| act_key(c)).collect();
+            if !keys.is_empty() {
+                let sig = hash_of(std::iter::once(self.state_key.to_string()).chain(keys));
+                let limits = if self.listed.is_empty() { STUCK_PICTURE } else { STUCK_LIST };
+                let verdict = stuck(&self.turn_sigs, sig, limits);
+                self.turn_sigs.push(sig);
+                if verdict == Stuck::Warn {
+                    self.log("stuck", "warned: the same step on the same screen again");
+                }
+                match verdict {
+                    // run() shows this as the task's last feed line, an error: the caller reads it as failed.
+                    Stuck::Stop => anyhow::bail!("Stuck: the same step ran again and again on the same screen. Stopped without finishing."),
+                    Stuck::Warn => self.nudge = Some("You ran the same action on the same screen several times and nothing changed. It does not work. Do something different (another control, the keyboard, or look), or call done and say what blocks you.".into()),
+                    Stuck::Go => {}
+                }
+            }
 
             self.drain_commands();
             let mut more_from_user = !self.pending.is_empty();
@@ -1045,7 +1136,7 @@ impl Agent {
                         // 2026-12-19). The next turn shows the change first.
                         let unseen = !self.listed.is_empty()
                             && matches!(c.name.as_str(), "open_app" | "open_url" | "quit_app" | "done")
-                            && executed.iter().any(|(p, _)| matches!(p.name.as_str(), "click" | "type_text" | "key"));
+                            && executed.iter().any(|(p, _)| acts(&p.name));
                         let (result, a) = if unseen {
                             ("not run: you have not seen what your last action did. The next turn shows the screen: check the result there, then go on.".to_string(), After::Continue)
                         } else if chat_mode {
@@ -3058,6 +3149,36 @@ mod repeat_tests {
         r.forget("Opening Brave Browser");
         assert!(r.allow("Opening Brave Browser", t));
         assert!(r.allow("Opening Brave Browser", t));
+    }
+}
+
+#[cfg(test)]
+mod stuck_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call(name: &str, args: serde_json::Value) -> ToolCall {
+        ToolCall { id: "c".into(), name: name.into(), args }
+    }
+
+    #[test]
+    fn an_action_key_ignores_the_reason_and_rounds_the_point() {
+        let a = call("click", json!({"x": 100, "y": 50, "reason": "try"}));
+        let b = call("click", json!({"x": 105, "y": 47, "reason": "again", "sensitive": false}));
+        assert_eq!(act_key(&a), act_key(&b));
+        assert_ne!(act_key(&a), act_key(&call("click", json!({"x": 200, "y": 50}))));
+        assert_ne!(act_key(&a), act_key(&call("key", json!({"x": 100, "y": 50}))));
+    }
+
+    #[test]
+    fn the_same_step_warns_then_stops() {
+        let l = STUCK_LIST;
+        assert_eq!(stuck(&[], 1, l), Stuck::Go);
+        assert_eq!(stuck(&[1, 2], 1, l), Stuck::Go);
+        assert_eq!(stuck(&[1, 2, 1], 1, l), Stuck::Warn, "A B A B is caught too");
+        assert_eq!(stuck(&[1; 5], 1, l), Stuck::Stop);
+        assert_eq!(stuck(&[1; 5], 1, STUCK_PICTURE), Stuck::Warn);
+        assert_eq!(stuck(&[1; 5], 2, l), Stuck::Go);
     }
 }
 

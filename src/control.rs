@@ -354,7 +354,11 @@ impl Controller {
 
     /// Type text, in chunks so a stop takes effect quickly.
     pub fn type_text(&mut self, text: &str) -> Result<()> {
+        // Short input goes one key at a time: Calculator read only the first of "12*7=" sent as one event and
+        // showed 1 (bench 2026-12-19). Long text keeps the fast path.
+        const PER_KEY_MAX: usize = 40;
         let chars: Vec<char> = text.chars().collect();
+        let per_key = chars.len() <= PER_KEY_MAX;
         let chunk = match self.speed() {
             MouseSpeed::Slow => 4,
             MouseSpeed::Normal => 24,
@@ -369,7 +373,11 @@ impl Controller {
                 if i > 0 {
                     Self::raw_key(&mut self.backend, Key::Return, Direction::Click)?;
                 }
-                if !line.is_empty() {
+                if per_key {
+                    for c in line.chars() {
+                        Self::raw_text(&mut self.backend, c.encode_utf8(&mut [0; 4]))?;
+                    }
+                } else if !line.is_empty() {
                     Self::raw_text(&mut self.backend, line)?;
                 }
             }

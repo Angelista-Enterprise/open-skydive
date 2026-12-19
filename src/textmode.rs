@@ -44,28 +44,42 @@ pub fn list(window: Option<&str>, elements: &[Element]) -> String {
 const CHANGES_MAX: usize = 6;
 
 /// What the last action did to the screen: the controls and texts of `new` that `old` did not have, as one line.
-/// None when nothing or too much changed. A model that only reads the list missed a display that held an old
-/// sum, and said 84 over a wrong result (bench 2026-12-19): this line puts the change in front of it.
-pub fn changes(old: &[Element], new: &[Element]) -> Option<String> {
-    let had: std::collections::BTreeSet<(&str, &str)> = old.iter().map(|e| (e.role.as_str(), e.label.as_str())).collect();
-    let fresh: Vec<String> =
-        new.iter().filter(|e| !e.label.is_empty() && !had.contains(&(e.role.as_str(), e.label.as_str()))).map(Element::describe).collect();
-    (!old.is_empty() && !fresh.is_empty() && fresh.len() <= CHANGES_MAX)
-        .then(|| format!("New on screen since your last action: {}", fresh.join(", ")))
+/// None when too much changed, or nothing did after no action. A model that only reads the list missed a display
+/// that held an old sum, and said 84 over a wrong result (bench 2026-12-19): this line puts the change in front of
+/// it. After a click (`acted`) that changed nothing, it says so: a 35B clicked one button 150 times.
+pub fn changes(old: &[Element], new: &[Element], acted: bool) -> Option<String> {
+    let key = |e: &Element| (e.role.clone(), e.label.clone());
+    let had: std::collections::BTreeSet<_> = old.iter().map(key).collect();
+    let fresh: Vec<String> = new.iter().filter(|e| !e.label.is_empty() && !had.contains(&key(e))).map(Element::describe).collect();
+    if old.is_empty() || fresh.len() > CHANGES_MAX {
+        return None;
+    }
+    if fresh.is_empty() {
+        let same = acted && had == new.iter().map(key).collect();
+        return same.then(|| "Nothing on screen changed since your last action.".to_string());
+    }
+    Some(format!("New on screen since your last action: {}", fresh.join(", ")))
 }
 
 /// The tool list for text mode: click takes an id, and `look` asks for a picture.
 pub fn specs(mut specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
     specs.retain(|s| KEEP.contains(&s.name));
     for s in specs.iter_mut().filter(|s| s.name == "click") {
-        s.description = "Click a control of the newest list by its id. button right or clicks 2 when needed.";
+        // x and y stay for a turn with a screenshot and no list (Finder with no window in front): with id only, a
+        // 35B sent ids it made up for nine turns (bench 2026-12-19).
+        let (x, y) = (s.parameters["properties"]["x"].clone(), s.parameters["properties"]["y"].clone());
+        let target = s.parameters["properties"]["target"].clone();
+        s.description = "Click a control of the newest list by its id and its label as target; on a turn with a screenshot and no list, by x and y. button right or clicks 2 when needed.";
         s.parameters = json!({"type": "object", "properties": {
             "id": {"type": "integer"},
+            "target": target,
+            "x": x,
+            "y": y,
             "button": {"type": "string", "enum": ["left", "right"]},
             "clicks": {"type": "integer"},
             "sensitive": crate::tools::sensitive_prop(),
             "reason": crate::tools::reason_prop()
-        }, "required": ["id"]});
+        }, "required": ["target"]});
     }
     specs.push(ToolSpec {
         name: "look",
@@ -76,17 +90,31 @@ pub fn specs(mut specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
 }
 
 /// A click by id as the click the rest of the agent knows: the control's centre (through `to_model`) and its label.
-/// None when the call has no id; an error when the id is not in the newest list.
+/// An error when the id is not in the newest list. The target names the control too: when only one is listed by
+/// that name, the name wins over the id (a 35B clicked [10] “1” for “2” on Calculator's keypad, where ids and labels
+/// are both numbers, bench 2026-12-19) and serves alone without an id. None with neither, or a target alone that
+/// is not listed once (then x and y, from a picture).
 pub fn by_id(
     call: &ToolCall,
     elements: &[Element],
     to_model: impl Fn(f64, f64) -> (f64, f64),
 ) -> Option<Result<ToolCall, String>> {
-    let id = call.args.get("id")?;
-    let n = id.as_u64().or_else(|| id.as_str().and_then(|s| s.trim().trim_matches(['[', ']']).parse().ok()));
-    let e = n.filter(|&n| n >= 1 && n as usize <= MAX_LISTED).and_then(|n| elements.get(n as usize - 1));
-    let Some(e) = e else {
-        return Some(Err(format!("error: no control {id} in the newest list; pick an id from it, or call look")));
+    let named = call.args.get("target").and_then(Value::as_str).map(str::trim).and_then(|t| {
+        let mut hits = elements.iter().take(MAX_LISTED).filter(|x| x.label.eq_ignore_ascii_case(t));
+        match (hits.next(), hits.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    });
+    let e = match call.args.get("id") {
+        None => named?,
+        Some(id) => {
+            let n = id.as_u64().or_else(|| id.as_str().and_then(|s| s.trim().trim_matches(['[', ']']).parse().ok()));
+            let Some(e) = n.filter(|&n| n >= 1 && n as usize <= MAX_LISTED).and_then(|n| elements.get(n as usize - 1)) else {
+                return Some(Err(format!("error: no control {id} in the newest list; pick an id from it, or call look")));
+            };
+            named.unwrap_or(e)
+        }
     };
     let (cx, cy) = e.center();
     let (x, y) = to_model(cx, cy);
@@ -137,10 +165,21 @@ mod tests {
     }
 
     #[test]
+    fn the_label_wins_over_a_slipped_id() {
+        let els = [el("AXButton", "1", 0.0), el("AXButton", "2", 100.0), el("AXButton", "Go", 200.0), el("AXButton", "Go", 300.0)];
+        let got = |args| by_id(&call(args), &els, |x, y| (x, y)).unwrap().unwrap().args["target"].clone();
+        assert_eq!(got(json!({"id": 1, "target": "2"})), "2");
+        assert_eq!(got(json!({"id": 1, "target": "Go"})), "1", "two named Go: the id stays");
+        assert_eq!(got(json!({"id": 1, "target": "Stop"})), "1");
+        assert_eq!(got(json!({"target": "2"})), "2", "a listed name alone is enough");
+        assert!(by_id(&call(json!({"target": "Go"})), &els, |x, y| (x, y)).is_none());
+    }
+
+    #[test]
     fn text_mode_clicks_by_id_and_can_look() {
         let s = specs(crate::tools::specs());
         let click = s.iter().find(|s| s.name == "click").unwrap();
-        assert_eq!(click.parameters["required"], json!(["id"]));
+        assert!(click.parameters["properties"]["id"].is_object() && click.parameters["properties"]["x"].is_object());
         assert!(s.iter().any(|s| s.name == "look"));
         assert!(!s.iter().any(|s| s.name == "annotate" || s.name == "blender_script"));
     }
@@ -149,10 +188,12 @@ mod tests {
     fn what_an_action_changed_is_said_in_one_line() {
         let old = [el("AXButton", "Equals", 0.0), el("AXStaticText", "11 x 12", 0.0)];
         let new = [el("AXButton", "Equals", 0.0), el("AXStaticText", "924", 0.0)];
-        assert!(changes(&old, &new).unwrap().ends_with("924\u{201d}"));
-        assert!(changes(&old, &old).is_none() && changes(&[], &new).is_none());
+        assert!(changes(&old, &new, true).unwrap().ends_with("924\u{201d}"));
+        assert!(changes(&old, &old, false).is_none() && changes(&[], &new, true).is_none());
+        assert_eq!(changes(&old, &old, true).unwrap(), "Nothing on screen changed since your last action.");
+        assert!(changes(&old, &old[..1], true).is_none(), "something went away: not nothing");
         let many: Vec<Element> = (0..9).map(|i| el("AXButton", &format!("b{i}"), 0.0)).collect();
-        assert!(changes(&old, &many).is_none(), "a new screen is not a change line");
+        assert!(changes(&old, &many, true).is_none(), "a new screen is not a change line");
     }
 
     #[test]
