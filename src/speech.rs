@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 pub struct Settings {
     pub api: Option<ApiTts>,
     pub voice: Option<String>,
+    /// Kokoro on this Mac (`[voice] kokoro`), over `api`.
+    pub kokoro: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -35,7 +37,7 @@ impl Settings {
             model: v.tts_model.clone(),
             key: v.tts_api_key(),
         });
-        Self { api, voice }
+        Self { api, voice, kokoro: v.kokoro }
     }
 }
 
@@ -89,6 +91,21 @@ pub fn queue(text: &str, settings: &Settings) {
         return;
     }
     let item = match &settings.api {
+        // Kokoro renders in its own helper while the last sentence plays; a failure is said by the system voice.
+        _ if settings.kokoro => {
+            let slot: Pending = Arc::new((Mutex::new(None), Condvar::new()));
+            let (s2, voice, t) = (slot.clone(), settings.voice.clone(), text.to_string());
+            let _ = std::thread::Builder::new().name("kokoro".into()).spawn(move || {
+                let r = crate::kokoro::render(&t, voice.as_deref()).map_err(|e| format!("{e:#}"));
+                if let Err(e) = &r {
+                    log::warn!("kokoro: {e}; the system voice speaks");
+                    let _ = spawn(&t, best_voice().as_deref()).map(|mut c| c.wait());
+                }
+                *s2.0.lock() = Some(r);
+                s2.1.notify_all();
+            });
+            Item::Audio(slot)
+        }
         // Synthesise right away, in parallel with what is playing, so
         // sentences follow each other without a gap.
         Some(api) => {

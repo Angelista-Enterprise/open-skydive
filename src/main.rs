@@ -37,6 +37,7 @@ mod shared;
 mod skills;
 mod speech;
 mod telegram;
+mod kokoro;
 mod textmode;
 mod timings;
 mod tools;
@@ -325,6 +326,9 @@ fn main() -> anyhow::Result<()> {
         cfg.model.tool_protocol
     );
     skills::install_bundled();
+    if cfg.voice.kokoro && cfg.voice.speak_replies {
+        kokoro::warm();
+    }
     mcp::Hub::global().sync(&cfg.mcp.servers);
     let open_chat = chat_flag.unwrap_or(cfg.behavior.open_chat_on_launch && task.is_none() && !demo);
     let shared = shared::Shared::new(cfg);

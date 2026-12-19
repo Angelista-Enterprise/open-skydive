@@ -233,6 +233,9 @@ pub struct VoiceConfig {
     pub tts_api_key_env: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tts_api_key_file: Option<String>,
+    /// Speak with Kokoro on this Mac (Gnomon's voice, its `kokoro-say.py` helper), over `tts_engine`. Falls back to
+    /// the system voice when the helper is missing or fails.
+    pub kokoro: bool,
 }
 
 fn system_engine() -> SpeechEngine {
@@ -260,6 +263,7 @@ impl Default for VoiceConfig {
             tts_model: "gpt-4o-mini-tts".into(),
             tts_api_key_env: None,
             tts_api_key_file: None,
+            kokoro: false,
         }
     }
 }
