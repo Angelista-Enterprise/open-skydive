@@ -268,6 +268,10 @@ impl Repeats {
         if self.intents.iter().any(|(k, _)| *k == key) {
             return false;
         }
+        // Another app in front makes going back legit: TextEdit, Calculator, TextEdit again (bench 2026-12-19).
+        if key.starts_with("app ") {
+            self.intents.retain(|(k, _)| !k.starts_with("app "));
+        }
         self.intents.push((key, now));
         true
     }
@@ -845,9 +849,13 @@ impl Agent {
                 // Mid-task: what the last action changed, said outright (the list alone was not read closely).
                 let acted = self.history.iter().rev().find_map(|m| match m {
                     // Only a click: a field is listed by its name, not what it holds, so after typing or a key
-                    // "nothing changed" would be false and the model would type it again.
+                    // "nothing changed" would be false and the model would type it again. A click into a text box
+                    // only sets the caret: "nothing changed" there made a 35B click it five times (bench 2026-12-19).
                     Message::Assistant { calls, .. } => {
-                        Some(calls.iter().any(|c| c.name == "click") && calls.iter().all(|c| c.name != "type_text" && c.name != "key"))
+                        Some(
+                            calls.iter().any(|c| c.name == "click" && !crate::textmode::on_text_box(c, &self.listed))
+                                && calls.iter().all(|c| c.name != "type_text" && c.name != "key"),
+                        )
                     }
                     _ => None,
                 });
@@ -3135,6 +3143,12 @@ mod repeat_tests {
         assert!(r.quick(&url("https://www.youtube.com/"), t));
         assert!(!r.quick(&url("youtube.com"), t + Duration::from_secs(1)));
         assert!(r.quick(&url("https://mail.google.com"), t + Duration::from_secs(1)));
+        // An app again after another app is going back, not a duplicate.
+        let app = |n: &str| Action::OpenApp { name: n.into() };
+        assert!(r.quick(&app("TextEdit"), t));
+        assert!(!r.quick(&app("TextEdit"), t + Duration::from_secs(1)));
+        assert!(r.quick(&app("Calculator"), t + Duration::from_secs(2)));
+        assert!(r.quick(&app("TextEdit"), t + Duration::from_secs(3)));
         // Typing and clicking are never "the same thing again".
         assert!(r.quick(&Action::Type { text: "a".into() }, t));
         assert!(r.quick(&Action::Type { text: "a".into() }, t));

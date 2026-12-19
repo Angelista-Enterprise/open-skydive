@@ -89,6 +89,20 @@ pub fn specs(mut specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
     specs
 }
 
+/// A target copied from a list line (`text box “Name”`) names what is inside the quotes.
+pub fn label_of(t: &str) -> &str {
+    let t = t.trim();
+    t.split_once('“').and_then(|(_, r)| r.rsplit_once('”')).map_or(t, |(inner, _)| inner)
+}
+
+/// Whether a click's target is a listed text box: a click there sets the caret and shows no change.
+pub fn on_text_box(call: &ToolCall, listed: &[Element]) -> bool {
+    let is_box = |e: &Element| e.role.contains("TextArea") || e.role.contains("TextField");
+    let t = call.args.get("target").and_then(Value::as_str).map(label_of).unwrap_or_default();
+    let by_id = call.args.get("id").and_then(Value::as_u64).and_then(|n| listed.get((n as usize).checked_sub(1)?));
+    listed.iter().any(|e| e.label == t && is_box(e)) || by_id.is_some_and(is_box)
+}
+
 /// A click by id as the click the rest of the agent knows: the control's centre (through `to_model`) and its label.
 /// An error when the id is not in the newest list. The target names the control too: when only one is listed by
 /// that name, the name wins over the id (a 35B clicked [10] “1” for “2” on Calculator's keypad, where ids and labels
@@ -99,11 +113,7 @@ pub fn by_id(
     elements: &[Element],
     to_model: impl Fn(f64, f64) -> (f64, f64),
 ) -> Option<Result<ToolCall, String>> {
-    // A target copied from a list line (`text box “Name”`) names what is inside the quotes.
-    let target = call.args.get("target").and_then(Value::as_str).map(|t| {
-        let t = t.trim();
-        t.split_once('“').and_then(|(_, r)| r.rsplit_once('”')).map_or(t, |(inner, _)| inner)
-    });
+    let target = call.args.get("target").and_then(Value::as_str).map(label_of);
     let named = target.and_then(|t| {
         let mut hits = elements.iter().take(MAX_LISTED).filter(|x| x.label.eq_ignore_ascii_case(t));
         match (hits.next(), hits.next()) {
@@ -183,6 +193,14 @@ mod tests {
         assert_eq!(got(json!({"target": "3"})), "Go", "a number no control is labelled is its id");
         assert_eq!(got(json!({"target": "[4] button “2”"})), "2", "a copied list line names its label");
         assert!(by_id(&call(json!({"target": "9"})), &els, |x, y| (x, y)).unwrap().is_err());
+    }
+
+    #[test]
+    fn a_click_into_a_text_box_is_known() {
+        let els = [el("AXButton", "Go", 0.0), el("AXTextArea", "Order for 12 boxes", 100.0)];
+        assert!(on_text_box(&call(json!({"target": "text box “Order for 12 boxes”"})), &els));
+        assert!(on_text_box(&call(json!({"id": 2})), &els));
+        assert!(!on_text_box(&call(json!({"target": "Go"})), &els));
     }
 
     #[test]
