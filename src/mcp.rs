@@ -24,6 +24,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// Tool results longer than this are cut (page snapshots can be huge).
 const MAX_RESULT_CHARS: usize = 30_000;
+/// An MCP tool's description and each parameter description are sent on
+/// every turn: cap them (cut at a sentence end when there is one).
+const MAX_TOOL_DESC_CHARS: usize = 200;
+const MAX_PARAM_DESC_CHARS: usize = 80;
 
 // ----------------------------------------------------------------------
 // Catalog
@@ -285,15 +289,19 @@ impl Hub {
         names.iter().flat_map(|n| map[*n].tools.clone()).collect()
     }
 
+    /// Sorted by name so the tool list is the same bytes on every turn.
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools()
+        let mut specs: Vec<ToolSpec> = self
+            .tools()
             .into_iter()
             .map(|t| ToolSpec {
                 name: t.exposed,
-                description: intern(format!("[{}] {}", t.server, t.description)),
-                parameters: t.schema,
+                description: intern(format!("[{}] {}", t.server, cap_text(&t.description, MAX_TOOL_DESC_CHARS))),
+                parameters: slim_schema(t.schema),
             })
-            .collect()
+            .collect();
+        specs.sort_by_key(|s| s.name);
+        specs
     }
 
     pub fn find(&self, exposed: &str) -> Option<McpTool> {
@@ -335,6 +343,44 @@ impl Hub {
         }
         Ok(text)
     }
+}
+
+/// `s` cut to at most `max` chars, at the last sentence end past its middle
+/// when there is one, else at a word, with an ellipsis.
+fn cap_text(s: &str, max: usize) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() <= max {
+        return s;
+    }
+    let head: String = s.chars().take(max).collect();
+    let end = head.rfind(['.', '!', '?']).filter(|i| *i >= head.len() / 2);
+    match end {
+        Some(i) => head[..=i].to_string(),
+        None => format!("{}…", head.rsplit_once(' ').map_or(head.as_str(), |(a, _)| a)),
+    }
+}
+
+/// A tool schema without the noise the model does not need: `$schema`,
+/// boolean `additionalProperties`, and long parameter descriptions.
+fn slim_schema(mut v: Value) -> Value {
+    match &mut v {
+        Value::Object(o) => {
+            o.remove("$schema");
+            if o.get("additionalProperties").is_some_and(Value::is_boolean) {
+                o.remove("additionalProperties");
+            }
+            for (k, x) in o.iter_mut() {
+                if k == "description" && x.is_string() {
+                    *x = Value::String(cap_text(x.as_str().unwrap_or(""), MAX_PARAM_DESC_CHARS));
+                } else {
+                    *x = slim_schema(x.take());
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| *x = slim_schema(x.take())),
+        _ => {}
+    }
+    v
 }
 
 /// Turn a `tools/call` result into text for the model.
@@ -803,6 +849,20 @@ pub fn resolve(command: &str, path: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_tool_text_is_capped_at_a_sentence() {
+        let long = format!("Does a thing well. {} And more.", "word ".repeat(100));
+        assert_eq!(cap_text("Short one.", 300), "Short one.");
+        let c = cap_text(&long, 30);
+        assert_eq!(c, "Does a thing well.");
+        assert!(cap_text(&"word ".repeat(100), 40).ends_with('\u{2026}'));
+        let schema = json!({"$schema": "x", "additionalProperties": false, "type": "object",
+            "properties": {"q": {"type": "string", "description": "d ".repeat(200)}}});
+        let s = slim_schema(schema);
+        assert!(s.get("$schema").is_none() && s.get("additionalProperties").is_none());
+        assert!(s["properties"]["q"]["description"].as_str().unwrap().chars().count() <= MAX_PARAM_DESC_CHARS + 1);
+    }
 
     #[test]
     fn parses_claude_desktop_json() {

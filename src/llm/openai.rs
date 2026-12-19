@@ -42,9 +42,12 @@ impl OpenAiCompatible {
             system.push_str(&hermes_tools_prompt(req.tools));
         }
         let mut messages = vec![json!({"role": "system", "content": system})];
+        // A request with frames sends every user message as parts, so a
+        // message is the same bytes whether or not it carries the frames.
+        let any_image = req.messages.iter().any(Message::has_images);
         for m in req.messages {
             match m {
-                Message::User(parts) => push_user(&mut messages, user_message(parts)),
+                Message::User(parts) => push_user(&mut messages, user_message(parts, any_image)),
                 Message::Assistant { text, calls } => {
                     if native {
                         let mut msg = json!({"role": "assistant"});
@@ -97,6 +100,9 @@ impl OpenAiCompatible {
                 body["temperature"] = json!(self.cfg.temperature);
             }
         }
+        if let Some(key) = self.cfg.prompt_cache_key.as_deref().filter(|k| !k.is_empty()) {
+            body["prompt_cache_key"] = json!(key);
+        }
         if native && !req.tools.is_empty() {
             body["tools"] = req
                 .tools
@@ -129,9 +135,8 @@ impl OpenAiCompatible {
     }
 }
 
-fn user_message(parts: &[Part]) -> Value {
-    let has_image = parts.iter().any(|p| matches!(p, Part::Image(_)));
-    if !has_image {
+fn user_message(parts: &[Part], as_parts: bool) -> Value {
+    if !as_parts {
         let text: Vec<&str> = parts
             .iter()
             .filter_map(|p| match p {

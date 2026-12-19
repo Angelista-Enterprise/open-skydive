@@ -218,6 +218,24 @@ carry no usage. With `OPEN_SKYDIVE_DUMP_TURNS=1` each request body is also
 written to `turn-dumps/<unix ms>.json` with every image replaced by
 `"<image N bytes>"`; the last 20 are kept.
 
+### A lean, cache-friendly prompt
+
+A real 8-turn task on `qwen/qwen4-35b-a3b` sent about 10,000 prompt tokens per
+turn, with prefill dominating time to first token and `cached_tokens` 0 on 7
+of 8 turns. Measured before: tool specs 20,752 chars (built-in 10,377, the rest
+six MCP tools), system prompt 7,440 (skills list 3,673). Now: built-in specs
+6,777 (a test holds the budget), base prompt 2,278, skills list capped at 110
+chars per skill, MCP tool descriptions capped at 200 chars and parameter
+descriptions at 80, MCP tools sorted by name. Nothing that changes during a
+task is in the system prompt or tools: lessons are read once at the start of a
+task. Screen frames are no longer stored in the history; they are added to the
+last message of each request, so every earlier message is the same bytes on
+every turn (test `request_prefix_is_identical_across_turns`). TensorX caches
+automatically in blocks of 256 tokens (usage shows `created_cache_tokens`);
+with a fixed 5,100-token prompt, 8 identical requests hit the cache 4 of 8
+times plain and 6 of 8 with `prompt_cache_key`, so the optional model setting
+`prompt_cache_key` sends it when set (default: none).
+
 ## The advisor model
 
 When a call gets stuck, a stronger chat model is asked what to do next

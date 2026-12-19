@@ -91,6 +91,10 @@ pub struct Agent {
     usage: Arc<Usage>,
     rx: Receiver<AgentCmd>,
     history: Vec<Message>,
+    /// The lessons section as it was when this task began.
+    lessons: Option<String>,
+    /// The newest screen frames: added to the last message of the request, never kept in `history`.
+    frames: Vec<Part>,
     pending: Vec<String>,
     /// How the last click was done ("press" or "pointer"), for timings.
     last_via: Option<&'static str>,
@@ -250,6 +254,8 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 usage,
                 rx,
                 history: Vec::new(),
+                lessons: None,
+                frames: Vec::new(),
                 pending: Vec::new(),
                 last_via: None,
                 last_press: None,
@@ -721,6 +727,7 @@ impl Agent {
 
             // Compose the turn's user message.
             let mut parts = Vec::new();
+            self.frames.clear();
             let said: Vec<String> = std::mem::take(&mut self.pending);
             let first = !self.history.iter().any(|m| matches!(m, Message::User(_)));
             for p in said.iter() {
@@ -739,19 +746,22 @@ impl Agent {
                 self.log("screen", &desc);
                 parts.push(Part::Text(format!("Screen description (from the live feed):\n{desc}")));
             } else {
+                // The frames themselves are not kept in the history: they
+                // are added to the last message of each request, so earlier
+                // messages are the same bytes on every turn (prefix cache).
                 parts.push(Part::Text(format!(
-                    "Live screen feed, {} frame(s), oldest first:",
+                    "Live screen feed, {} frame(s), oldest first (only the newest turn's frames are kept):",
                     frames.len()
                 )));
                 let now = Instant::now();
                 for f in &frames {
                     let age = now.duration_since(f.at).as_secs_f32();
-                    parts.push(Part::Text(if age < 0.15 {
+                    self.frames.push(Part::Text(if age < 0.15 {
                         "now:".to_string()
                     } else {
                         format!("{age:.1}s ago:")
                     }));
-                    parts.push(Part::Image(f.base64()));
+                    self.frames.push(Part::Image(f.base64()));
                 }
             }
             self.replaying = false;
@@ -905,15 +915,8 @@ impl Agent {
             self.force_hermes,
         );
 
-        // Only the newest user message keeps its images.
-        let n = self.history.len();
-        let messages: Vec<Message> = chat.unwrap_or_else(|| {
-            self.history
-                .iter()
-                .enumerate()
-                .map(|(i, m)| if i + 1 < n && m.has_images() { m.without_images() } else { m.clone() })
-                .collect()
-        });
+        let messages: Vec<Message> =
+            chat.unwrap_or_else(|| with_frames(&self.history, std::mem::take(&mut self.frames)));
         let (ms_settle, ms_capture, skills_chars) = std::mem::take(&mut self.turn_prep);
         let mut rec = crate::turnlog::Rec(crate::turnlog::Row::request(&mcfg.name, system, specs, &messages));
         rec.0.ms_settle = ms_settle;
@@ -1082,13 +1085,29 @@ impl Agent {
         text
     }
 
-    fn system_prompt(&self, cfg: &Config, m: &ModelConfig, text_only: bool) -> String {
+    fn system_prompt(&mut self, cfg: &Config, m: &ModelConfig, text_only: bool) -> String {
         let _ = m;
         let screen = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
         let mut s = instructions(cfg, screen, self.frame_size, self.coord_space, text_only, false);
-        s.push_str(&crate::lessons::prompt());
+        // Lessons are recorded mid-task: read them once per task so the
+        // system prompt stays the same bytes (and the prefix cache hits).
+        if self.history.len() <= 1 {
+            self.lessons = None;
+        }
+        s.push_str(self.lessons.get_or_insert_with(crate::lessons::prompt));
         s
     }
+}
+
+/// The request's messages: the history, with the newest frames added to its
+/// last (user) message. Frames are never stored in the history, so everything
+/// before that message is byte-identical from one turn to the next.
+fn with_frames(history: &[Message], frames: Vec<Part>) -> Vec<Message> {
+    let mut messages = history.to_vec();
+    if let Some(Message::User(parts)) = messages.last_mut() {
+        parts.extend(frames);
+    }
+    messages
 }
 
 /// Which browser a page opens in. The one in front wins unless the user
@@ -1127,9 +1146,9 @@ fn instructions(
                 .to_string()
         } else {
             format!(
-                "Each turn you receive the newest frames of a live video feed of the screen \
-                 ({w}x{h} pixels), oldest first. The last frame is the screen right now; \
-                 earlier frames show how it changed (loading, animations, your last actions)."
+                "Each turn you get the newest frames of a live feed of the screen ({w}x{h} \
+                 pixels), oldest first. The last frame is the screen now; earlier ones show how it \
+                 changed."
             )
         };
         let coords = coordinate_rules(space, w, h);
@@ -1138,61 +1157,50 @@ fn instructions(
         // sounds like the request read back. In chat, a line per turn is
         // the live status the user reads.
         let narrate = if live {
-            "- Don't narrate. Never announce a step, read the request back, or describe what \
-               you just did: the user is watching the screen. Work silently, then speak once.\n"
+            "- Don't narrate: never announce a step, read the request back or describe what you \
+               did. Work silently, then speak once.\n"
         } else {
-            "- Begin each turn with one short sentence (under 15 words) saying what you see or \
-               are doing; it is shown live to the user. Then call tools.\n\
-             - Keep spoken replies short and natural, one or two sentences, like a person on \
-               a call.\n\
-             - Verify results in the next frames before building on them. If something didn't \
-               work, try another way.\n"
+            "- Begin each turn with one short sentence (under 15 words) on what you see or do; \
+               it is shown live. Then call tools. Keep replies to one or two natural sentences.\n\
+             - Verify results in the next frames before building on them; if something failed, \
+               try another way.\n"
         };
         // A call says how to finish in its own section (LIVE SESSION): one
         // short spoken line at most. The chat rules would contradict it.
         let finish = if live {
-            "- Answer questions out loud; use say only for text the user should read (a link, \
-               a number). Use ask_user only if you truly cannot continue without an answer.\n\
-             - When the user asks you to remember or note something, save it with remember. \
-               Never say you noted it without that.\n\
+            "- Answer questions out loud; say is only for text to read (a link, a number). \
+               ask_user only if you cannot continue without an answer.\n\
+             - To remember or note something, call remember; never say you noted it without.\n\
              - Call done when the task is complete.\n"
         } else {
-            "- Use say for answers and things the user should read; keep it short. Use \
-               ask_user only if you truly cannot continue without an answer.\n\
-             - When the user asks you to remember or note something, save it with remember. \
-               Never say you noted it without that.\n\
-             - Call done with a one-sentence summary when the task is complete. If the request \
-               was a question, answer with say and then call done.\n"
+            "- say is for short answers the user should read. ask_user only if you cannot \
+               continue without an answer.\n\
+             - To remember or note something, call remember; never say you noted it without.\n\
+             - Call done with a one-sentence summary when the task is complete. For a question, \
+               answer with say, then call done.\n"
         };
         format!(
             "You are Open Skydive, an assistant that operates this computer for the user in real \
-             time. You see the screen and act with the mouse and keyboard while the user watches, \
-             and the user can talk to you, correct you or redirect you at any moment.\n\n\
+             time with the mouse and keyboard while they watch; they can talk to you, correct or \
+             redirect you at any moment.\n\n\
              Computer: {os_name}, main display {sw}x{sh} points.\n{see}\n{coords}\n\n\
              How to work:\n\
-             - Be fast. When confident, do several actions in one turn (e.g. click a field, \
-               type, press enter) instead of one per turn. Prefer keyboard shortcuts, open_app \
-               and open_url over hunting with the mouse.\n\
-             {narrate}- When you click, give x and y at the middle of the element and put its \
-               label as it appears on screen in target (\"Polish\", \"Compose\", \"e4\"). The result says what was really clicked: believe it \
-               over what you expected, and never say something worked that the result or the \
-               screen doesn't show.\n\
-             - The user's newest message always takes priority over earlier instructions.\n\
-             - The user often speaks, and speech arrives in pieces as they pause: a message \
-               like \"and then open LinkedIn\" continues the earlier request, so do the whole \
-               thing. Only call done when every part of what they asked is finished.\n\
-             - When the user wants to learn how to do something or asks where something is, \
-               show them: use annotate (circle, arrow, box, spotlight or text, with a short \
-               label) to point on screen instead of clicking, and explain with say.\n\
-             - Before anything that sends a message/email/post, submits a form or payment, \
-               makes a purchase, shares, or permanently deletes, set \"sensitive\": true and a \
-               short \"reason\"; the user gets a few seconds to review.\n\
+             - Be fast: when confident, do several actions in one turn (click a field, type, \
+               press enter). Prefer shortcuts, open_app and open_url over hunting with the mouse.\n\
+             {narrate}- When you click, give x, y at the middle of the element and its on-screen \
+               label in target. The result says what was really clicked: believe it over what you \
+               expected, and never claim success the result or screen doesn't show.\n\
+             - The user's newest message takes priority over earlier ones. Speech arrives in \
+               pieces: \"and then open LinkedIn\" continues the earlier request. Call done only when \
+               every part is finished.\n\
+             - To teach or show where something is, point with annotate and explain with say \
+               instead of clicking.\n\
+             - Before anything that sends a message/email/post, submits a form or payment, makes a \
+               purchase, shares, or permanently deletes, set \"sensitive\": true and a short \
+               \"reason\"; the user gets a few seconds to review.\n\
              {finish}- Open Skydive's own control bar and overlay are not visible in the frames.\n\
-             - Overlay colours can be changed with set_overlay_style when the user asks.\n\
-             - For fast, repetitive visual reactions (games, \"click X whenever it appears\", \
-               waiting for a button to appear and then clicking it) use reflex: it watches the \
-               screen locally and reacts in milliseconds, far faster than turns. Give the \
-               target's hex colour from the frames and a tight region.\n\
+             - For fast repetitive visual reactions (games, \"click X whenever it appears\") use \
+               reflex with the target's hex colour and a tight region.\n\
              Mouse speed setting: {:?}. Today is {}.{guide}",
             cfg.behavior.mouse_speed,
             chrono::Local::now().format("%A %Y-%m-%d"),
@@ -2706,11 +2714,8 @@ fn extension_specs(active_skills: &[skills::Skill]) -> Vec<ToolSpec> {
         if let Some(props) = s.parameters.get_mut("properties").and_then(|p| p.as_object_mut())
             && !props.contains_key("sensitive")
         {
-            props.insert(
-                "sensitive".into(),
-                serde_json::json!({"type": "boolean", "description": "true if this sends, posts, submits, pays, buys, shares or permanently deletes something; the user reviews it first"}),
-            );
-            props.insert("reason".into(), serde_json::json!({"type": "string", "description": "If sensitive: what this does"}));
+            props.insert("sensitive".into(), tools::sensitive_prop());
+            props.insert("reason".into(), tools::reason_prop());
         }
         s
     }));
@@ -2774,9 +2779,8 @@ fn extensions_prompt(active_skills: &[skills::Skill], chat: bool) -> String {
         s.push_str(if chat {
             "Use them when they help answer or do what the user asks."
         } else {
-            "Use them when they do the job more directly than the screen (for example the browser__ \
-             tools act on web pages by their structure, which is faster and more reliable than \
-             clicking pixels); keep using the screen for everything else."
+            "Use them when they do the job more directly than the screen (browser__ tools act on \
+             pages by structure, faster than clicking); use the screen for everything else."
         });
     }
     s
@@ -2812,6 +2816,62 @@ fn typed_result(text: &str) -> String {
 /// thing over it, and the microphone isn't muted for that voice.
 fn speaks_aloud(speak_replies: bool, live: bool) -> bool {
     speak_replies && !live
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+    use crate::llm::openai::OpenAiCompatible;
+    use crate::llm::Request;
+    use serde_json::{json, Value};
+
+    fn user(text: &str) -> Message {
+        Message::User(vec![Part::Text(text.into()), Part::Text("Live screen feed, 1 frame(s):".into())])
+    }
+
+    fn frames(tag: &str) -> Vec<Part> {
+        vec![Part::Text("now:".into()), Part::Image(tag.into())]
+    }
+
+    fn body(m: &OpenAiCompatible, history: &[Message], tag: &str, tools: &[ToolSpec]) -> Value {
+        let messages = with_frames(history, frames(tag));
+        m.build_body(&Request { system: "system", messages: &messages, tools })
+    }
+
+    /// The base prompt is sent on every turn: keep it small.
+    #[test]
+    fn base_prompt_stays_lean() {
+        let cfg = Config::default();
+        let s = instructions(&cfg, (1440, 900), (1280, 800), CoordinateSpace::Image, false, false);
+        eprintln!("base prompt: {} chars", s.chars().count());
+        assert!(s.chars().count() < 2500, "base prompt grew to {} chars", s.chars().count());
+    }
+
+    #[test]
+    fn request_prefix_is_identical_across_turns() {
+        let m = OpenAiCompatible::new(ModelConfig::default()).unwrap();
+        let tools = tools::specs();
+        let mut history = vec![user("Task from the user: open the mail")];
+        let one = body(&m, &history, "AAAA", &tools);
+        history.push(Message::Assistant {
+            text: "Opening it.".into(),
+            calls: vec![ToolCall { id: "c1".into(), name: "open_app".into(), args: json!({"name": "Mail"}) }],
+        });
+        history.push(Message::ToolResult { call_id: "c1".into(), name: "open_app".into(), text: "ok".into() });
+        history.push(user("The user says: and then reply"));
+        let two = body(&m, &history, "BBBB", &tools);
+
+        assert!(history.iter().all(|m| !m.has_images()), "frames are not kept in the history");
+        assert_eq!(one["tools"], two["tools"]);
+        let (a, b) = (one["messages"].as_array().unwrap(), two["messages"].as_array().unwrap());
+        let last = a.len() - 1;
+        // Everything before turn one's last message: the same bytes.
+        assert_eq!(a[..last], b[..last]);
+        // That message differs only by the frames added at its end.
+        let (ca, cb) = (a[last]["content"].as_array().unwrap(), b[last]["content"].as_array().unwrap());
+        assert_eq!(ca[..cb.len()], cb[..]);
+        assert_eq!(ca.len(), cb.len() + 2);
+    }
 }
 
 #[cfg(test)]

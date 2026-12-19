@@ -23,7 +23,7 @@ const MARKER: &str = ".bundled";
 /// Longest file `use_skill` returns, in characters.
 const MAX_FILE_CHARS: usize = 60_000;
 /// Longest description shown in the system prompt.
-const MAX_DESC_CHARS: usize = 240;
+const MAX_DESC_CHARS: usize = 110;
 
 /// Skills shipped with the app: (folder name, SKILL.md).
 const BUNDLED: &[(&str, &str)] = &[
@@ -470,8 +470,7 @@ pub fn prompt_section(skills: &[Skill]) -> String {
         return String::new();
     }
     let mut s = String::from(
-        "Skills: expert playbooks for common tasks. When a task matches one, call use_skill with \
-         its name first and follow its instructions (they are not repeated here):\n",
+        "Skills: when a task matches one, call use_skill with its name first and follow it:\n",
     );
     for k in skills {
         let desc = k.description.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -484,10 +483,10 @@ pub fn prompt_section(skills: &[Skill]) -> String {
 pub fn tool_spec() -> ToolSpec {
     ToolSpec {
         name: TOOL,
-        description: "Load a skill's full instructions (listed under Skills in the system prompt) before doing a task it covers. With `file`, read another file from that skill's folder.",
+        description: "Load a listed skill's full instructions before a task it covers. With `file`, read another file of that skill.",
         parameters: json!({"type": "object", "properties": {
-            "name": {"type": "string", "description": "The skill's name"},
-            "file": {"type": "string", "description": "Optional: a file inside the skill's folder, e.g. 'reference.md'"}
+            "name": {"type": "string"},
+            "file": {"type": "string", "description": "A file in the skill's folder, e.g. 'reference.md'"}
         }, "required": ["name"]}),
     }
 }
@@ -679,11 +678,11 @@ mod tests {
     fn a_recovery_playbook_is_bundled() {
         let (_, text) = BUNDLED.iter().find(|(n, _)| *n == "recovering").expect("a skill for when a step fails");
         let p = parse(text);
-        let d = p.description.unwrap_or_default();
-        for when in ["missed", "did nothing", "didn't land", "unsure"] {
+        // The prompt lists only the start of each description.
+        let d = crate::tools::ellipsize(&p.description.unwrap_or_default(), MAX_DESC_CHARS);
+        for when in ["missed", "did nothing", "didn't land"] {
             assert!(d.contains(when), "description says when to use it: {when}");
         }
-        assert!(d.len() <= MAX_DESC_CHARS, "fits in the prompt");
         for rule in ["Never repeat", "keyboard", "ask_user"] {
             assert!(p.body.contains(rule), "playbook covers: {rule}");
         }

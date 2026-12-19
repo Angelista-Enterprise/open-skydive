@@ -143,8 +143,12 @@ pub fn ellipsize(s: &str, max: usize) -> String {
     }
 }
 
-fn sensitive_prop() -> Value {
-    json!({"type": "boolean", "description": "true if this action sends a message/email/post, submits a form or payment, makes a purchase, shares something, or permanently deletes data. Open Skydive will pause for the user's review first."})
+pub(crate) fn sensitive_prop() -> Value {
+    json!({"type": "boolean", "description": "true if it sends, posts, submits, pays, buys, shares or deletes; the user reviews first"})
+}
+
+pub(crate) fn reason_prop() -> Value {
+    json!({"type": "string"})
 }
 
 fn xy() -> Value {
@@ -155,74 +159,74 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "click",
-            description: "Click an element. Always give its (x, y), the middle of the element in the newest frame, in the coordinate space described in the system prompt, and name it in `target` (its label as on screen). Many things (board squares, canvases, games, icons) have no name the app can find, so the point is what lands; where the name is found, a point that is a little off is moved onto it. On a chess board, put the square in target (\"e2\", \"e2 pawn\"): it is placed from the board's file and rank labels, so read them, as the board may be seen from black's side. A move is two clicks: the piece's square, then where it goes.",
+            description: "Click at (x, y), the middle of the element in the newest frame; name it in `target`. Chess: target is the square (\"e2\"), read from the board's labels; a move is two clicks.",
             parameters: json!({"type": "object", "properties": {
                 "x": xy(), "y": xy(),
-                "target": {"type": "string", "description": "The visible label or name of what you are clicking, exactly as on screen, e.g. 'Polish', 'Compose', 'Send', 'Search mail'"},
+                "target": {"type": "string", "description": "On-screen label, e.g. 'Compose'"},
                 "button": {"type": "string", "enum": ["left", "right", "middle"]},
-                "clicks": {"type": "integer", "description": "1 = click, 2 = double-click, 3 = triple-click"},
+                "clicks": {"type": "integer", "description": "2 double, 3 triple"},
                 "sensitive": sensitive_prop(),
-                "reason": {"type": "string", "description": "If sensitive: what this does, e.g. 'Send the email to Dana'"}
+                "reason": reason_prop()
             }, "required": ["x", "y", "target"]}),
         },
         ToolSpec {
             name: "move_mouse",
-            description: "Hover without clicking. Name what you hover in `target`, as for click; (x, y) is optional when it has a name.",
+            description: "Hover without clicking. Name it in `target`; (x, y) is optional when it has a name.",
             parameters: json!({"type": "object", "properties": {"x": xy(), "y": xy(),
-                "target": {"type": "string", "description": "The visible label of what to hover, e.g. 'File'"}}}),
+                "target": {"type": "string", "description": "Label of what to hover"}}}),
         },
         ToolSpec {
             name: "drag",
-            description: "Press at (x1, y1), drag to (x2, y2) and release.",
+            description: "Press at (x1, y1), drag to (x2, y2), release.",
             parameters: json!({"type": "object", "properties": {
                 "x1": xy(), "y1": xy(), "x2": xy(), "y2": xy()}, "required": ["x1", "y1", "x2", "y2"]}),
         },
         ToolSpec {
             name: "scroll",
-            description: "Scroll at (x, y). dy > 0 scrolls up / back, dy < 0 scrolls down. Units are wheel notches (3-10 is typical). In a voice call, keep: true keeps scrolling by itself (dy notches every 0.1 s: 1 slow, 2-4 normal, 6+ fast) until the user speaks or you act again: use it for \"keep scrolling\", \"scroll till I say stop\".",
+            description: "Scroll at (x, y) in notches (3-10 typical): dy > 0 up, dy < 0 down. In a voice call, keep: true keeps scrolling (dy notches per 0.1 s) until the user speaks or you act.",
             parameters: json!({"type": "object", "properties": {
                 "x": xy(), "y": xy(), "dx": {"type": "integer"}, "dy": {"type": "integer"},
-                "keep": {"type": "boolean", "description": "Voice call only: keep scrolling until the user speaks"}}, "required": ["x", "y", "dy"]}),
+                "keep": {"type": "boolean"}}, "required": ["x", "y", "dy"]}),
         },
         ToolSpec {
             name: "type_text",
-            description: "Type text into the focused field. Use \\n for Enter.",
+            description: "Type into the focused field. \\n is Enter.",
             parameters: json!({"type": "object", "properties": {
                 "text": {"type": "string"},
                 "sensitive": sensitive_prop(),
-                "reason": {"type": "string"}}, "required": ["text"]}),
+                "reason": reason_prop()}, "required": ["text"]}),
         },
         ToolSpec {
             name: "key",
-            description: "Press a key or shortcut, e.g. 'enter', 'esc', 'cmd+c', 'cmd+shift+t', 'ctrl+l', 'tab', 'down'.",
+            description: "Press a key or shortcut, e.g. 'enter', 'cmd+c', 'ctrl+l'.",
             parameters: json!({"type": "object", "properties": {
                 "combo": {"type": "string"},
                 "sensitive": sensitive_prop(),
-                "reason": {"type": "string"}}, "required": ["combo"]}),
+                "reason": reason_prop()}, "required": ["combo"]}),
         },
         ToolSpec {
             name: "wait",
-            description: "Wait for the screen to change (loading, animations). The live feed keeps running.",
+            description: "Wait for the screen to change; the live feed keeps running.",
             parameters: json!({"type": "object", "properties": {"seconds": {"type": "number"}}, "required": ["seconds"]}),
         },
         ToolSpec {
             name: "open_app",
-            description: "Open or bring to the front an application by name, e.g. \"Brave Browser\" (fastest way to switch apps). The result says which app is in front; don't call it again for the same app.",
+            description: "Open or front an app by name, e.g. \"Brave Browser\". The result says which app is in front; don't repeat it.",
             parameters: json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
         },
         ToolSpec {
             name: "open_url",
-            description: "Open a web page in the browser the user is using (the one in front). Give app only when the user names a browser.",
+            description: "Open a web page in the browser in front. Give app only when the user named a browser.",
             parameters: json!({"type": "object", "properties": {
                 "url": {"type": "string"},
-                "app": {"type": "string", "description": "Only if the user named a browser: its name as they said it"}
+                "app": {"type": "string"}
             }, "required": ["url"]}),
         },
         ToolSpec {
             name: "compose_email",
-            description: "Open a new email with To, Subject and body already filled in. This is the reliable way to write an email: don't click Compose and type into fields. client: \"gmail\" (default; opens in the browser) or \"mail\" (Apple Mail). It never sends: check the draft on screen, and send only if the user asked, with sensitive: true.",
+            description: "Open an email with To, Subject and body filled in; use it, not Compose. It never sends: check the draft, send only if asked, with sensitive: true.",
             parameters: json!({"type": "object", "properties": {
-                "to": {"type": "string", "description": "Recipient address(es), comma-separated"},
+                "to": {"type": "string", "description": "Comma-separated"},
                 "subject": {"type": "string"},
                 "body": {"type": "string"},
                 "client": {"type": "string", "enum": ["gmail", "mail"]}
@@ -230,81 +234,72 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "blender_script",
-            description: "Build or change a 3D model in Blender: the only reliable way to model, since Blender's \
-                viewport can't be driven by shortcuts and clicks. Write one complete Blender Python (bpy) script \
-                that builds the whole thing; it runs in a background Blender starting from an empty scene, then \
-                the result opens in Blender framed in Material Preview. Use primitives \
-                (bpy.ops.mesh.primitive_*_add with location, scale, rotation), name every object, give each a \
-                material (Principled BSDF Base Color), add a Subdivision Surface modifier and shade smooth for \
-                soft cartoon shapes, and parent parts to one Empty. Only bpy, bmesh, math, mathutils, random and \
-                colorsys may be imported; no files, no bpy.ops.wm. On an error you get Blender's traceback: fix \
-                it and send the whole script again. To change the model, send the whole updated script again. \
-                For a character, use_skill \"blender\" first.",
+            description: "Build or change a 3D model in Blender with one complete bpy script (runs in a background Blender from an empty scene, then opens in Material Preview). Name every object, give each a Principled BSDF material. Only bpy, bmesh, math, mathutils, random, colorsys; no files, no bpy.ops.wm. On an error you get the traceback: fix and resend the whole script; do the same to change the model. For a character, use_skill \"blender\" first.",
             parameters: json!({"type": "object", "properties": {
-                "code": {"type": "string", "description": "The complete Blender Python script"},
-                "title": {"type": "string", "description": "A short name for what it builds, e.g. \"Heatblast\""}
+                "code": {"type": "string"},
+                "title": {"type": "string"}
             }, "required": ["code"]}),
         },
         ToolSpec {
             name: "quit_app",
-            description: "Quit an application by name, e.g. \"Safari\". Use this to close an app, not cmd+q: cmd+q quits whichever app is in front.",
+            description: "Quit an app by name. Use this, not cmd+q, which quits whatever is in front.",
             parameters: json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
         },
         ToolSpec {
             name: "annotate",
-            description: "Draw on the transparent overlay above the screen to show or teach the user something, without clicking. kind: circle (x,y,radius), box (x,y,x2,y2), arrow (from x,y to x2,y2), spotlight (dims everything except box x,y,x2,y2), draw (freehand through points), text (label at x,y).",
+            description: "Draw on the overlay, without clicking. kind: circle (x,y,radius), box/arrow/spotlight (x,y to x2,y2), draw (points), text (label at x,y).",
             parameters: json!({"type": "object", "properties": {
                 "kind": {"type": "string", "enum": ["circle", "box", "arrow", "spotlight", "draw", "text"]},
                 "x": xy(), "y": xy(), "x2": xy(), "y2": xy(),
                 "radius": {"type": "number"},
-                "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "[[x,y], ...] for draw"},
-                "label": {"type": "string", "description": "Short text shown next to the mark"},
-                "seconds": {"type": "number", "description": "How long it stays (default 8)"}
+                "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+                "label": {"type": "string"},
+                "seconds": {"type": "number"}
             }, "required": ["kind"]}),
         },
         ToolSpec {
             name: "clear_overlay",
-            description: "Remove all annotations from the overlay.",
+            description: "Remove all annotations.",
             parameters: json!({"type": "object", "properties": {}}),
         },
         ToolSpec {
             name: "set_overlay_style",
-            description: "Change the overlay colours when the user asks (hex like #1E293B or #1E293BCC).",
+            description: "Change overlay colours on request (hex like #1E293B).",
             parameters: json!({"type": "object", "properties": {
                 "background": {"type": "string"}, "text": {"type": "string"}, "accent": {"type": "string"}}}),
         },
         ToolSpec {
             name: "say",
-            description: "Show a short message to the user on screen (and speak it if voice replies are on). Use for answers, explanations and progress the user should notice.",
+            description: "Show a short message on screen (spoken if voice replies are on): answers, explanations, progress.",
             parameters: json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}),
         },
         ToolSpec {
             name: "ask_user",
-            description: "Ask the user a question and wait for their answer (only when you truly cannot proceed).",
+            description: "Ask the user a question and wait (only when you cannot proceed).",
             parameters: json!({"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}),
         },
         ToolSpec {
             name: "remember",
-            description: "Save something the user asks you to remember or note down (how they want a thing done, a preference, a fact about them) so it is in your instructions in every later session. Write it as an instruction to yourself, with the app or site it is about, e.g. \"On LinkedIn, move the mouse onto 'more' first, then click it.\" Only when the user asks; never say you noted something without calling this.",
+            description: "Save what the user asks you to remember, for later sessions, as an instruction to yourself naming the app or site. Only when asked; never say you noted something without calling this.",
             parameters: json!({"type": "object", "properties": {"note": {"type": "string"}}, "required": ["note"]}),
         },
         ToolSpec {
             name: "reflex",
-            description: "Hand a fast, repetitive visual reaction to a local reflex loop that watches the live screen at up to 120 fps and acts within milliseconds (no model round trip): it finds blobs of the target colour, acts on each new one once (newest first), and returns a summary (hits, avg reaction ms) when it ends. Use for games, 'click X whenever it appears', or waiting for a button to appear and clicking it. Blocks until it finishes; the user can stop or take over at any time.",
+            description: "Fast local loop (up to 120 fps, no model round trip): acts once on each new blob of the target colour (default action click, 30 s max, up to 120), returns hits and avg reaction ms. For games, 'click X whenever it appears'. Blocks until done.",
             parameters: json!({"type": "object", "properties": {
-                "target": {"type": "string", "description": "Colour to react to, hex like #4f9cff (read it off the frames)"},
-                "tolerance": {"type": "integer", "description": "Max difference per RGB channel, 0-255 (default 40)"},
-                "region": {"type": "array", "items": {"type": "number"}, "description": "[x, y, width, height] area to watch, in the same coordinates as click; omit for the whole screen. Smaller is faster and avoids look-alikes."},
-                "min_size": {"type": "number", "description": "Ignore blobs narrower or shorter than this many screen points (default 6)"},
-                "action": {"type": "string", "enum": ["click", "double_click", "move"], "description": "What to do with each target (default click)"},
-                "seconds": {"type": "number", "description": "Maximum run time, up to 120 (default 30)"},
-                "max_hits": {"type": "integer", "description": "Stop after acting on this many targets"},
-                "stop_when_absent_seconds": {"type": "number", "description": "Stop once no target has been visible for this long (e.g. 1 for 'click the button when it appears')"}
+                "target": {"type": "string", "description": "Hex colour, e.g. #4f9cff"},
+                "tolerance": {"type": "integer", "description": "RGB, 0-255 (default 40)"},
+                "region": {"type": "array", "items": {"type": "number"}, "description": "[x, y, w, h]; smaller is faster"},
+                "min_size": {"type": "number"},
+                "action": {"type": "string", "enum": ["click", "double_click", "move"]},
+                "seconds": {"type": "number"},
+                "max_hits": {"type": "integer"},
+                "stop_when_absent_seconds": {"type": "number", "description": "Stop when no target for this long"}
             }, "required": ["target"]}),
         },
         ToolSpec {
             name: "done",
-            description: "The task is complete. Give a one-sentence summary.",
+            description: "The task is complete; one-sentence summary.",
             parameters: json!({"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}),
         },
     ]
@@ -575,6 +570,19 @@ mod tests {
 
     fn call(name: &str, args: Value) -> ToolCall {
         ToolCall { id: "1".into(), name: name.into(), args }
+    }
+
+    /// The built-in tool list is sent on every turn: keep it small.
+    #[test]
+    fn built_in_specs_stay_lean() {
+        let size = |t: &ToolSpec| json!({"name": t.name, "description": t.description, "parameters": t.parameters}).to_string().len();
+        let all = specs();
+        for t in &all {
+            eprintln!("{:>5} {}", size(t), t.name);
+        }
+        let total: usize = all.iter().map(size).sum();
+        eprintln!("built-in specs: {total} chars");
+        assert!(total < 6800, "built-in tool specs grew to {total} chars");
     }
 
     #[test]

@@ -62,6 +62,10 @@ pub struct ModelConfig {
     pub max_tokens: u32,
     pub temperature: f32,
     pub timeout_secs: u64,
+    /// Sent as `prompt_cache_key` on OpenAI-style requests, so a server that
+    /// routes by it reuses the prompt prefix. Unset by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
 }
 
 impl Default for ModelConfig {
@@ -79,6 +83,7 @@ impl Default for ModelConfig {
             max_tokens: 1024,
             temperature: 0.2,
             timeout_secs: 120,
+            prompt_cache_key: None,
         }
     }
 }
