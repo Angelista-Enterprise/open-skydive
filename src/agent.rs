@@ -143,6 +143,9 @@ pub struct Agent {
     /// When the agent last typed text: a "Reply" or "Comment" click after
     /// it posts that text.
     typed_at: Option<Instant>,
+    /// Text mode: the controls listed in the newest turn, by id (1-based), and whether the model asked for a picture.
+    listed: Vec<ax::Element>,
+    want_look: bool,
 }
 
 /// Opening or quitting the same thing again and again is a loop: the model
@@ -280,6 +283,8 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 refused_click: None,
                 confirmed: false,
                 typed_at: None,
+                listed: Vec::new(),
+                want_look: false,
             };
             agent.main_loop();
         })
@@ -741,11 +746,19 @@ impl Agent {
                     format!("The user says (newest instruction, it takes priority): {p}")
                 }));
             }
-            if use_eyes {
+            if let Some(listed) = self.text_turn(cfg) {
+                // Text mode, before the eyes too: a text-only small model reads the list. It goes with the newest
+                // message only, like frames.
+                parts.push(Part::Text("The screen now, as a list of controls:".into()));
+                self.frames.push(Part::Text(crate::textmode::list(ax::screen_key(None).as_deref(), &listed)));
+                self.listed = listed;
+            } else if use_eyes {
+                self.listed.clear();
                 let desc = self.describe_screen(cfg, &frames)?;
                 self.log("screen", &desc);
                 parts.push(Part::Text(format!("Screen description (from the live feed):\n{desc}")));
             } else {
+                self.listed.clear();
                 // The frames themselves are not kept in the history: they
                 // are added to the last message of each request, so earlier
                 // messages are the same bytes on every turn (prefix cache).
@@ -772,6 +785,10 @@ impl Agent {
             system.push_str(&extensions_prompt(&active_skills, false));
             self.turn_prep.2 = skills::prompt_section(&active_skills).len();
             let mut specs = tools::specs();
+            if cfg.capture.text_first {
+                system.push_str(crate::textmode::PROMPT);
+                specs = crate::textmode::specs(specs);
+            }
             specs.extend(extension_specs(&active_skills));
             self.shared.set_status(Status::Thinking);
 
@@ -1083,6 +1100,15 @@ impl Agent {
         let text = model.complete_text(&Request { system: &system, messages: &messages, tools: &[] });
         self.eyes = Some((key, model));
         text
+    }
+
+    /// Text mode's list for this turn: the front window's controls, unless the model asked to look or none are
+    /// listed (then the turn has a picture).
+    fn text_turn(&mut self, cfg: &Config) -> Option<Vec<ax::Element>> {
+        if !cfg.capture.text_first || std::mem::take(&mut self.want_look) {
+            return None;
+        }
+        Some(ax::named_on_screen(None)).filter(|l| !l.is_empty())
     }
 
     fn system_prompt(&mut self, cfg: &Config, m: &ModelConfig, text_only: bool) -> String {
@@ -1678,6 +1704,20 @@ impl Agent {
         if let Some(r) = self.execute_extension(call) {
             return r;
         }
+        if call.name == "look" {
+            self.want_look = true;
+            return ("ok; the next turn has a screenshot".into(), After::Continue);
+        }
+        let by_id = if call.name == "click" {
+            crate::textmode::by_id(call, &self.listed, |x, y| self.screen_to_model(x.round() as i32, y.round() as i32))
+        } else {
+            None
+        };
+        let call = match &by_id {
+            Some(Ok(c)) => c,
+            Some(Err(e)) => return (e.clone(), After::Continue),
+            None => call,
+        };
         let planned = match tools::parse(call) {
             Ok(p) => p,
             Err(e) => {

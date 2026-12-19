@@ -1,0 +1,113 @@
+//! Text-first turns (`[capture] text_first`): for small models. The turn shows the front window's controls as a
+//! numbered list (`[3] button “Compose”`) instead of a picture, and the model clicks by number. A picture is sent
+//! only when the list is empty or the model calls `look`.
+
+use crate::ax::Element;
+use crate::llm::{ToolCall, ToolSpec};
+use serde_json::{json, Value};
+
+/// At most this many controls go in one list: a long web page has hundreds, and each costs about 10 tokens.
+pub const MAX_LISTED: usize = 150;
+
+pub const PROMPT: &str = "\n\nTEXT MODE: each turn lists the controls of the front window as `[n] kind \u{201c}label\u{201d}`, \
+not a picture. To click one, call click with its id n. To type in a field, click its id, then call type_text. \
+When the list does not show what you need, call look: the next turn then has a screenshot.\n";
+
+/// The turn's text: the window, then one line per control.
+pub fn list(window: Option<&str>, elements: &[Element]) -> String {
+    let mut out = format!("Front window: {}\nControls:\n", window.unwrap_or("unknown"));
+    for (i, e) in elements.iter().take(MAX_LISTED).enumerate() {
+        out.push_str(&format!("[{}] {}\n", i + 1, e.describe()));
+    }
+    out
+}
+
+/// The tool list for text mode: click takes an id, and `look` asks for a picture.
+pub fn specs(mut specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    for s in specs.iter_mut().filter(|s| s.name == "click") {
+        s.description = "Click a control of the newest list by its id. button right or clicks 2 when needed.";
+        s.parameters = json!({"type": "object", "properties": {
+            "id": {"type": "integer"},
+            "button": {"type": "string", "enum": ["left", "right"]},
+            "clicks": {"type": "integer"},
+            "sensitive": crate::tools::sensitive_prop(),
+            "reason": crate::tools::reason_prop()
+        }, "required": ["id"]});
+    }
+    specs.push(ToolSpec {
+        name: "look",
+        description: "Get a screenshot on the next turn, when the list is not enough.",
+        parameters: json!({"type": "object", "properties": {}}),
+    });
+    specs
+}
+
+/// A click by id as the click the rest of the agent knows: the control's centre (through `to_model`) and its label.
+/// None when the call has no id; an error when the id is not in the newest list.
+pub fn by_id(
+    call: &ToolCall,
+    elements: &[Element],
+    to_model: impl Fn(f64, f64) -> (f64, f64),
+) -> Option<Result<ToolCall, String>> {
+    let id = call.args.get("id")?;
+    let n = id.as_u64().or_else(|| id.as_str().and_then(|s| s.trim().trim_matches(['[', ']']).parse().ok()));
+    let e = n.filter(|&n| n >= 1 && n as usize <= MAX_LISTED).and_then(|n| elements.get(n as usize - 1));
+    let Some(e) = e else {
+        return Some(Err(format!("error: no control {id} in the newest list; pick an id from it, or call look")));
+    };
+    let (cx, cy) = e.center();
+    let (x, y) = to_model(cx, cy);
+    let mut args = match &call.args {
+        Value::Object(m) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    args.remove("id");
+    args.insert("x".into(), json!(x));
+    args.insert("y".into(), json!(y));
+    args.insert("target".into(), json!(e.label));
+    Some(Ok(ToolCall { args: Value::Object(args), ..call.clone() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn el(role: &str, label: &str, x: f64) -> Element {
+        Element { role: role.into(), label: label.into(), frame: (x, 10.0, 20.0, 10.0) }
+    }
+
+    fn call(args: Value) -> ToolCall {
+        ToolCall { id: "c".into(), name: "click".into(), args }
+    }
+
+    #[test]
+    fn the_list_numbers_each_control_from_one() {
+        let l = list(Some("Mail | Inbox"), &[el("AXButton", "Compose", 0.0), el("AXTextField", "Search", 50.0)]);
+        assert_eq!(l, "Front window: Mail | Inbox\nControls:\n[1] button \u{201c}Compose\u{201d}\n[2] text box \u{201c}Search\u{201d}\n");
+    }
+
+    #[test]
+    fn a_click_by_id_becomes_a_click_at_the_centre_with_the_label() {
+        let els = [el("AXButton", "Compose", 0.0), el("AXButton", "Send", 100.0)];
+        let got = by_id(&call(json!({"id": 2, "clicks": 2})), &els, |x, y| (x / 2.0, y / 2.0)).unwrap().unwrap();
+        assert_eq!(got.args, json!({"x": 55.0, "y": 7.5, "target": "Send", "clicks": 2}));
+        let as_text = by_id(&call(json!({"id": "[1]"})), &els, |x, y| (x, y)).unwrap().unwrap();
+        assert_eq!(as_text.args["target"], "Compose");
+    }
+
+    #[test]
+    fn an_unknown_id_is_an_error_and_no_id_is_left_alone() {
+        let els = [el("AXButton", "Compose", 0.0)];
+        assert!(by_id(&call(json!({"id": 0})), &els, |x, y| (x, y)).unwrap().is_err());
+        assert!(by_id(&call(json!({"id": 9})), &els, |x, y| (x, y)).unwrap().is_err());
+        assert!(by_id(&call(json!({"x": 1, "y": 2})), &els, |x, y| (x, y)).is_none());
+    }
+
+    #[test]
+    fn text_mode_clicks_by_id_and_can_look() {
+        let s = specs(crate::tools::specs());
+        let click = s.iter().find(|s| s.name == "click").unwrap();
+        assert_eq!(click.parameters["required"], json!(["id"]));
+        assert!(s.iter().any(|s| s.name == "look"));
+    }
+}

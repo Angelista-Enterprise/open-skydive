@@ -290,6 +290,9 @@ pub struct CaptureConfig {
     /// Width the frames are scaled to before encoding.
     pub image_width: u32,
     pub jpeg_quality: u8,
+    /// For small models: each turn lists the front window's controls as text and the model clicks by number; a
+    /// picture only when the list is empty or the model calls `look` (see `textmode`).
+    pub text_first: bool,
 }
 
 impl Default for CaptureConfig {
@@ -299,6 +302,7 @@ impl Default for CaptureConfig {
             frames_per_turn: 2,
             image_width: 1280,
             jpeg_quality: 70,
+            text_first: false,
         }
     }
 }
