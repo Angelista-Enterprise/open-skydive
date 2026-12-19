@@ -356,7 +356,7 @@ mod tests {
         for t in ["14:02 front: TextEdit", "14:02 front: TextEdit", "14:03  saved:\n a.png"] {
             assert_eq!(handle(&shared, &tx, &json!({"op": "note", "text": t}))["ok"], true);
         }
-        assert_eq!(shared.take_notes(), ["14:02 front: TextEdit", "14:03 saved: a.png"]);
+        assert_eq!(shared.take_notes().into_iter().map(|(_, l)| l).collect::<Vec<_>>(), ["14:02 front: TextEdit", "14:03 saved: a.png"]);
         assert!(shared.take_notes().is_empty());
     }
 

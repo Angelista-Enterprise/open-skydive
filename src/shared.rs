@@ -223,7 +223,7 @@ pub struct Shared {
     pub demo: AtomicBool,
     /// What happened on this Mac since the last model turn, one short line each, as another app (Sundial) told
     /// it over the bridge (`note`): the next turn reads them, so the model already knows what the user was doing.
-    pub notes: Mutex<std::collections::VecDeque<String>>,
+    pub notes: Mutex<std::collections::VecDeque<(std::time::Instant, String)>>,
 }
 
 /// At most this many waiting notes: the oldest go first (a long idle stretch must not fill a turn).
@@ -267,17 +267,17 @@ impl Shared {
     pub fn note(&self, line: &str) {
         let line: String = line.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(NOTE_MAX).collect();
         let mut notes = self.notes.lock();
-        if line.is_empty() || notes.back() == Some(&line) {
+        if line.is_empty() || notes.back().is_some_and(|(_, l)| *l == line) {
             return;
         }
         if notes.len() == NOTES_LIMIT {
             notes.pop_front();
         }
-        notes.push_back(line);
+        notes.push_back((std::time::Instant::now(), line));
     }
 
-    /// The waiting notes, oldest first; none wait after this.
-    pub fn take_notes(&self) -> Vec<String> {
+    /// The waiting notes, oldest first, each with when it came (a live session tags a note by it); none wait after this.
+    pub fn take_notes(&self) -> Vec<(std::time::Instant, String)> {
         self.notes.lock().drain(..).collect()
     }
 
