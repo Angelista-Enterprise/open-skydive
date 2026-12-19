@@ -749,6 +749,16 @@ impl Agent {
             self.frames.clear();
             let said: Vec<String> = std::mem::take(&mut self.pending);
             let first = !self.history.iter().any(|m| matches!(m, Message::User(_)));
+            // The live log: what an app that watches this Mac (Sundial) noted since the last turn. It stays in the
+            // history, so the session knows what the user was doing before they asked.
+            // Only with the user's words: mid-task the notes are echoes of our own actions, seconds old, and a model
+            // that read them beside the fresh list redid a right sum three times (proof run, 2026-12-19).
+            let notes = self.shared.take_notes();
+            if !notes.is_empty() && !said.is_empty() {
+                let log = format!("What happened on this Mac since your last turn (oldest first):\n{}", notes.join("\n"));
+                self.log("notes", &log);
+                parts.push(Part::Text(log));
+            }
             for p in said.iter() {
                 if !self.replaying {
                     self.shared.push_feed(FeedKind::User, p.clone());
@@ -763,6 +773,10 @@ impl Agent {
             if let Some(listed) = self.text_turn(cfg) {
                 // Text mode, before the eyes too: a text-only small model reads the list. It goes with the newest
                 // message only, like frames.
+                // Mid-task: what the last action changed, said outright (the list alone was not read closely).
+                if let Some(changed) = said.is_empty().then(|| crate::textmode::changes(&self.listed, &listed)).flatten() {
+                    parts.push(Part::Text(changed));
+                }
                 parts.push(Part::Text("The screen now, as a list of controls:".into()));
                 self.frames.push(Part::Text(crate::textmode::list(ax::screen_key(None).as_deref(), &listed)));
                 self.listed = listed;
@@ -1026,7 +1040,15 @@ impl Agent {
                         }
                         // Chat mode has only skills and MCP tools.
                         let acted = Instant::now();
-                        let (result, a) = if chat_mode {
+                        // Text mode: no leaving the app and no "done" in the turn that clicked or typed. The model
+                        // has not seen what that did (it pressed "=" on an old sum, moved on and said 84 over 77,
+                        // 2026-12-19). The next turn shows the change first.
+                        let unseen = !self.listed.is_empty()
+                            && matches!(c.name.as_str(), "open_app" | "open_url" | "quit_app" | "done")
+                            && executed.iter().any(|(p, _)| matches!(p.name.as_str(), "click" | "type_text" | "key"));
+                        let (result, a) = if unseen {
+                            ("not run: you have not seen what your last action did. The next turn shows the screen: check the result there, then go on.".to_string(), After::Continue)
+                        } else if chat_mode {
                             self.execute_extension(&c).unwrap_or_else(|| {
                                 (format!("error: {} is not available in chat mode", c.name), After::Continue)
                             })

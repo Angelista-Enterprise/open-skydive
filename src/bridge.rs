@@ -152,6 +152,12 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             let _ = agent.send(AgentCmd::FromApp(text));
             json!({"ok": true, "note": "started; poll skydive_status", "done": done})
         }
+        // One line of what just happened on this Mac (a window came in front, a file was saved), from an app
+        // that watches it. Nothing runs: the next model turn reads it.
+        "note" => {
+            shared.note(req.get("text").and_then(Value::as_str).unwrap_or(""));
+            json!({"ok": true})
+        }
         "status" => {
             let ui = shared.ui.lock();
             let feed: Vec<Value> = ui
@@ -332,6 +338,19 @@ mod tests {
         // Stop always goes through.
         shared.live.store(true, SeqCst);
         assert_eq!(handle(&shared, &tx, &json!({"op": "stop"}))["ok"], true);
+    }
+
+    #[test]
+    fn notes_wait_for_the_next_turn_oldest_first_and_a_repeat_is_kept_once() {
+        let mut cfg = crate::config::Config::default();
+        cfg.behavior.allow_other_apps = true;
+        let shared = crate::shared::Shared::new(cfg);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        for t in ["14:02 front: TextEdit", "14:02 front: TextEdit", "14:03  saved:\n a.png"] {
+            assert_eq!(handle(&shared, &tx, &json!({"op": "note", "text": t}))["ok"], true);
+        }
+        assert_eq!(shared.take_notes(), ["14:02 front: TextEdit", "14:03 saved: a.png"]);
+        assert!(shared.take_notes().is_empty());
     }
 
     #[test]

@@ -221,7 +221,15 @@ pub struct Shared {
     pub egui_ctx: Mutex<Option<egui::Context>>,
     /// `--demo`: scripted UI, the watcher must not treat it as a session.
     pub demo: AtomicBool,
+    /// What happened on this Mac since the last model turn, one short line each, as another app (Sundial) told
+    /// it over the bridge (`note`): the next turn reads them, so the model already knows what the user was doing.
+    pub notes: Mutex<std::collections::VecDeque<String>>,
 }
+
+/// At most this many waiting notes: the oldest go first (a long idle stretch must not fill a turn).
+const NOTES_LIMIT: usize = 40;
+/// Letters of one note.
+const NOTE_MAX: usize = 400;
 
 const FEED_LIMIT: usize = 200;
 
@@ -251,7 +259,26 @@ impl Shared {
             agent_cursor_visible: AtomicBool::new(false),
             egui_ctx: Mutex::new(None),
             demo: AtomicBool::new(false),
+            notes: Mutex::new(Default::default()),
         })
+    }
+
+    /// Keep one line for the next turn; the same line twice in a row is kept once.
+    pub fn note(&self, line: &str) {
+        let line: String = line.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(NOTE_MAX).collect();
+        let mut notes = self.notes.lock();
+        if line.is_empty() || notes.back() == Some(&line) {
+            return;
+        }
+        if notes.len() == NOTES_LIMIT {
+            notes.pop_front();
+        }
+        notes.push_back(line);
+    }
+
+    /// The waiting notes, oldest first; none wait after this.
+    pub fn take_notes(&self) -> Vec<String> {
+        self.notes.lock().drain(..).collect()
     }
 
     pub fn repaint(&self) {

@@ -40,6 +40,20 @@ pub fn list(window: Option<&str>, elements: &[Element]) -> String {
     out
 }
 
+/// At most this many changes are said; more means a new screen, which the list itself shows.
+const CHANGES_MAX: usize = 6;
+
+/// What the last action did to the screen: the controls and texts of `new` that `old` did not have, as one line.
+/// None when nothing or too much changed. A model that only reads the list missed a display that held an old
+/// sum, and said 84 over a wrong result (bench 2026-12-19): this line puts the change in front of it.
+pub fn changes(old: &[Element], new: &[Element]) -> Option<String> {
+    let had: std::collections::BTreeSet<(&str, &str)> = old.iter().map(|e| (e.role.as_str(), e.label.as_str())).collect();
+    let fresh: Vec<String> =
+        new.iter().filter(|e| !e.label.is_empty() && !had.contains(&(e.role.as_str(), e.label.as_str()))).map(Element::describe).collect();
+    (!old.is_empty() && !fresh.is_empty() && fresh.len() <= CHANGES_MAX)
+        .then(|| format!("New on screen since your last action: {}", fresh.join(", ")))
+}
+
 /// The tool list for text mode: click takes an id, and `look` asks for a picture.
 pub fn specs(mut specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
     specs.retain(|s| KEEP.contains(&s.name));
@@ -129,6 +143,16 @@ mod tests {
         assert_eq!(click.parameters["required"], json!(["id"]));
         assert!(s.iter().any(|s| s.name == "look"));
         assert!(!s.iter().any(|s| s.name == "annotate" || s.name == "blender_script"));
+    }
+
+    #[test]
+    fn what_an_action_changed_is_said_in_one_line() {
+        let old = [el("AXButton", "Equals", 0.0), el("AXStaticText", "11 x 12", 0.0)];
+        let new = [el("AXButton", "Equals", 0.0), el("AXStaticText", "924", 0.0)];
+        assert!(changes(&old, &new).unwrap().ends_with("924\u{201d}"));
+        assert!(changes(&old, &old).is_none() && changes(&[], &new).is_none());
+        let many: Vec<Element> = (0..9).map(|i| el("AXButton", &format!("b{i}"), 0.0)).collect();
+        assert!(changes(&old, &many).is_none(), "a new screen is not a change line");
     }
 
     #[test]

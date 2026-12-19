@@ -749,6 +749,20 @@ mod mac {
                 return crate::tools::ellipsize(&s, 80);
             }
         }
+        // A text box with no name is still a place to type (TextEdit's page, 2026-12-19: the model could not find
+        // it and clicked the title bar): it is listed by what it holds.
+        if value == "AXPlaceholderValue" {
+            // Line breaks stay visible as ⏎ (joined into one line, the model "fixed" a new line that was there),
+            // and the end is kept, not the start: new text goes there.
+            let held = attr_string(e, "AXValue").unwrap_or_default();
+            let held = held.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ⏎ ");
+            let n = held.chars().count();
+            return match n {
+                0 => "empty".into(),
+                1..=80 => held,
+                _ => format!("…{}", held.chars().skip(n - 80).collect::<String>()),
+            };
+        }
         // A web button often names itself only through its text inside.
         if actionable(role) {
             for k in children(e).iter().take(4) {
