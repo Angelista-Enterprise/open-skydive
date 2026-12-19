@@ -96,7 +96,11 @@ fn run(path: &str, rounds: usize, task: &str, text: bool) -> Result<()> {
                 parts.push(Part::Image(f.base64()));
             }
         } else {
-            parts.push(Part::Text(crate::textmode::list(crate::ax::screen_key(None).as_deref(), &elements)));
+            let list = crate::textmode::list(crate::ax::screen_key(None).as_deref(), &elements);
+            if std::env::var_os("BENCH_SHOW_LIST").is_some() {
+                eprintln!("{list}");
+            }
+            parts.push(Part::Text(list));
         }
         // The text row is a real text-mode turn: its tools and its prompt section.
         let (system, tools) = match width {
@@ -123,11 +127,15 @@ fn run(path: &str, rounds: usize, task: &str, text: bool) -> Result<()> {
             cell(col(|r| Some(r.total_ms))),
         );
         for r in &runs {
-            println!("    call: {}", r.call);
+            // The control a click by id means, read from the list.
+            let id = r.call.split("\"id\":").nth(1).and_then(|s| s.trim().split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok());
+            let what = id.and_then(|i| elements.get(i.checked_sub(1)?)).map(|e| e.describe()).unwrap_or_default();
+            println!("    call: {} {what}", r.call);
         }
     }
     if let Some(s) = skipped {
         println!("{s}");
+        println!("accessibility trusted: {}; front window: {:?}", crate::ax::trusted(), crate::ax::screen_key(None));
     }
     Ok(())
 }

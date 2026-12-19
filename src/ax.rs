@@ -792,9 +792,7 @@ mod mac {
     /// The element with keyboard focus: itself, its text, and whether it
     /// is a password field.
     pub fn focused() -> Option<(Element, Option<String>, bool)> {
-        let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
-        unsafe { AXUIElementSetMessagingTimeout(sys.0, 0.25) };
-        let app = attr(sys.0, "AXFocusedApplication")?;
+        let app = focused_app()?;
         let mut pid = 0;
         if unsafe { AXUIElementGetPid(app.0, &mut pid) } == 0 && pid > 0 && wake(pid) {
             std::thread::sleep(Duration::from_millis(150));
@@ -1006,8 +1004,7 @@ mod mac {
             let title = attr_string(w.0, "AXTitle").unwrap_or_default();
             return Some(format!("{name} | {title}"));
         }
-        let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
-        let app = attr(sys.0, "AXFocusedApplication")?;
+        let app = focused_app()?;
         let name = attr_string(app.0, "AXTitle").unwrap_or_default();
         let win = attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"));
         let title = win.and_then(|w| attr_string(w.0, "AXTitle")).unwrap_or_default();
@@ -1035,9 +1032,19 @@ mod mac {
         None
     }
 
-    fn front_window() -> Option<Owned> {
+    /// The app with focus. The system-wide question gives nothing to some processes (one started from a shell,
+    /// 2026-12-19): then the app in front by its process id.
+    fn focused_app() -> Option<Owned> {
         let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
-        let app = attr(sys.0, "AXFocusedApplication")?;
+        unsafe { AXUIElementSetMessagingTimeout(sys.0, 0.25) };
+        attr(sys.0, "AXFocusedApplication").or_else(|| {
+            let pid = crate::apps::front_pid().filter(|p| *p > 0)?;
+            Some(Owned(unsafe { AXUIElementCreateApplication(pid) }))
+        })
+    }
+
+    fn front_window() -> Option<Owned> {
+        let app = focused_app()?;
         let mut pid = 0;
         if unsafe { AXUIElementGetPid(app.0, &mut pid) } == 0 && pid > 0 && wake(pid) {
             std::thread::sleep(Duration::from_millis(150));
