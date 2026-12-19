@@ -59,6 +59,7 @@ impl Drop for BusyGuard<'_> {
         // The watcher allows a settling window after this (see watch.rs),
         // so the tail of our own motion isn't mistaken for the user's.
         self.0.agent_busy.store(false, Ordering::SeqCst);
+        crate::sentinel::own_input_done();
     }
 }
 

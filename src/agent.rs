@@ -146,6 +146,8 @@ pub struct Agent {
     /// Text mode: the controls listed in the newest turn, by id (1-based), and whether the model asked for a picture.
     listed: Vec<ax::Element>,
     want_look: bool,
+    /// `[behavior] reflexes`: what this turn showed, for the checks right before each action.
+    reflexes: crate::sentinel::Reflexes,
     /// The task came from another app (Gnomon): that app speaks the outcome, so the reply is not read aloud here too.
     for_app: bool,
     /// The stuck guard: what the screen was at the start of this turn, and each earlier turn of the task as
@@ -361,6 +363,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 typed_at: None,
                 listed: Vec::new(),
                 want_look: false,
+                reflexes: Default::default(),
                 for_app: false,
                 state_key: 0,
                 turn_sigs: Vec::new(),
@@ -878,6 +881,7 @@ impl Agent {
                     format!("The user says (newest instruction, it takes priority): {p}")
                 }));
             }
+            parts.extend(self.reflexes.look(cfg.behavior.reflexes).into_iter().map(Part::Text));
             if let Some(listed) = self.text_turn(cfg) {
                 // Text mode, before the eyes too: a text-only small model reads the list. It goes with the newest
                 // message only, like frames.
@@ -1195,6 +1199,8 @@ impl Agent {
                             && executed.iter().any(|(p, _)| acts(&p.name));
                         let (result, a) = if unseen {
                             ("not run: you have not seen what your last action did. The next turn shows the screen: check the result there, then go on.".to_string(), After::Continue)
+                        } else if let Some((r, end)) = crate::sentinel::before(&mut self.reflexes, &self.shared, &self.rx, &c, &self.listed) {
+                            (r, if end { After::Finish } else { After::Interrupt })
                         } else if chat_mode {
                             self.execute_extension(&c).unwrap_or_else(|| {
                                 (format!("error: {} is not available in chat mode", c.name), After::Continue)
