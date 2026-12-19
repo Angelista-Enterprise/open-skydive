@@ -472,7 +472,14 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
                         arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("+")
                     })
                 })
-                .ok_or_else(|| anyhow!("missing 'combo'"))?,
+                .ok_or_else(|| anyhow!("missing 'combo'"))
+                // "cmd+" pressed cmd alone, five times, and each said ok (bench 2026-12-19).
+                .and_then(|c| match c.trim() {
+                    t if t.is_empty() || (t.ends_with('+') && !t.ends_with("++")) => {
+                        Err(anyhow!("the combo {c:?} names no key after its modifiers, such as cmd+ArrowDown"))
+                    }
+                    _ => Ok(c),
+                })?,
         },
         "wait" | "sleep" => Action::Wait { seconds: num(&a, "seconds").unwrap_or(1.0).clamp(0.0, 30.0) },
         "open_app" | "launch" | "open_application" => Action::OpenApp {
@@ -630,6 +637,8 @@ mod tests {
         assert_eq!(p.action, Action::Click { at: Some((1.0, 2.0)), button: "left".into(), clicks: 1, target: Some("Polish".into()) });
         let p = parse(&call("click", json!({"x": 1, "y": 2, "double_click": "True"}))).unwrap();
         assert!(matches!(p.action, Action::Click { clicks: 2, .. }), "a double_click flag is two clicks");
+        assert!(parse(&call("key", json!({"combo": "cmd+"}))).is_err(), "a combo with no key");
+        assert!(parse(&call("key", json!({"combo": "cmd++"}))).is_ok(), "cmd and the plus key");
     }
 
     #[test]

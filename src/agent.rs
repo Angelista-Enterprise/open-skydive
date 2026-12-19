@@ -158,6 +158,8 @@ pub struct Agent {
     past: Vec<String>,
     /// The window `listed` was read from.
     listed_in: Option<String>,
+    /// This task was told once to type a number, not click its digits.
+    digits_told: bool,
 }
 
 /// Finished tasks a new task from another app is told about.
@@ -365,6 +367,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 nudge: None,
                 past: Vec::new(),
                 listed_in: None,
+                digits_told: false,
             };
             agent.main_loop();
         })
@@ -802,6 +805,7 @@ impl Agent {
         let mut retried_protocol = false;
         self.turn_sigs.clear();
         self.nudge = None;
+        self.digits_told = false;
 
         for _ in 0..cfg.behavior.max_turns.max(1) {
             self.drain_commands();
@@ -1909,6 +1913,13 @@ impl Agent {
             Some(Err(e)) => return (e.clone(), After::Continue),
             None => call,
         };
+        // A number clicked digit by digit loses a digit: a 35B entered 3 for 30 and 12 for 16 (bench 2026-12-19).
+        // Once per task the first digit click is sent back; the same click again goes through.
+        let digit = |t: &str| t.len() == 1 && t.chars().all(|c| c.is_ascii_digit());
+        if call.name == "click" && !self.digits_told && call.args.get("target").and_then(|t| t.as_str()).is_some_and(digit) {
+            self.digits_told = true;
+            return ("not clicked: enter a number by typing the whole entry with type_text, such as {\"text\": \"12*34=\"}, not by clicking its digit buttons one at a time (a digit gets lost that way). If this app takes no typing, click the digit again.".into(), After::Continue);
+        }
         let planned = match tools::parse(call) {
             Ok(p) => p,
             Err(e) => {
@@ -3054,8 +3065,8 @@ fn typed_result(text: &str) -> String {
             e.describe()
         ),
         ax::Typed::NoField(e) => format!(
-            "typed, but no text box had focus ({} did), so the keys likely went to the page or app, not \
-             into a field. Click the field first, then type.",
+            "typed with no text box in focus ({} had it), so the keys went to the app itself: right for an app \
+             that takes keys (a calculator), check the screen; to type into a field, click the field first, then type.",
             e.map(|e| e.describe()).unwrap_or_else(|| "nothing".into())
         ),
         ax::Typed::Unknown => "ok".into(),
