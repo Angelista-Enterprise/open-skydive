@@ -204,6 +204,20 @@ frame at 1280, C one at 960, D one at 768, E no image, only the front window's
 Accessibility labels (skipped when there are none). Make a shot with
 `open-skydive --screenshot shot.png`. OpenAI-compatible servers only.
 
+### What a real turn sends: `turns.jsonl`
+
+Every model call of a real task appends one line to `turns.jsonl` in the data
+folder (rotated to `.1` at 5 MB): prompt parts (system, tool specs, MCP tool
+count, skills list, history size, images sent and their bytes), a hash of the
+system prompt (the same hash twice means the prefix did not change), server
+usage (prompt, cached, completion, reasoning tokens; `reasoning_chars` counts
+streamed thinking text), and times: `ms_settle` and `ms_capture` before the
+call, `ms_ttft` and `ms_total_model` for the call (tool actions run while it
+streams, so `ms_total_model` includes `ms_act`). Calls that are stopped early
+carry no usage. With `OPEN_SKYDIVE_DUMP_TURNS=1` each request body is also
+written to `turn-dumps/<unix ms>.json` with every image replaced by
+`"<image N bytes>"`; the last 20 are kept.
+
 ## The advisor model
 
 When a call gets stuck, a stronger chat model is asked what to do next

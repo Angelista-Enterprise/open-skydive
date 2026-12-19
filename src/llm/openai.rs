@@ -13,7 +13,7 @@ use crate::config::ModelConfig;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct OpenAiCompatible {
     cfg: ModelConfig,
@@ -85,6 +85,9 @@ impl OpenAiCompatible {
             "model": self.cfg.name,
             "messages": messages,
             "stream": true,
+            // Ask for a final usage chunk; a server that rejects it gets a
+            // retry without (see `stream`), one that ignores it just works.
+            "stream_options": {"include_usage": true},
         });
         if self.is_official_openai() {
             body["max_completion_tokens"] = json!(self.cfg.max_tokens);
@@ -106,6 +109,23 @@ impl OpenAiCompatible {
             body["tool_choice"] = json!("auto");
         }
         body
+    }
+
+    fn post(&self, body: &Value) -> reqwest::Result<reqwest::blocking::Response> {
+        let mut rb = self
+            .http
+            .post(endpoint(&self.cfg.base_url, "chat/completions"))
+            .header("Accept", "text/event-stream")
+            .json(body);
+        if let Some(key) = self.cfg.api_key() {
+            rb = rb.bearer_auth(key);
+        }
+        if self.cfg.base_url.contains("openrouter.ai") {
+            rb = rb
+                .header("X-Title", "Open Skydive")
+                .header("HTTP-Referer", "https://github.com/open-skydive/open-skydive");
+        }
+        rb.send()
     }
 }
 
@@ -201,21 +221,16 @@ impl ChatModel for OpenAiCompatible {
         req: &Request<'_>,
         on_event: &mut dyn FnMut(StreamEvent<'_>) -> Flow,
     ) -> Result<Turn> {
-        let body = self.build_body(req);
-        let mut rb = self
-            .http
-            .post(endpoint(&self.cfg.base_url, "chat/completions"))
-            .header("Accept", "text/event-stream")
-            .json(&body);
-        if let Some(key) = self.cfg.api_key() {
-            rb = rb.bearer_auth(key);
+        let mut body = self.build_body(req);
+        crate::turnlog::dump(&body);
+        let started = Instant::now();
+        let mut resp = self.post(&body)?;
+        if resp.status().is_client_error()
+            && let Some(o) = body.as_object_mut()
+            && o.remove("stream_options").is_some()
+        {
+            resp = self.post(&body)?;
         }
-        if self.cfg.base_url.contains("openrouter.ai") {
-            rb = rb
-                .header("X-Title", "Open Skydive")
-                .header("HTTP-Referer", "https://github.com/open-skydive/open-skydive");
-        }
-        let resp = rb.send()?;
         if !resp.status().is_success() {
             return Err(http_error(resp));
         }
@@ -240,10 +255,21 @@ impl ChatModel for OpenAiCompatible {
             let choice = &v["choices"][0];
             let delta = if choice.get("delta").is_some() { &choice["delta"] } else { &choice["message"] };
             let mut flow = Flow::Continue;
+            turn.usage.absorb(v);
+            if turn.usage.ttft_ms.is_none()
+                && ["content", "reasoning_content", "reasoning", "tool_calls"]
+                    .iter()
+                    .any(|k| delta.get(k).is_some_and(|x| !x.is_null() && x != ""))
+            {
+                turn.usage.ttft_ms = Some(started.elapsed().as_millis() as u64);
+            }
             for key in ["reasoning_content", "reasoning"] {
                 if let Some(r) = delta.get(key).and_then(|r| r.as_str())
-                    && !r.is_empty() && on_event(StreamEvent::Thinking(r)) == Flow::Abort {
-                        flow = Flow::Abort;
+                    && !r.is_empty() {
+                        turn.usage.reasoning_chars += r.len();
+                        if on_event(StreamEvent::Thinking(r)) == Flow::Abort {
+                            flow = Flow::Abort;
+                        }
                     }
             }
             if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
@@ -255,6 +281,7 @@ impl ChatModel for OpenAiCompatible {
                         }
                     }
                     TagEvent::Thinking(t) => {
+                        turn.usage.reasoning_chars += t.len();
                         if on_event(StreamEvent::Thinking(&t)) == Flow::Abort {
                             flow = Flow::Abort;
                         }
@@ -361,6 +388,7 @@ impl ChatModel for OpenAiCompatible {
             }
         }
         turn.aborted = aborted;
+        turn.usage.total_ms = started.elapsed().as_millis() as u64;
         Ok(turn)
     }
 }

@@ -111,6 +111,38 @@ pub struct Turn {
     pub text: String,
     pub calls: Vec<ToolCall>,
     pub aborted: bool,
+    pub usage: Usage,
+}
+
+/// What one model call cost, as far as the server says (see `turns.jsonl`).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Usage {
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    /// Characters of reasoning/thinking text streamed back.
+    pub reasoning_chars: usize,
+    /// Request sent until the first content, reasoning or tool-call delta.
+    pub ttft_ms: Option<u64>,
+    pub total_ms: u64,
+}
+
+impl Usage {
+    /// Read the counts from one streamed chunk: the OpenAI `usage` object, or
+    /// llama.cpp's `timings.cache_n` when no cached count is given.
+    pub fn absorb(&mut self, chunk: &Value) {
+        if let Some(u) = chunk.get("usage").filter(|u| u.is_object()) {
+            let n = |v: &Value| v.as_u64();
+            self.prompt_tokens = n(&u["prompt_tokens"]).or(self.prompt_tokens);
+            self.completion_tokens = n(&u["completion_tokens"]).or(self.completion_tokens);
+            self.cached_tokens = n(&u["prompt_tokens_details"]["cached_tokens"]).or(self.cached_tokens);
+            self.reasoning_tokens = n(&u["completion_tokens_details"]["reasoning_tokens"]).or(self.reasoning_tokens);
+        }
+        if self.cached_tokens.is_none() {
+            self.cached_tokens = chunk["timings"]["cache_n"].as_u64();
+        }
+    }
 }
 
 pub trait ChatModel: Send {

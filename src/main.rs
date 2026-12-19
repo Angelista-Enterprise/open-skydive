@@ -40,6 +40,7 @@ mod telegram;
 mod timings;
 mod tools;
 mod transcript;
+mod turnlog;
 mod ui;
 mod usage;
 mod voice;

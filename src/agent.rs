@@ -113,6 +113,9 @@ pub struct Agent {
     frame_size: (u32, u32),
     last_turn_at: Instant,
     last_input_at: Option<Instant>,
+    /// For `turns.jsonl`, set before each model call: ms waiting for the
+    /// screen to settle, ms getting frames, chars of the skills list.
+    turn_prep: (u64, u64, usize),
     /// Native tool calling failed on this server: use Hermes tags instead.
     force_hermes: bool,
     /// Re-sending a turn after a protocol switch: don't echo the user's
@@ -261,6 +264,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 frame_size: (1, 1),
                 last_turn_at: Instant::now(),
                 last_input_at: None,
+                turn_prep: (0, 0, 0),
                 force_hermes: false,
                 replaying: false,
                 replied: false,
@@ -689,12 +693,15 @@ impl Agent {
             // Fresh frames: after input, wait until the screen has reacted
             // and settled (returns as soon as it has).
             let fastest = cfg.behavior.speed == crate::config::SpeedTier::Fastest;
+            let t0 = Instant::now();
             if let Some(t) = self.last_input_at {
                 let max = if fastest { 700 } else { 1500 };
                 self.feed.wait_settled(t, Duration::from_millis(max));
             }
+            let t1 = Instant::now();
             let n = if fastest { 1 } else { cfg.capture.frames_per_turn.max(1) };
             let frames = self.feed.frames_since(self.last_turn_at, n);
+            self.turn_prep = ((t1 - t0).as_millis() as u64, t1.elapsed().as_millis() as u64, 0);
             if frames.is_empty() {
                 anyhow::bail!(
                     "No screen frames. Grant Screen Recording permission to Open Skydive (or your terminal) and restart it."
@@ -753,6 +760,7 @@ impl Agent {
             let active_skills = skills::active(&cfg.skills);
             let mut system = self.system_prompt(cfg, &brain_cfg, use_eyes);
             system.push_str(&extensions_prompt(&active_skills, false));
+            self.turn_prep.2 = skills::prompt_section(&active_skills).len();
             let mut specs = tools::specs();
             specs.extend(extension_specs(&active_skills));
             self.shared.set_status(Status::Thinking);
@@ -906,6 +914,12 @@ impl Agent {
                 .map(|(i, m)| if i + 1 < n && m.has_images() { m.without_images() } else { m.clone() })
                 .collect()
         });
+        let (ms_settle, ms_capture, skills_chars) = std::mem::take(&mut self.turn_prep);
+        let mut rec = crate::turnlog::Rec(crate::turnlog::Row::request(&mcfg.name, system, specs, &messages));
+        rec.0.ms_settle = ms_settle;
+        rec.0.ms_capture = ms_capture;
+        rec.0.skills_chars = skills_chars;
+        rec.0.mcp_tool_count = mcp::Hub::global().specs().len();
         let system = system.to_string();
         let specs = specs.to_vec();
         let (tx, rx) = crossbeam_channel::unbounded::<Ev>();
@@ -973,6 +987,7 @@ impl Agent {
                             narrating = false;
                         }
                         // Chat mode has only skills and MCP tools.
+                        let acted = Instant::now();
                         let (result, a) = if chat_mode {
                             self.execute_extension(&c).unwrap_or_else(|| {
                                 (format!("error: {} is not available in chat mode", c.name), After::Continue)
@@ -980,18 +995,21 @@ impl Agent {
                         } else {
                             self.execute(&c)
                         };
+                        rec.0.ms_act += acted.elapsed().as_millis() as u64;
+                        rec.0.tool_calls.push(c.name.clone());
                         executed.push((c, result));
                         after = a;
                         if after != After::Continue {
                             // Returning drops the receiver, which aborts the
                             // stream; the worker is not waited for.
-                            let turn = Turn { text, calls: vec![], aborted: true };
+                            let turn = Turn { text, calls: vec![], aborted: true, ..Default::default() };
                             return Ok((turn, executed, after));
                         }
                     }
                     Ok(Ev::Done(result, model)) => {
                         self.brain = Some((key, model));
                         let mut turn = result?;
+                        rec.0.usage(&turn.usage);
                         if speak {
                             let sp = crate::speech::speakable(&text);
                             if let Some(rest) = sp.get(spoken..) {
@@ -1013,7 +1031,7 @@ impl Agent {
                 default(Duration::from_millis(40)) => {}
             }
             if self.shared.stop_requested() || self.shared.takeover.load(Ordering::SeqCst) {
-                let turn = Turn { text, calls: vec![], aborted: true };
+                let turn = Turn { text, calls: vec![], aborted: true, ..Default::default() };
                 return Ok((turn, executed, After::Interrupt));
             }
         }

@@ -53,20 +53,23 @@ pub fn record(e: &Entry) {
     if cfg!(test) {
         return;
     }
-    let p = path();
+    match serde_json::to_string(e) {
+        Ok(line) => append(&path(), &line),
+        Err(err) => log::warn!("timings: {err}"),
+    }
+}
+
+/// Append a line to a jsonl file, rotating it to `.1` past 5 MB. Only logs on error.
+pub fn append(p: &std::path::Path, line: &str) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if std::fs::metadata(&p).is_ok_and(|m| m.len() > MAX_BYTES) {
-        let _ = std::fs::rename(&p, p.with_extension("jsonl.1"));
+    if std::fs::metadata(p).is_ok_and(|m| m.len() > MAX_BYTES) {
+        let _ = std::fs::rename(p, p.with_extension("jsonl.1"));
     }
-    let line = match serde_json::to_string(e) {
-        Ok(l) => l,
-        Err(err) => return log::warn!("timings: {err}"),
-    };
-    let r = std::fs::OpenOptions::new().create(true).append(true).open(&p).and_then(|mut f| writeln!(f, "{line}"));
+    let r = std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|mut f| writeln!(f, "{line}"));
     if let Err(err) = r {
-        log::warn!("timings: can't write {}: {err}", p.display());
+        log::warn!("can't write {}: {err}", p.display());
     }
 }
 
