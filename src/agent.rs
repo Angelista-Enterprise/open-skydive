@@ -823,7 +823,7 @@ impl Agent {
             if !notes.is_empty() && !said.is_empty() {
                 let mut log = format!("What happened on this Mac before now (oldest first). It is the past: an app may have closed since, so act on the screen now, not on these lines:\n{}", notes.join("\n"));
                 if notes.iter().any(|n| hides_a_value(n)) {
-                    log.push_str("\nA word in square brackets such as [amount] is a value hidden from these lines: never guess it; open the app that shows it and read the real value on screen first.");
+                    log.push_str("\nA word in square brackets such as [amount] is a value hidden from these lines: never guess it; bring the app that line names to the front with open_app (its window is likely still open) and read the real value there first.");
                 }
                 self.log("notes", &log);
                 parts.push(Part::Text(log));
@@ -964,7 +964,7 @@ impl Agent {
                 match verdict {
                     // run() shows this as the task's last feed line, an error: the caller reads it as failed.
                     Stuck::Stop => anyhow::bail!("Stuck: the same step ran again and again on the same screen. Stopped without finishing."),
-                    Stuck::Warn => self.nudge = Some("You ran the same action on the same screen several times and nothing changed. It does not work. Do something different (another control, the keyboard, or look), or call done and say what blocks you.".into()),
+                    Stuck::Warn => self.nudge = Some("You ran the same action on the same screen several times and nothing changed. It does not work. Do something different (a double click with clicks 2 to open an item of a list, another control, the keyboard, or look), or call done and say what blocks you.".into()),
                     Stuck::Go => {}
                 }
             }
