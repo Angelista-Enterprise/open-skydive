@@ -146,6 +146,8 @@ pub struct Agent {
     /// Text mode: the controls listed in the newest turn, by id (1-based), and whether the model asked for a picture.
     listed: Vec<ax::Element>,
     want_look: bool,
+    /// The task came from another app (Gnomon): that app speaks the outcome, so the reply is not read aloud here too.
+    for_app: bool,
 }
 
 /// Opening or quitting the same thing again and again is a loop: the model
@@ -285,6 +287,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 typed_at: None,
                 listed: Vec::new(),
                 want_look: false,
+                for_app: false,
             };
             agent.main_loop();
         })
@@ -320,6 +323,7 @@ impl Agent {
     fn main_loop(&mut self) {
         while let Ok(cmd) = self.rx.recv() {
             let from_app = matches!(cmd, AgentCmd::FromApp(_));
+            self.for_app = from_app;
             match cmd {
                 AgentCmd::Message(t) if self.instant(&t, false) => {}
                 // A task from another app gets the same shortcut, and its result in the feed.
@@ -2397,7 +2401,7 @@ impl Agent {
             let c = self.shared.config.read();
             (c.voice.speak_replies, crate::speech::Settings::from(&c.voice))
         };
-        if speaks_aloud(speak, self.shared.live.load(Ordering::SeqCst)) {
+        if speaks_aloud(speak && !self.for_app, self.shared.live.load(Ordering::SeqCst)) {
             crate::speech::speak(text, &voice);
         }
         self.shared.repaint();
