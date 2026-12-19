@@ -389,6 +389,12 @@ pub struct BehaviorConfig {
     /// Take tasks from other apps on this Mac through `open-skydive --mcp`
     /// (a local socket only this user can open).
     pub allow_other_apps: bool,
+    /// Live session (a trial, off by default): lines another app sends during a task reach the next turn,
+    /// tagged by who likely caused them; the model may wait for the next event; after the first full list a
+    /// turn sends only how the list changed.
+    pub live_session: bool,
+    /// With live_session: write each turn to slices.jsonl in the data folder (screen text, this Mac only).
+    pub record_slices: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -407,6 +413,8 @@ impl Default for BehaviorConfig {
             read_pages: false,
             guide_mode: false,
             allow_other_apps: false,
+            live_session: false,
+            record_slices: true,
         }
     }
 }

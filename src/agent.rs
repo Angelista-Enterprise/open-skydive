@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod live;
+mod stream;
 #[cfg(target_os = "linux")]
 mod linux_apps;
 
@@ -162,6 +163,8 @@ pub struct Agent {
     around: crate::textmode::Around,
     /// This task was told once to type a number, not click its digits.
     digits_told: bool,
+    /// `[behavior] live_session`: events mid-task, `wait`, the list as its changes, slices.
+    live: stream::Live,
 }
 
 /// Finished tasks a new task from another app is told about.
@@ -382,6 +385,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 listed_in: None,
                 around: Default::default(),
                 digits_told: false,
+                live: Default::default(),
             };
             agent.main_loop();
         })
@@ -820,6 +824,7 @@ impl Agent {
         self.turn_sigs.clear();
         self.nudge = None;
         self.digits_told = false;
+        self.live_reset(cfg);
 
         for _ in 0..cfg.behavior.max_turns.max(1) {
             self.drain_commands();
@@ -875,11 +880,15 @@ impl Agent {
             if first && !self.past.is_empty() {
                 parts.push(Part::Text(format!("Earlier tasks in this session, all finished (use them only when the task below refers to them):\n{}", self.past.join("\n"))));
             }
-            let notes = self.shared.take_notes();
+            let timed = self.shared.take_notes();
+            let notes: Vec<String> = timed.iter().map(|(_, n)| n.clone()).collect();
             if !notes.is_empty() && !said.is_empty() {
                 let log = format!("What happened on this Mac before now (oldest first). It is the past: an app may have closed since, so act on the screen now, not on these lines:\n{}", notes.join("\n"));
                 self.log("notes", &log);
                 parts.push(Part::Text(log));
+            } else if let Some(events) = self.live_events(&timed) {
+                self.log("events", &events);
+                parts.push(Part::Text(events));
             }
             // The asking app's task can hold a hidden value too ("type 20 * [amount]", bench 2026-12-19).
             if notes.iter().chain(said.iter()).any(|n| hides_a_value(n)) {
@@ -896,7 +905,7 @@ impl Agent {
                     format!("The user says (newest instruction, it takes priority): {p}")
                 }));
             }
-            if let Some(listed) = self.text_turn(cfg) {
+            if let Some(mut listed) = self.text_turn(cfg) {
                 // Text mode, before the eyes too: a text-only small model reads the list. It goes with the newest
                 // message only, like frames.
                 // Mid-task: what the last action changed, said outright (the list alone was not read closely).
@@ -920,8 +929,12 @@ impl Agent {
                 if let Some(left) = self.listed_in.as_deref().filter(|w| window.as_deref() != Some(*w)).and_then(|w| crate::textmode::left(w, &self.listed)) {
                     parts.push(Part::Text(left));
                 }
-                parts.push(Part::Text("The screen now, as a list of controls:".into()));
-                self.frames.push(Part::Text(crate::textmode::list(window.as_deref(), &listed)));
+                if self.live.on {
+                    listed = self.live_list(window.as_deref(), listed, &mut parts);
+                } else {
+                    parts.push(Part::Text("The screen now, as a list of controls:".into()));
+                    self.frames.push(Part::Text(crate::textmode::list(window.as_deref(), &listed)));
+                }
                 self.listed = listed;
                 self.listed_in = window;
                 self.around = around;
@@ -971,6 +984,7 @@ impl Agent {
                 specs = crate::textmode::specs(specs);
             }
             specs.extend(extension_specs(&active_skills));
+            self.live_specs(&mut system, &mut specs);
             self.shared.set_status(Status::Thinking);
 
             let (turn, executed, after) = match self.stream_turn(&brain_cfg, &system, &specs, None) {
@@ -1017,6 +1031,7 @@ impl Agent {
                     text: result.clone(),
                 });
             }
+            self.live_slice(&turn, &executed);
             self.trim_history();
 
             // The stuck guard: the same actions on the same screen again changed nothing the times before.
@@ -1078,7 +1093,8 @@ impl Agent {
         }
         // Keep the first user message (the task) and a tail starting at a
         // user message so tool calls and results stay paired.
-        let mut start = self.history.len() - HISTORY_TAIL;
+        // Live: cut to half, so the request's start stays the same bytes for several turns (prefix cache).
+        let mut start = self.history.len() - if self.live.on { HISTORY_TAIL / 2 } else { HISTORY_TAIL };
         while start < self.history.len() && !matches!(self.history[start], Message::User(_)) {
             start += 1;
         }
@@ -1803,7 +1819,11 @@ impl Agent {
     fn execute(&mut self, call: &ToolCall) -> (String, After) {
         let t = Instant::now();
         self.last_via = None;
+        if let Some(r) = self.live_before(call) {
+            return r;
+        }
         let r = self.execute_inner(call);
+        self.live_after(call, &r.0);
         let target = call.args.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
         crate::timings::record(&crate::timings::Entry {
             at: crate::timings::now(),
