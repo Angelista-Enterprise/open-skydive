@@ -17,10 +17,13 @@ description: Fast, reliable web navigation in Safari, Chrome, Arc or Firefox —
      bank, socials) use their normal browser on screen instead.
 2. **Otherwise drive the on-screen browser.** Go straight to the address:
    `open_url` with the full URL, or `key cmd+l`, `type_text "url\n"`.
-   - Search directly: `open_url "https://www.google.com/search?q=…"` (URL-encode
-     spaces as `+`) rather than opening the homepage and typing.
-   - Many sites have direct URLs: `youtube.com/results?search_query=…`,
-     `en.wikipedia.org/wiki/Topic`, `maps.google.com/?q=…`, `amazon.com/s?k=…`.
+   - Search on the site that fits: the site the user named, else the site in
+     the front tab when it has its own search (YouTube, a shop, docs), else the
+     kind of thing asked for (videos: YouTube). Use its search URL:
+     `youtube.com/results?search_query=…`, `en.wikipedia.org/wiki/Topic`,
+     `maps.google.com/?q=…`, `amazon.com/s?k=…`.
+   - Only when no site fits: `open_url "https://www.google.com/search?q=…"`
+     (URL-encode spaces as `+`) rather than opening the homepage and typing.
 
 ## Keyboard shortcuts (macOS)
 - `cmd+l` focus address bar · `cmd+t` new tab · `cmd+w` close tab
