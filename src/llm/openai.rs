@@ -103,6 +103,11 @@ impl OpenAiCompatible {
         if let Some(key) = self.cfg.prompt_cache_key.as_deref().filter(|k| !k.is_empty()) {
             body["prompt_cache_key"] = json!(key);
         }
+        // A local Qwen (OMLX, llama.cpp) thinks by default: 149 of 172 tokens on a one-line act, 2.3 s against 0.9 s
+        // (2026-12-19). A computer-use turn picks one action; it needs no thinking.
+        if ["127.0.0.1", "localhost"].iter().any(|h| self.cfg.base_url.contains(h)) {
+            body["chat_template_kwargs"] = json!({"enable_thinking": false});
+        }
         if native && !req.tools.is_empty() {
             body["tools"] = req
                 .tools
