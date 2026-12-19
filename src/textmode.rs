@@ -127,6 +127,10 @@ pub fn by_id(
         None => named?,
         Some(id) => {
             let n = id.as_u64().or_else(|| id.as_str().and_then(|s| s.trim().trim_matches(['[', ']']).parse().ok()));
+            if elements.is_empty() {
+                // A picture turn has no list: a 35B clicked ids 12 to 22 in a row on one (bench 2026-12-19).
+                return Some(Err("error: the screen now is a picture, not a list, so there are no ids: click by x and y from the picture".into()));
+            }
             let Some(e) = n.filter(|&n| n >= 1 && n as usize <= MAX_LISTED).and_then(|n| elements.get(n as usize - 1)) else {
                 return Some(Err(format!("error: no control {id} in the newest list; pick an id from it, or call look")));
             };
@@ -178,6 +182,7 @@ mod tests {
         let els = [el("AXButton", "Compose", 0.0)];
         assert!(by_id(&call(json!({"id": 0})), &els, |x, y| (x, y)).unwrap().is_err());
         assert!(by_id(&call(json!({"id": 9})), &els, |x, y| (x, y)).unwrap().is_err());
+        assert!(by_id(&call(json!({"id": 1})), &[], |x, y| (x, y)).unwrap().unwrap_err().contains("picture"));
         assert!(by_id(&call(json!({"x": 1, "y": 2})), &els, |x, y| (x, y)).is_none());
     }
 
