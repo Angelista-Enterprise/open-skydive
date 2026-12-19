@@ -68,6 +68,9 @@ pub fn left(window: &str, elements: &[Element]) -> Option<String> {
     (!texts.is_empty()).then(|| format!("You left {window}. What it showed then (its list is gone now): {}", texts.join(" | ")))
 }
 
+/// A removed control's slot in a live session's list (`agent/stream.rs`): it keeps the ids after it, it is not on screen.
+pub const GONE: &str = "AXGone";
+
 /// At most this many changes are said; more means a new screen, which the list itself shows.
 const CHANGES_MAX: usize = 6;
 
@@ -91,8 +94,11 @@ impl Around {
 /// value) changed in place, and controls that came or went. None when too much changed in the window (the list
 /// shows it), or nothing did after no action. A model that only reads the list missed a display that held an old
 /// sum, and said 84 over a wrong result (bench 2026-12-19): this line puts the change in front of it. After a click
-/// (`acted`) that changed nothing, it says so: a 35B clicked one button 150 times.
-pub fn changes(old: &[Element], new: &[Element], was: &Around, now: &Around, acted: bool) -> Option<String> {
+/// (`acted`) that changed nothing, it says so: a 35B clicked one button 150 times. With `delta` the turn sends the
+/// list's changed lines itself, so only what the list does not show is said here.
+pub fn changes(old: &[Element], new: &[Element], was: &Around, now: &Around, acted: bool, delta: bool) -> Option<String> {
+    let old: Vec<Element> = old.iter().filter(|e| e.role != GONE).cloned().collect();
+    let old = old.as_slice();
     if old.is_empty() {
         return None;
     }
@@ -118,7 +124,7 @@ pub fn changes(old: &[Element], new: &[Element], was: &Around, now: &Around, act
     let now_is: Vec<(&Element, &Element)> = fresh.iter().filter_map(|n| gone.iter().find(|o| same(o, n)).map(|o| (*o, *n))).collect();
     let fresh: Vec<String> = fresh.iter().filter(|n| !now_is.iter().any(|(_, m)| std::ptr::eq(*m, **n))).map(|e| e.describe()).collect();
     let gone: Vec<String> = gone.iter().filter(|o| !now_is.iter().any(|(m, _)| std::ptr::eq(*m, **o))).map(|e| e.describe()).collect();
-    if !other_window && now_is.len() + fresh.len() + gone.len() <= CHANGES_MAX {
+    if !delta && !other_window && now_is.len() + fresh.len() + gone.len() <= CHANGES_MAX {
         said.extend(now_is.iter().map(|(o, n)| format!("{} is now \u{201c}{}\u{201d}", o.describe(), n.label)));
         if !fresh.is_empty() {
             said.push(format!("new: {}", fresh.join(", ")));
@@ -130,7 +136,7 @@ pub fn changes(old: &[Element], new: &[Element], was: &Around, now: &Around, act
     if !said.is_empty() {
         return Some(format!("Since your last action: {}", said.join("; ")));
     }
-    (acted && had == has).then(|| "Nothing on screen changed since your last action.".to_string())
+    (acted && !delta && had == has).then(|| "Nothing on screen changed since your last action.".to_string())
 }
 
 /// The end of a field's text for a result line: new text goes there. Line breaks stay visible as ⏎.
@@ -358,12 +364,15 @@ mod tests {
         let old = [el("AXButton", "Equals", 0.0), el("AXStaticText", "11 x 12", 0.0)];
         let new = [el("AXButton", "Equals", 0.0), el("AXStaticText", "924", 0.0)];
         let a = Around::default();
-        assert_eq!(changes(&old, &new, &a, &a, true).unwrap(), "Since your last action: text \u{201c}11 x 12\u{201d} is now \u{201c}924\u{201d}");
-        assert!(changes(&old, &old, &a, &a, false).is_none() && changes(&[], &new, &a, &a, true).is_none());
-        assert_eq!(changes(&old, &old, &a, &a, true).unwrap(), "Nothing on screen changed since your last action.");
-        assert_eq!(changes(&old, &old[..1], &a, &a, true).unwrap(), "Since your last action: gone: text \u{201c}11 x 12\u{201d}");
+        assert_eq!(changes(&old, &new, &a, &a, true, false).unwrap(), "Since your last action: text \u{201c}11 x 12\u{201d} is now \u{201c}924\u{201d}");
+        assert!(changes(&old, &old, &a, &a, false, false).is_none() && changes(&[], &new, &a, &a, true, false).is_none());
+        assert_eq!(changes(&old, &old, &a, &a, true, false).unwrap(), "Nothing on screen changed since your last action.");
+        assert_eq!(changes(&old, &old[..1], &a, &a, true, false).unwrap(), "Since your last action: gone: text \u{201c}11 x 12\u{201d}");
         let many: Vec<Element> = (0..9).map(|i| el("AXButton", &format!("b{i}"), 0.0)).collect();
-        assert!(changes(&old, &many, &a, &a, true).is_none(), "a new screen is not a change line");
+        assert!(changes(&old, &many, &a, &a, true, false).is_none(), "a new screen is not a change line");
+        assert!(changes(&old, &new, &a, &a, true, true).is_none() && changes(&old, &old, &a, &a, true, true).is_none(), "the list's own changed lines say it");
+        let slot = [old[0].clone(), el(GONE, "", 0.0), old[1].clone()];
+        assert_eq!(changes(&slot, &old, &a, &a, true, false).unwrap(), "Nothing on screen changed since your last action.", "a gone slot is not on screen");
     }
 
     #[test]
@@ -371,12 +380,13 @@ mod tests {
         let old = [el("AXSearchField", "What do you want to play?", 0.0), el("AXFullScreenButton", "zoom", 400.0)];
         let was = Around { window: Some("Spotify | Spotify".into()), ..Around::default() };
         let full = Around { full: true, focus: Some(old[0].clone()), ..was.clone() };
-        let got = changes(&old, &old, &was, &full, true).unwrap();
+        let got = changes(&old, &old, &was, &full, true, false).unwrap();
         assert_eq!(got, "Since your last action: the window went full screen (esc or ctrl+cmd+f leaves it); focus moved to search field \u{201c}What do you want to play?\u{201d}");
-        assert_eq!(changes(&old, &old, &full, &full, true).unwrap(), "Nothing on screen changed since your last action.", "the same focus is not a move");
+        assert_eq!(changes(&old, &old, &was, &full, true, true).unwrap(), got, "a list delta does not hide what the list cannot show");
+        assert_eq!(changes(&old, &old, &full, &full, true, false).unwrap(), "Nothing on screen changed since your last action.", "the same focus is not a move");
         let other = Around { window: Some("Finder | Downloads".into()), ..was.clone() };
         let many: Vec<Element> = (0..9).map(|i| el("AXButton", &format!("b{i}"), 0.0)).collect();
-        assert_eq!(changes(&old, &many, &was, &other, true).unwrap(), "Since your last action: the front window is now Finder | Downloads");
+        assert_eq!(changes(&old, &many, &was, &other, true, false).unwrap(), "Since your last action: the front window is now Finder | Downloads");
         assert_eq!(end_of("Dear Mira,\n\nthanks"), "Dear Mira, ⏎ thanks");
         assert!(end_of(&"x".repeat(90)).starts_with('…'));
     }

@@ -1,0 +1,377 @@
+//! Reflexes in code (`[behavior] reflexes`): checks right before an action runs, with no model call.
+//!
+//! * The owner's own mouse or keyboard wins: an action is not run while they use the Mac, the hands hold until
+//!   they are quiet, and the next turn looks again.
+//! * An action chosen on a screen that has changed since (another window in front, the control gone from its
+//!   spot) is not run.
+//! * A dialog, sheet or alert in front is named first in the turn.
+//!
+//! Owner input is told from our own by time, not by source: every input we post ends with
+//! [`own_input_done`], and only input the HID system saw after that (plus [`OWN_SETTLE`]) is the owner's. That
+//! holds whether or not the HID state counts our synthetic events (enigo posts at the HID tap).
+
+use crate::ax::{self, Element};
+use crate::llm::ToolCall;
+use crate::shared::{FeedKind, Shared, Status};
+use crate::watch::TAKEOVER_DISTANCE;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// The owner has been still this long: the hands go on.
+pub const QUIET: Duration = Duration::from_millis(1200);
+/// The owner busy this long with no quiet stretch ends the task.
+pub const HOLD_CAP: Duration = Duration::from_secs(30);
+/// Our own posted input may still land this long after we posted it (watch.rs waits 120 ms for the same).
+pub const OWN_SETTLE: Duration = Duration::from_millis(150);
+/// How often the hold reads the input state.
+const HOLD_POLL: Duration = Duration::from_millis(50);
+/// The tools that use the mouse, the keyboard or the front app.
+const HANDS: [&str; 10] = ["click", "move_mouse", "drag", "scroll", "type_text", "key", "reflex", "open_app", "open_url", "quit_app"];
+
+static OWN_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Called when we finish posting input (the controller's busy guard).
+pub fn own_input_done() {
+    *OWN_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+/// How long ago the HID system last saw each kind of input.
+#[derive(Clone, Copy, Debug)]
+pub struct Idle {
+    pub keys: Duration,
+    /// Mouse buttons and scrolling.
+    pub buttons: Duration,
+    pub motion: Duration,
+}
+
+/// Whether the owner used the mouse or keyboard within the last `since` (since our own last input or the turn's
+/// look, whichever is newer). Pointer motion counts only `moved` farther than the takeover distance from where
+/// the hands left it, so a jitter does not.
+pub fn owner_acted(since: Duration, idle: Idle, moved: f64) -> bool {
+    let Some(window) = since.checked_sub(OWN_SETTLE) else { return false };
+    idle.keys < window || idle.buttons < window || (idle.motion < window && moved > TAKEOVER_DISTANCE as f64)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum HoldStep {
+    Wait,
+    Quiet,
+    GiveUp,
+}
+
+/// Holding while the owner works: quiet once no key, button or real motion for [`QUIET`].
+pub struct Hold {
+    started: Instant,
+    last_active: Instant,
+    last_poll: Instant,
+    anchor: (f64, f64),
+}
+
+impl Hold {
+    pub fn new(now: Instant, cursor: (f64, f64)) -> Self {
+        Self { started: now, last_active: now, last_poll: now, anchor: cursor }
+    }
+
+    pub fn step(&mut self, now: Instant, idle: Idle, cursor: (f64, f64)) -> HoldStep {
+        let since_poll = now.duration_since(self.last_poll);
+        self.last_poll = now;
+        let pressed = idle.keys < since_poll || idle.buttons < since_poll;
+        let moved = (cursor.0 - self.anchor.0).hypot(cursor.1 - self.anchor.1) > TAKEOVER_DISTANCE as f64;
+        if pressed || moved {
+            self.last_active = now;
+            self.anchor = cursor;
+        }
+        if now.duration_since(self.last_active) >= QUIET {
+            HoldStep::Quiet
+        } else if now.duration_since(self.started) >= HOLD_CAP {
+            HoldStep::GiveUp
+        } else {
+            HoldStep::Wait
+        }
+    }
+}
+
+/// Same app, and a title that is the same or only grew or shrank at its end ("Untitled" to "Untitled, Edited").
+pub fn same_window(seen: &str, now: &str) -> bool {
+    let (a, t) = seen.split_once(" | ").unwrap_or((seen, ""));
+    let (b, u) = now.split_once(" | ").unwrap_or((now, ""));
+    a == b && (t.starts_with(u) || u.starts_with(t))
+}
+
+/// The result of a click or typing whose screen changed since the model chose it, if it did.
+pub fn changed_line(seen: Option<&str>, now: Option<&str>, target_there: bool) -> Option<String> {
+    let moved = seen.zip(now).is_some_and(|(s, n)| !same_window(s, n));
+    (moved || !target_there).then(|| {
+        let now = now.map(|n| n.replace(" | ", ", ").trim_end_matches(", ").to_string()).unwrap_or_else(|| "unknown".into());
+        format!("not run: the screen changed since you chose this (now: {now})")
+    })
+}
+
+/// The first line of a turn with a dialog in front: its title (or first text) and its buttons.
+pub fn modal_line(title: &str, inside: &[Element]) -> String {
+    let text = inside.iter().find(|e| e.role == "AXStaticText").map(|e| e.label.as_str());
+    let name = Some(title).filter(|t| !t.is_empty()).or(text).unwrap_or("untitled");
+    let buttons: Vec<String> = inside.iter().filter(|e| e.role == "AXButton").map(|e| format!("\u{201c}{}\u{201d}", e.label)).collect();
+    let buttons = if buttons.is_empty() { "none listed".into() } else { buttons.join(", ") };
+    format!("A dialog is open in front: \u{201c}{name}\u{201d}, buttons {buttons}. Deal with it first.")
+}
+
+/// What the model was shown this turn.
+#[derive(Default)]
+pub struct Reflexes {
+    on: bool,
+    seen_at: Option<Instant>,
+    seen_window: Option<String>,
+    note: Option<String>,
+}
+
+impl Reflexes {
+    /// At the start of a turn: remember the screen the model is shown; the lines to put before it.
+    pub fn look(&mut self, on: bool) -> Vec<String> {
+        self.on = on;
+        if !on {
+            return Vec::new();
+        }
+        self.seen_at = Some(Instant::now());
+        self.seen_window = ax::screen_key(None);
+        let modal = ax::front_modal().map(|(title, inside)| modal_line(&title, &inside));
+        modal.into_iter().chain(self.note.take()).collect()
+    }
+}
+
+/// Right before `call` runs: a result instead of running it, and whether the task ends, or None to run it.
+pub fn before<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel::Receiver<T>, call: &ToolCall, listed: &[Element]) -> Option<(String, bool)> {
+    if !r.on || !HANDS.contains(&call.name.as_str()) {
+        return None;
+    }
+    let own = *OWN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let since = own.into_iter().chain(r.seen_at).max().map(|t| t.elapsed()).unwrap_or_default();
+    let (ax_, ay) = shared.agent_pos();
+    let moved = io::cursor().map_or(0.0, |(x, y)| (x - ax_ as f64).hypot(y - ay as f64));
+    if owner_acted(since, io::idle(), moved) {
+        return Some(hold(r, shared, waiting));
+    }
+    if !matches!(call.name.as_str(), "click" | "type_text") {
+        return None;
+    }
+    let target_there = click_target(call, listed).is_none_or(|e| ax::on_top(&e));
+    changed_line(r.seen_window.as_deref(), ax::screen_key(None).as_deref(), target_there).map(|l| (l, false))
+}
+
+/// The listed control a click by id or listed name means.
+fn click_target(call: &ToolCall, listed: &[Element]) -> Option<Element> {
+    let c = crate::textmode::by_id(call, listed, |x, y| (x, y), |_| true)?.ok()?;
+    let at = (c.args.get("x")?.as_f64()?, c.args.get("y")?.as_f64()?);
+    let label = c.args.get("target")?.as_str()?;
+    listed.iter().find(|e| e.center() == at && e.label == label).cloned()
+}
+
+fn hold<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel::Receiver<T>) -> (String, bool) {
+    shared.set_status(Status::Paused);
+    shared.push_feed(FeedKind::System, "You are using the Mac: waiting until you stop.");
+    let mut h = Hold::new(Instant::now(), io::cursor().unwrap_or_default());
+    // A stop or a message ends the hold at once: the turn loop reads it next.
+    while !shared.stop_requested() && waiting.is_empty() {
+        std::thread::sleep(HOLD_POLL);
+        match h.step(Instant::now(), io::idle(), io::cursor().unwrap_or_default()) {
+            HoldStep::Wait => {}
+            HoldStep::Quiet => break,
+            HoldStep::GiveUp => {
+                shared.push_feed(FeedKind::System, "Stopped: you kept using the mouse and keyboard.");
+                return ("not run: the owner kept using the mouse or keyboard, so the task ended".into(), true);
+            }
+        }
+    }
+    if let Some((x, y)) = io::cursor() {
+        shared.set_agent_pos(x as i32, y as i32);
+    }
+    r.note = Some("The owner used the mouse or keyboard, so your last action was not run. The screen below is new: look at it again before you go on.".into());
+    ("not run: the owner is using the mouse or keyboard".into(), false)
+}
+
+#[cfg(target_os = "macos")]
+mod io {
+    use super::Idle;
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    #[repr(C)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
+        fn CGEventCreate(source: *const c_void) -> *mut c_void;
+        fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+    /// kCGEventSourceStateHIDSystemState: the hardware's own event state.
+    const HID_SYSTEM: i32 = 1;
+
+    fn since(kinds: &[u32]) -> Duration {
+        // SAFETY: a plain CoreGraphics query with no pointers.
+        let secs = kinds.iter().map(|&k| unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM, k) }).fold(f64::INFINITY, f64::min);
+        Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX)
+    }
+
+    pub fn idle() -> Idle {
+        Idle {
+            // key down, modifier change
+            keys: since(&[10, 12]),
+            // left, right, other button down; scroll wheel
+            buttons: since(&[1, 3, 25, 22]),
+            // moved; left, right, other dragged
+            motion: since(&[5, 6, 7, 27]),
+        }
+    }
+
+    /// The pointer, in screen points.
+    pub fn cursor() -> Option<(f64, f64)> {
+        // SAFETY: a null source is allowed; the event is checked for null and released after reading its location.
+        unsafe {
+            let e = CGEventCreate(std::ptr::null());
+            if e.is_null() {
+                return None;
+            }
+            let p = CGEventGetLocation(e);
+            CFRelease(e);
+            Some((p.x, p.y))
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod io {
+    use super::Idle;
+    use std::time::Duration;
+
+    pub fn idle() -> Idle {
+        Idle { keys: Duration::MAX, buttons: Duration::MAX, motion: Duration::MAX }
+    }
+
+    pub fn cursor() -> Option<(f64, f64)> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    fn idle(keys: u64, buttons: u64, motion: u64) -> Idle {
+        Idle { keys: MS(keys), buttons: MS(buttons), motion: MS(motion) }
+    }
+
+    fn el(role: &str, label: &str) -> Element {
+        Element { role: role.into(), label: label.into(), frame: (0.0, 0.0, 10.0, 10.0) }
+    }
+
+    #[test]
+    fn owner_input_counts_only_after_our_own_has_landed() {
+        // Our last input 2 s ago: a key 500 ms ago is the owner's.
+        assert!(owner_acted(MS(2000), idle(500, 9000, 9000), 0.0));
+        // A key 1.95 s ago is within the settle margin of our own input: ours.
+        assert!(!owner_acted(MS(2000), idle(1950, 9000, 9000), 0.0));
+        // Before our input: not since.
+        assert!(!owner_acted(MS(2000), idle(3000, 3000, 3000), 50.0));
+        assert!(owner_acted(MS(2000), idle(9000, 100, 9000), 0.0), "a click or a scroll");
+        assert!(!owner_acted(MS(100), idle(0, 0, 0), 50.0), "nothing counts inside the settle margin");
+    }
+
+    #[test]
+    fn small_mouse_jitter_is_not_the_owner() {
+        assert!(!owner_acted(MS(2000), idle(9000, 9000, 100), 3.0));
+        assert!(owner_acted(MS(2000), idle(9000, 9000, 100), 40.0));
+    }
+
+    #[test]
+    fn hold_ends_after_a_quiet_stretch_and_activity_restarts_it() {
+        let t0 = Instant::now();
+        let mut h = Hold::new(t0, (100.0, 100.0));
+        let still = idle(60_000, 60_000, 60_000);
+        assert_eq!(h.step(t0 + MS(600), still, (100.0, 100.0)), HoldStep::Wait);
+        // A key since the last poll: active again.
+        assert_eq!(h.step(t0 + MS(1000), idle(100, 60_000, 60_000), (100.0, 100.0)), HoldStep::Wait);
+        assert_eq!(h.step(t0 + MS(2100), still, (100.0, 100.0)), HoldStep::Wait, "1.1 s since the key");
+        // A jitter of 2 points does not restart it.
+        assert_eq!(h.step(t0 + MS(2250), idle(60_000, 60_000, 10), (102.0, 101.0)), HoldStep::Quiet);
+    }
+
+    #[test]
+    fn hold_gives_up_when_the_owner_never_stops() {
+        let t0 = Instant::now();
+        let mut h = Hold::new(t0, (0.0, 0.0));
+        let mut x = 0.0;
+        let mut last = HoldStep::Wait;
+        let mut t = t0;
+        while last == HoldStep::Wait {
+            t += MS(500);
+            x += 50.0;
+            last = h.step(t, idle(60_000, 60_000, 10), (x, 0.0));
+        }
+        assert_eq!(last, HoldStep::GiveUp);
+        assert!(t.duration_since(t0) >= HOLD_CAP);
+    }
+
+    #[test]
+    fn a_title_that_grows_is_the_same_window() {
+        assert!(same_window("TextEdit | Untitled", "TextEdit | Untitled \u{2014} Edited"));
+        assert!(same_window("Calculator | ", "Calculator | "));
+        assert!(!same_window("TextEdit | Untitled", "TextEdit | Notes"));
+        assert!(!same_window("TextEdit | Untitled", "Safari | Untitled"));
+    }
+
+    #[test]
+    fn a_changed_screen_names_what_is_in_front_now() {
+        assert_eq!(changed_line(Some("Notes | A"), Some("Notes | A"), true), None);
+        assert_eq!(changed_line(None, Some("Notes | A"), true), None, "nothing seen: no check");
+        assert_eq!(
+            changed_line(Some("Notes | A"), Some("Safari | Inbox"), true).as_deref(),
+            Some("not run: the screen changed since you chose this (now: Safari, Inbox)")
+        );
+        assert_eq!(
+            changed_line(Some("Calculator | "), Some("Calculator | "), false).as_deref(),
+            Some("not run: the screen changed since you chose this (now: Calculator)")
+        );
+    }
+
+    #[test]
+    fn the_dialog_line_names_it_and_its_buttons() {
+        let inside = [el("AXStaticText", "Save changes?"), el("AXButton", "Cancel"), el("AXButton", "Save")];
+        assert_eq!(
+            modal_line("", &inside),
+            "A dialog is open in front: \u{201c}Save changes?\u{201d}, buttons \u{201c}Cancel\u{201d}, \u{201c}Save\u{201d}. Deal with it first."
+        );
+        assert!(modal_line("Print", &[]).starts_with("A dialog is open in front: \u{201c}Print\u{201d}, buttons none listed."));
+    }
+
+    #[test]
+    fn a_click_by_id_means_that_listed_control() {
+        let mut a = el("AXButton", "One");
+        a.frame = (0.0, 0.0, 10.0, 10.0);
+        let mut b = el("AXButton", "Two");
+        b.frame = (20.0, 0.0, 10.0, 10.0);
+        let call = ToolCall { id: "c".into(), name: "click".into(), args: serde_json::json!({"id": 2, "target": "Two"}) };
+        assert_eq!(click_target(&call, &[a.clone(), b.clone()]), Some(b));
+        let by_point = ToolCall { id: "c".into(), name: "click".into(), args: serde_json::json!({"x": 5, "y": 5}) };
+        assert_eq!(click_target(&by_point, &[]), None);
+    }
+
+    #[test]
+    fn off_or_not_a_hand_runs_as_before() {
+        let shared = Shared::new(crate::config::Config::default());
+        let (_tx, rx) = crossbeam_channel::unbounded::<()>();
+        let call = ToolCall { id: "c".into(), name: "click".into(), args: serde_json::json!({}) };
+        assert_eq!(before(&mut Reflexes::default(), &shared, &rx, &call, &[]), None);
+        let mut on = Reflexes { on: true, seen_at: Some(Instant::now()), ..Default::default() };
+        let say = ToolCall { name: "done".into(), ..call };
+        assert_eq!(before(&mut on, &shared, &rx, &say, &[]), None);
+    }
+}

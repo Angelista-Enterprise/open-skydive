@@ -487,6 +487,12 @@ pub use mac::{
     board_labels, can_press, controls_near, element_at, focused, full_screen, labelled_near, named_on_screen, on_top, press,
     screen_key, trusted, web_area,
 };
+#[cfg(target_os = "macos")]
+pub use mac::front_modal;
+#[cfg(not(target_os = "macos"))]
+pub fn front_modal() -> Option<(String, Vec<Element>)> {
+    None
+}
 
 
 /// Two named things on screen to check the model's aim against: short,
@@ -1111,6 +1117,23 @@ mod mac {
             queue.extend(children(e.0));
         }
         None
+    }
+
+    /// The dialog, sheet or alert in front, if any: its title and its labelled controls and texts (the list's own
+    /// walk, inside it only).
+    pub fn front_modal() -> Option<(String, Vec<Element>)> {
+        let win = front_window()?;
+        let sheet = children(win.0).into_iter().find(|k| attr_string(k.0, "AXRole").as_deref() == Some("AXSheet"));
+        // SAFETY: reads a CoreFoundation constant; CFBoolean values are singletons, so the pointers compare.
+        let modal = attr(win.0, "AXModal").is_some_and(|v| v.0 == unsafe { kCFBooleanTrue });
+        let dialog = matches!(attr_string(win.0, "AXSubrole").as_deref(), Some("AXDialog" | "AXSystemDialog"));
+        let front = match sheet {
+            Some(s) => s,
+            None if modal || dialog => win,
+            None => return None,
+        };
+        let title = attr_string(front.0, "AXTitle").unwrap_or_default();
+        Some((title, scan(Some(front), 20, |_| true)))
     }
 
     /// The app with focus. The system-wide question gives nothing to some processes (one started from a shell,

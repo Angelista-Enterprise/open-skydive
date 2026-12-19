@@ -221,7 +221,8 @@ fn run(shared: Arc<Shared>) {
         // model: their mouse is theirs to use between its actions (they say
         // "stop" to stop it), so moving it is not a takeover.
         let live = shared.live.load(Ordering::SeqCst);
-        if running && acted && !busy && !settling && !demo && !live && !shared.takeover.load(Ordering::SeqCst) {
+        // With reflexes on, the hands themselves hold for the owner and go on (sentinel.rs): no pause here.
+        if running && acted && !busy && !settling && !demo && !live && !shared.takeover.load(Ordering::SeqCst) && !shared.config.read().behavior.reflexes {
             let status = shared.status();
             let yielding = matches!(status, Status::Paused | Status::Review(_));
             let (ax, ay) = shared.agent_pos();

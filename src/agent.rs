@@ -147,6 +147,8 @@ pub struct Agent {
     /// Text mode: the controls listed in the newest turn, by id (1-based), and whether the model asked for a picture.
     listed: Vec<ax::Element>,
     want_look: bool,
+    /// `[behavior] reflexes`: what this turn showed, for the checks right before each action.
+    reflexes: crate::sentinel::Reflexes,
     /// The task came from another app (Gnomon): that app speaks the outcome, so the reply is not read aloud here too.
     for_app: bool,
     /// The stuck guard: what the screen was at the start of this turn, and each earlier turn of the task as
@@ -165,6 +167,26 @@ pub struct Agent {
     digits_told: bool,
     /// `[behavior] live_session`: events mid-task, `wait`, the list as its changes, slices.
     live: stream::Live,
+    /// Commands that came while something else ran: the main loop takes them before the channel, none is dropped.
+    later: std::collections::VecDeque<AgentCmd>,
+}
+
+/// Quick follow-ups of one kind (`Message`, or `Chat` in chat) waiting in `rx`. The first other command goes to
+/// `later` and ends the run, so nothing after it is read out of order (a task from another app that came right after
+/// a message was read here and lost, 2026-12-19).
+fn follow_ups(rx: &Receiver<AgentCmd>, later: &mut std::collections::VecDeque<AgentCmd>, chat: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            AgentCmd::Message(t) if !chat => out.push(t),
+            AgentCmd::Chat(t) if chat => out.push(t),
+            other => {
+                later.push_back(other);
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Finished tasks a new task from another app is told about.
@@ -377,6 +399,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 typed_at: None,
                 listed: Vec::new(),
                 want_look: false,
+                reflexes: Default::default(),
                 for_app: false,
                 state_key: 0,
                 turn_sigs: Vec::new(),
@@ -386,6 +409,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 around: Default::default(),
                 digits_told: false,
                 live: Default::default(),
+                later: Default::default(),
             };
             agent.main_loop();
         })
@@ -419,7 +443,7 @@ fn model_key(m: &ModelConfig, hermes: bool) -> String {
 
 impl Agent {
     fn main_loop(&mut self) {
-        while let Ok(cmd) = self.rx.recv() {
+        while let Some(cmd) = self.later.pop_front().or_else(|| self.rx.recv().ok()) {
             let from_app = matches!(cmd, AgentCmd::FromApp(_));
             self.for_app = from_app;
             match cmd {
@@ -430,9 +454,8 @@ impl Agent {
                     self.repeats.user_asked(&t);
                     self.pending.push(t);
                     // Let quick follow-up phrases arrive in the same turn.
-                    while let Ok(AgentCmd::Message(more)) = self.rx.try_recv() {
-                        self.pending.push(more);
-                    }
+                    let more = follow_ups(&self.rx, &mut self.later, false);
+                    self.pending.extend(more);
                     *self.shared.request.lock() = self.pending.join(" ");
                     self.run();
                 }
@@ -441,7 +464,7 @@ impl Agent {
                 AgentCmd::NewSession => self.reset(),
                 AgentCmd::OpenSession(path) => self.open_session(&path),
                 AgentCmd::Stop => self.shared.stop.store(false, Ordering::SeqCst),
-                _ => {}
+                other => log::info!("agent: {other:?} came with nothing to act on, no effect"),
             }
             if from_app {
                 crate::bridge::APP_TASKS_DONE.fetch_add(1, Ordering::SeqCst);
@@ -589,9 +612,8 @@ impl Agent {
     /// the conversation with the agent, so "now do it" works after a chat.
     fn chat(&mut self, first: String) {
         self.pending.push(first);
-        while let Ok(AgentCmd::Chat(more)) = self.rx.try_recv() {
-            self.pending.push(more);
-        }
+        let more = follow_ups(&self.rx, &mut self.later, true);
+        self.pending.extend(more);
         let cfg = self.cfg();
         self.shared.stop.store(false, Ordering::SeqCst);
         self.shared.chatting.store(true, Ordering::SeqCst);
@@ -905,6 +927,7 @@ impl Agent {
                     format!("The user says (newest instruction, it takes priority): {p}")
                 }));
             }
+            parts.extend(self.reflexes.look(cfg.behavior.reflexes).into_iter().map(Part::Text));
             if let Some(mut listed) = self.text_turn(cfg) {
                 // Text mode, before the eyes too: a text-only small model reads the list. It goes with the newest
                 // message only, like frames.
@@ -923,14 +946,19 @@ impl Agent {
                 });
                 let window = ax::screen_key(None);
                 let around = crate::textmode::Around::read(window.clone());
-                if let Some(changed) = said.is_empty().then(|| crate::textmode::changes(&self.listed, &listed, &self.around, &around, acted == Some(true))).flatten() {
+                // Live: the list part first, so the change line leaves out what its changed lines already say.
+                let mut shown = Vec::new();
+                let stable = self.live.on.then(|| self.live_list(window.as_deref(), listed.clone(), &mut shown));
+                let delta = stable.is_some() && self.live.since_full > 0;
+                if let Some(changed) = said.is_empty().then(|| crate::textmode::changes(&self.listed, &listed, &self.around, &around, acted == Some(true), delta)).flatten() {
                     parts.push(Part::Text(changed));
                 }
                 if let Some(left) = self.listed_in.as_deref().filter(|w| window.as_deref() != Some(*w)).and_then(|w| crate::textmode::left(w, &self.listed)) {
                     parts.push(Part::Text(left));
                 }
-                if self.live.on {
-                    listed = self.live_list(window.as_deref(), listed, &mut parts);
+                if let Some(stable) = stable {
+                    parts.extend(shown);
+                    listed = stable;
                 } else {
                     parts.push(Part::Text("The screen now, as a list of controls:".into()));
                     self.frames.push(Part::Text(crate::textmode::list(window.as_deref(), &listed)));
@@ -1230,6 +1258,8 @@ impl Agent {
                             && executed.iter().any(|(p, _)| acts(&p.name));
                         let (result, a) = if unseen {
                             ("not run: you have not seen what your last action did. The next turn shows the screen: check the result there, then go on.".to_string(), After::Continue)
+                        } else if let Some((r, end)) = crate::sentinel::before(&mut self.reflexes, &self.shared, &self.rx, &c, &self.listed) {
+                            (r, if end { After::Finish } else { After::Interrupt })
                         } else if chat_mode {
                             self.execute_extension(&c).unwrap_or_else(|| {
                                 (format!("error: {} is not available in chat mode", c.name), After::Continue)
@@ -1267,7 +1297,7 @@ impl Agent {
                     Ok(AgentCmd::Message(t)) | Ok(AgentCmd::Chat(t)) => self.pending.push(t),
                     Ok(AgentCmd::Stop) => self.shared.request_stop(),
                     Ok(AgentCmd::NewSession) | Ok(AgentCmd::OpenSession(_)) => self.shared.request_stop(),
-                    Ok(_) => {}
+                    Ok(other) => self.defer(other),
                     Err(_) => anyhow::bail!("agent channel closed"),
                 },
                 default(Duration::from_millis(40)) => {}
@@ -2661,6 +2691,15 @@ impl Agent {
         !self.pending.is_empty()
     }
 
+    /// A command this point does not handle runs after the task (a task from another app gets its own run then).
+    fn defer(&mut self, cmd: AgentCmd) {
+        if let AgentCmd::FromApp(t) = &cmd {
+            self.shared.push_feed(FeedKind::System, format!("Another app's task waits until this one ends: {t}"));
+        }
+        log::info!("agent: {cmd:?} deferred until the task ends");
+        self.later.push_back(cmd);
+    }
+
     fn drain_commands(&mut self) {
         while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
@@ -2670,9 +2709,8 @@ impl Agent {
                 }
                 AgentCmd::Resume => self.shared.takeover.store(false, Ordering::SeqCst),
                 AgentCmd::ApproveReview | AgentCmd::CancelReview | AgentCmd::Live(_) => {}
-                // Another app's task never joins the user's (the bridge
-                // refuses while one runs; this covers a race).
-                AgentCmd::FromApp(t) => log::info!("bridge: dropped a task from another app during a task: {t:?}"),
+                // Another app's task never joins the user's (the bridge refuses while one runs; this covers a race).
+                other @ AgentCmd::FromApp(_) => self.defer(other),
             }
         }
     }
@@ -2705,7 +2743,8 @@ impl Agent {
                     self.shared.request_stop();
                     return false;
                 }
-                _ => {}
+                Ok(other) => self.defer(other),
+                Err(_) => {}
             }
         }
         if let Some(c) = &self.ctl {
@@ -2763,7 +2802,8 @@ impl Agent {
                     self.shared.request_stop();
                     return ReviewOutcome::Stopped;
                 }
-                _ => {}
+                Ok(other) => self.defer(other),
+                Err(_) => {}
             }
         }
     }
@@ -3329,6 +3369,20 @@ mod stuck_tests {
         ] {
             assert!(ran_keys(&turn(no)).is_empty(), "{no}");
         }
+    }
+
+    #[test]
+    fn a_command_after_follow_ups_is_kept_in_order() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for c in [AgentCmd::Message("and fast".into()), AgentCmd::FromApp("open notes".into()), AgentCmd::Message("later".into()), AgentCmd::Stop] {
+            tx.send(c).unwrap();
+        }
+        let mut later = std::collections::VecDeque::new();
+        assert_eq!(follow_ups(&rx, &mut later, false), vec!["and fast".to_string()]);
+        assert!(matches!(later.pop_front(), Some(AgentCmd::FromApp(t)) if t == "open notes"));
+        assert!(matches!(rx.try_recv(), Ok(AgentCmd::Message(t)) if t == "later"), "the rest stays in the channel");
+        assert!(follow_ups(&rx, &mut later, true).is_empty());
+        assert!(matches!(later.pop_front(), Some(AgentCmd::Stop)), "a message is not a chat follow-up");
     }
 
     #[test]

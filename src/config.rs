@@ -395,6 +395,10 @@ pub struct BehaviorConfig {
     pub live_session: bool,
     /// With live_session: write each turn to slices.jsonl in the data folder (screen text, this Mac only).
     pub record_slices: bool,
+    /// Checks in code right before each action, with no model call: the owner's own mouse or keyboard holds the
+    /// hands until they are quiet, an action chosen on a screen that changed since is not run, and a dialog in
+    /// front is named first in the turn (`sentinel.rs`). Off by default.
+    pub reflexes: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -415,6 +419,7 @@ impl Default for BehaviorConfig {
             allow_other_apps: false,
             live_session: false,
             record_slices: true,
+            reflexes: false,
         }
     }
 }

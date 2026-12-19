@@ -755,7 +755,7 @@ impl Agent {
                         self.halt(player.as_ref(), turn_open, &mut halted);
                     }
                     Ok(super::AgentCmd::Resume) => self.shared.takeover.store(false, Ordering::SeqCst),
-                    Ok(_) => {}
+                    Ok(other) => self.defer(other),
                 },
                 recv(ticker) -> _ => {
                     // The user talked over the model (heard on this Mac).

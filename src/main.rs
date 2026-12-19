@@ -33,6 +33,7 @@ mod vdisplay;
 mod realtime;
 mod redact;
 mod reflex;
+mod sentinel;
 mod shared;
 mod skills;
 mod speech;
