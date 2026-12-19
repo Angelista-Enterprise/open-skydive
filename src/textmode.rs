@@ -35,7 +35,12 @@ pub fn list(window: Option<&str>, elements: &[Element]) -> String {
     let mut out = format!("Front window: {}\nControls:\n", window.unwrap_or("unknown"));
     for (i, e) in elements.iter().take(MAX_LISTED).enumerate() {
         let mut e = e.clone();
-        if let Some((cut, _)) = e.label.char_indices().nth(LABEL_MAX) {
+        let n = e.label.chars().count();
+        // A label already cut at its start (a text box keeps its end, where new text goes) keeps its end here too:
+        // cut at both ends, a note's last line was never shown and a 35B made up a sum (bench 2026-12-19).
+        if n > LABEL_MAX && e.label.starts_with('…') {
+            e.label = format!("…{}", e.label.chars().skip(n - LABEL_MAX).collect::<String>());
+        } else if let Some((cut, _)) = e.label.char_indices().nth(LABEL_MAX) {
             e.label = format!("{}…", &e.label[..cut]);
         }
         out.push_str(&format!("[{}] {}\n", i + 1, e.describe()));
@@ -279,5 +284,7 @@ mod tests {
         assert_eq!(got[0].label, "Send");
         let l = list(None, &[el("AXStaticText", &"a".repeat(90), 0.0)]);
         assert!(l.contains(&format!("{}…", "a".repeat(60))) && !l.contains(&"a".repeat(61)));
+        let l = list(None, &[el("AXTextArea", &format!("…{}Total: 9", "a".repeat(80)), 0.0)]);
+        assert!(l.contains("Total: 9\u{201d}"), "an end-kept label keeps its end: {l}");
     }
 }
