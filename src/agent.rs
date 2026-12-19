@@ -760,8 +760,8 @@ impl Agent {
         self.replied = false;
         // A task from another app is a new task: earlier ones are over, one line each, not their steps. Their steps
         // steered it: a 35B typed the last task's 26 x 8 into an order's sum, and wrote into the note a follow-up
-        // had named (bench 2026-12-19).
-        let asked = self.pending.join(" ");
+        // had named (bench 2026-12-19). Only the ask and how it ended: a summary's numbers were taken into the next sum.
+        let asked = self.pending.join(" ").lines().next().unwrap_or_default().to_string();
         self.listed_in = None;
         if self.for_app {
             self.history.clear();
@@ -769,9 +769,9 @@ impl Agent {
 
         let outcome = self.turns(&cfg, started);
         let ended = match &outcome {
-            Err(e) => format!("failed: {e:#}"),
-            Ok(()) if self.shared.stop_requested() => "stopped by the user".into(),
-            Ok(()) => ended_as(&self.history),
+            Err(_) => "failed",
+            Ok(()) if self.shared.stop_requested() => "stopped by the user",
+            Ok(()) => "ended",
         };
         self.past.push(format!("\u{201c}{asked}\u{201d}: {ended}"));
         if self.past.len() > PAST_MAX {
@@ -2896,19 +2896,6 @@ fn open_target(target: &str) -> Result<()> {
 /// The conversation as plain text messages, for chat mode: no images, and
 /// tool calls/results folded into text so any server accepts it without a
 /// tool list.
-/// How a task ended, from its history: the summary it was done with, else its last words.
-fn ended_as(history: &[Message]) -> String {
-    let said = history.iter().rev().find_map(|m| match m {
-        Message::Assistant { calls, text } => calls
-            .iter()
-            .find(|c| c.name == "done")
-            .and_then(|c| c.args.get("summary").and_then(|s| s.as_str()).map(str::to_string))
-            .or_else(|| Some(text.trim().to_string()).filter(|t| !t.is_empty())),
-        _ => None,
-    });
-    said.map_or("ended with no summary".into(), |s| format!("done: {s}"))
-}
-
 fn plain_history(history: &[Message]) -> Vec<Message> {
     let mut out = Vec::new();
     for m in history {
