@@ -31,22 +31,30 @@ To enter numbers or text into an app (a calculator, a form), type them with type
 A `text` line is words on screen, not a control. \
 When the list does not show what you need, call look: the next turn then has a screenshot.\n";
 
+/// Said after the list when the window's content cannot be read as controls (`ax::unreadable`): one fixed line, so a
+/// kept model session changes as little as it can, and a small model does not take the app's frame for the screen.
+pub const UNREADABLE: &str = "The content of this window is not readable as controls: the list shows only the app around it.";
+
 /// The turn's text: the window, then one line per control.
 pub fn list(window: Option<&str>, elements: &[Element]) -> String {
     let mut out = format!("Front window: {}\nControls:\n", window.unwrap_or("unknown"));
     for (i, e) in elements.iter().take(MAX_LISTED).enumerate() {
         let mut e = e.clone();
+        let boxed = crate::ax::takes_text(&e.role);
+        // A control's state (`ax::stated`) is never cut: only its name is.
+        let keep = if crate::ax::actionable(&e.role) && !boxed { crate::ax::state_of(&e.label).0.len() } else { e.label.len() };
+        let state = e.label.split_off(keep);
         let n = e.label.chars().count();
         // What a text box holds is cut once, in `ax` (its end kept, where new text goes), not again here: a note of
         // 70 letters lost its "Total: 81 euro" line to this cut and a 35B said the task was already done (bench
         // 2026-12-19). A label already cut at its start keeps its end here too: cut at both ends, a note's last line
         // was never shown and a 35B made up a sum (bench 2026-12-19).
-        let boxed = crate::ax::takes_text(&e.role);
         if n > LABEL_MAX && !boxed && e.label.starts_with('…') {
             e.label = format!("…{}", e.label.chars().skip(n - LABEL_MAX).collect::<String>());
         } else if let Some((cut, _)) = e.label.char_indices().nth(LABEL_MAX).filter(|_| !boxed) {
             e.label = format!("{}…", &e.label[..cut]);
         }
+        e.label.push_str(&state);
         out.push_str(&format!("[{}] {}\n", i + 1, e.describe()));
     }
     out
@@ -152,7 +160,7 @@ pub fn changes(old: &[Element], new: &[Element], was: &Around, now: &Around, act
     let fresh: Vec<String> = fresh.iter().filter(|n| !now_is.iter().any(|(_, m)| std::ptr::eq(*m, **n))).map(|e| e.describe()).collect();
     let gone: Vec<String> = gone.iter().filter(|o| !now_is.iter().any(|(m, _)| std::ptr::eq(*m, **o))).map(|e| e.describe()).collect();
     if !delta && !other_window && now_is.len() + fresh.len() + gone.len() <= CHANGES_MAX {
-        said.extend(now_is.iter().map(|(o, n)| format!("{} is now \u{201c}{}\u{201d}", o.describe(), n.label)));
+        said.extend(now_is.iter().map(|(o, n)| now_is_line(o, n)));
         if !fresh.is_empty() {
             said.push(format!("new: {}", fresh.join(", ")));
         }
@@ -164,6 +172,25 @@ pub fn changes(old: &[Element], new: &[Element], was: &Around, now: &Around, act
         return Some(format!("{SINCE}{}", said.join("; ")));
     }
     (acted && !delta && had == has).then(|| "Nothing on screen changed since your last action.".to_string())
+}
+
+/// One control that changed in place. A control whose state changed (`ax::stated`) says the state: `checkbox “Gift
+/// wrap” is now on`, `option “Express” is no longer selected`; any other says its new label.
+fn now_is_line(o: &Element, n: &Element) -> String {
+    let (name, was) = crate::ax::state_of(&o.label);
+    let (new_name, is) = crate::ax::state_of(&n.label);
+    if !crate::ax::actionable(&o.role) || crate::ax::takes_text(&o.role) || name != new_name {
+        return format!("{} is now \u{201c}{}\u{201d}", o.describe(), n.label);
+    }
+    let named = Element { label: name.to_string(), ..o.clone() }.describe();
+    if is.is_empty() { format!("{named} is no longer {was}") } else { format!("{named} is now {is}") }
+}
+
+/// Whether `target` names control `e`: its whole label, or its name without the state (`Gift wrap` for `Gift wrap:
+/// on`).
+fn names(e: &Element, target: &str) -> bool {
+    e.label.eq_ignore_ascii_case(target)
+        || (crate::ax::actionable(&e.role) && !crate::ax::takes_text(&e.role) && crate::ax::state_of(&e.label).0.eq_ignore_ascii_case(target))
 }
 
 /// The end of a field's text for a result line: new text goes there. Line breaks stay visible as ⏎.
@@ -248,7 +275,7 @@ pub fn by_id(
 ) -> Option<Result<ToolCall, String>> {
     let target = call.args.get("target").and_then(Value::as_str).map(label_of);
     let hits: Vec<&Element> =
-        target.map(|t| elements.iter().take(MAX_LISTED).filter(|x| x.label.eq_ignore_ascii_case(t)).collect()).unwrap_or_default();
+        target.map(|t| elements.iter().take(MAX_LISTED).filter(|x| names(x, t)).collect()).unwrap_or_default();
     // One control by that name, or one listed twice at one spot (Finder lists a file's row and the name field in it).
     let named = hits.first().copied().filter(|f| hits.iter().all(|h| h.contains(f.center()) || f.contains(h.center())));
     // A bare number as the only target is a listed id when no control has that label (a 35B wrote {"target": "3"} for [3]).
@@ -291,6 +318,12 @@ pub fn by_id(
     };
     if e.role == "AXStaticText" && !presses(e) {
         return Some(Err(plain_text(e, elements)));
+    }
+    if crate::ax::disabled(&e.label) {
+        return Some(Err(format!(
+            "not clicked: {} is disabled, so a click on it does nothing. Do first what enables it (fill in or choose what it needs), or use another control.",
+            e.describe()
+        )));
     }
     let e = reachable(e, elements, on_top);
     let (cx, cy) = e.center();
@@ -432,6 +465,34 @@ mod tests {
         assert!(click.parameters["properties"]["id"].is_object() && click.parameters["properties"]["x"].is_object());
         assert!(s.iter().any(|s| s.name == "look"));
         assert!(!s.iter().any(|s| s.name == "annotate" || s.name == "blender_script"));
+    }
+
+    #[test]
+    fn a_state_change_is_said_by_its_state() {
+        let a = Around::default();
+        let said = |old: &str, new: &str, role: &str| changes(&[el(role, old, 0.0)], &[el(role, new, 0.0)], &a, &a, true, false).unwrap();
+        assert_eq!(said("Gift wrap: off", "Gift wrap: on", "AXCheckBox"), "Since your last action: checkbox \u{201c}Gift wrap\u{201d} is now on");
+        assert_eq!(said("Express: selected", "Express", "AXRadioButton"), "Since your last action: option \u{201c}Express\u{201d} is no longer selected");
+        assert_eq!(said("Pay (disabled)", "Pay", "AXButton"), "Since your last action: button \u{201c}Pay\u{201d} is no longer disabled");
+        assert_eq!(said("Size: Small", "Size: Medium", "AXPopUpButton"), "Since your last action: menu button \u{201c}Size\u{201d} is now Medium");
+        // A text keeps its whole new label.
+        assert_eq!(said("Total: 81 euro", "Total: 90 euro", "AXStaticText"), "Since your last action: text \u{201c}Total: 81 euro\u{201d} is now \u{201c}Total: 90 euro\u{201d}");
+    }
+
+    #[test]
+    fn a_long_name_is_cut_but_its_state_stays() {
+        let name = "I agree to the terms of sale and to the privacy rules of this store";
+        let l = list(None, &[el("AXCheckBox", &format!("{name}: on"), 0.0)]);
+        assert!(l.ends_with("\u{2026}: on\u{201d}\n"), "{l}");
+    }
+
+    #[test]
+    fn a_disabled_control_is_not_clicked_and_a_name_without_its_state_finds_it() {
+        let els = [el("AXButton", "Pay (disabled)", 0.0), el("AXCheckBox", "Gift wrap: off", 50.0)];
+        let refused = pick(&call(json!({"id": 1, "target": "Pay"})), &els).unwrap().unwrap_err();
+        assert!(refused.starts_with("not clicked: button \u{201c}Pay (disabled)\u{201d} is disabled"), "{refused}");
+        let ok = pick(&call(json!({"target": "Gift wrap"})), &els).unwrap().unwrap();
+        assert_eq!(ok.args["target"], "Gift wrap: off");
     }
 
     #[test]

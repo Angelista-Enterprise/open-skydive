@@ -18,7 +18,7 @@ impl Hands for Eyes<'_> {
         if let Some(t) = self.0.last_input_at {
             self.0.feed.wait_settled(t, ANSWER_SETTLE);
         }
-        Seen { list: self.0.read_list(), around: crate::textmode::Around::read(ax::screen_key(None)) }
+        Seen { list: self.0.read_list().0, around: crate::textmode::Around::read(ax::screen_key(None)) }
     }
 
     /// Only a control pressed through Accessibility that is still on top (never a covered one).
@@ -68,11 +68,12 @@ impl Agent {
     }
 
     /// The controls text mode lists: the front window's, on the main display (a control off it, on another display
-    /// or scrolled away, cannot be clicked: live, 2026-12-19, a click at y -112), the acting ones first.
-    pub(super) fn read_list(&self) -> Vec<ax::Element> {
+    /// or scrolled away, cannot be clicked: live, 2026-12-19, a click at y -112), the acting ones first; and whether
+    /// the window's content is not readable as controls (a page whose tree was not built: said, not hidden).
+    pub(super) fn read_list(&self) -> (Vec<ax::Element>, bool) {
         let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
-        let mut listed = ax::named_on_screen(None);
+        let (mut listed, unreadable) = ax::window_list();
         listed.retain(|e| ax::on_display(e, (w as f64, h as f64)));
-        crate::textmode::lean(listed)
+        (crate::textmode::lean(listed), unreadable)
     }
 }
