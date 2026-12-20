@@ -228,8 +228,28 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             }
             handle(shared, agent, &json!({"op": "status"}))
         }
+        "probe_look" | "probe_act" => probe(shared, agent, req),
         _ => json!({"error": format!("unknown op {op:?}")}),
     }
+}
+
+/// The longest a probe waits for the agent (a reviewed action counts down first).
+const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A test request run by the agent itself (`agent/probe.rs`), only with `[behavior] probe` on and no task running.
+fn probe(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
+    if !shared.config.read().behavior.probe {
+        return json!({"error": "probe ops are off: set probe = true under [behavior] in the config"});
+    }
+    // A task handed over but not picked up yet is behind this request in the agent's queue, so only a running one counts.
+    if let Some(why) = busy(shared, None) {
+        return json!({"error": why});
+    }
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    if agent.send(AgentCmd::Probe(req.clone(), tx)).is_err() {
+        return json!({"error": "the agent is not running"});
+    }
+    rx.recv_timeout(PROBE_WAIT).unwrap_or_else(|_| json!({"error": "the agent did not answer the probe in time"}))
 }
 
 /// An MCP tool call as a bridge request.
@@ -345,6 +365,32 @@ mod tests {
         // Stop always goes through.
         shared.live.store(true, SeqCst);
         assert_eq!(handle(&shared, &tx, &json!({"op": "stop"}))["ok"], true);
+    }
+
+    #[test]
+    fn probe_ops_need_the_probe_setting_and_go_to_the_agent() {
+        let mut cfg = crate::config::Config::default();
+        cfg.behavior.allow_other_apps = true;
+        let shared = crate::shared::Shared::new(cfg);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let look = json!({"op": "probe_look"});
+        let r = handle(&shared, &tx, &look);
+        assert!(r["error"].as_str().unwrap().contains("probe = true"), "{r}");
+        assert!(rx.try_recv().is_err(), "nothing reaches the agent with probe off");
+
+        shared.config.write().behavior.probe = true;
+        // A fake agent answers the one request it gets.
+        let fake = std::thread::spawn(move || match rx.recv() {
+            Ok(AgentCmd::Probe(req, answer)) => answer.send(json!({"ok": true, "op": req["op"]})).is_ok(),
+            _ => false,
+        });
+        let r = handle(&shared, &tx, &look);
+        assert_eq!(r, json!({"ok": true, "op": "probe_look"}));
+        assert!(fake.join().unwrap());
+
+        shared.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = handle(&shared, &tx, &json!({"op": "probe_act", "tool": "click", "args": {"id": 1}}));
+        assert!(r["error"].as_str().unwrap().contains("already doing a task"), "{r}");
     }
 
     #[test]

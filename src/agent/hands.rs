@@ -50,6 +50,22 @@ impl Agent {
         Some((r, if stop { After::Interrupt } else { After::Continue }))
     }
 
+    /// One tool call as a model's runs: the loop guard, the reflexes, the hands, then its answer. The turn loop and
+    /// the probe (`agent/probe.rs`) both run a call through here, so the probe gets what a model gets.
+    pub(super) fn act(&mut self, c: &ToolCall, chat_mode: bool) -> (String, After) {
+        let (result, a) = if let Some(r) = self.loop_refusal(c) {
+            r
+        } else if let Some((r, end)) = crate::sentinel::before(&mut self.reflexes, &self.shared, &self.rx, c, &self.listed) {
+            (r, if end { After::Finish } else { After::Interrupt })
+        } else if chat_mode {
+            self.execute_extension(c).unwrap_or_else(|| (format!("error: {} is not available in chat mode", c.name), After::Continue))
+        } else {
+            self.execute(c)
+        };
+        // One answer for every acting call, run or refused, on a list turn.
+        (self.answered(c, result), a)
+    }
+
     /// After an acting call ran or was refused: its answer, with one of the three outcome lines.
     pub(super) fn answered(&mut self, call: &ToolCall, raw: String) -> String {
         if !self.answering(call) || answer::answered(&raw) {

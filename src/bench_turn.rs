@@ -75,7 +75,7 @@ fn run(path: &str, rounds: usize, task: &str, text: bool) -> Result<()> {
     if text {
         variants.clear();
     }
-    let elements = crate::ax::named_on_screen(None);
+    let elements = crate::textmode::lean(crate::ax::window_list().0);
     let mut skipped = None;
     if elements.is_empty() {
         skipped = Some("E skipped: no Accessibility elements for the front window (needs the permission, and a window; always empty off macOS)");

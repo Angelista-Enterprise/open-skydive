@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 mod hands;
 mod live;
+mod probe;
 mod stream;
 #[cfg(target_os = "linux")]
 mod linux_apps;
@@ -49,6 +50,8 @@ pub enum AgentCmd {
     /// Start (true) or end (false) a live session with a realtime model:
     /// screen video and microphone audio stream straight to the model.
     Live(bool),
+    /// `[behavior] probe`: a bridge test request (`probe_look`, `probe_act`), answered on the sender.
+    Probe(serde_json::Value, Sender<serde_json::Value>),
 }
 
 /// How a click result says it was a press through Accessibility.
@@ -262,6 +265,20 @@ fn ran_keys(executed: &[(ToolCall, String)]) -> (Vec<String>, bool) {
         })
         .collect();
     (keys, ran)
+}
+
+/// A tool result that says the call was not run (refused by a check or an error).
+fn refusal(text: &str) -> bool {
+    text.starts_with("not ") || text.starts_with("error")
+}
+
+/// Whether a turn's calls clicked something that should show a change: only a click (a field is listed by its name,
+/// not what it holds, so after typing or a key "nothing changed" would be false and the model would type it again),
+/// not one refused, and not into a text box (that only sets the caret: "nothing changed" there made a 35B click it
+/// five times, bench 2026-12-19).
+fn clicked(calls: &[ToolCall], refused: &[&str], listed: &[ax::Element]) -> bool {
+    calls.iter().any(|c| c.name == "click" && !refused.contains(&c.id.as_str()) && !crate::textmode::on_text_box(c, listed))
+        && calls.iter().all(|c| c.name != "type_text" && c.name != "key")
 }
 
 fn hash_of(parts: impl Iterator<Item = String>) -> u64 {
@@ -494,6 +511,9 @@ impl Agent {
                 AgentCmd::NewSession => self.reset(),
                 AgentCmd::OpenSession(path) => self.open_session(&path),
                 AgentCmd::Stop => self.shared.stop.store(false, Ordering::SeqCst),
+                AgentCmd::Probe(req, answer) => {
+                    let _ = answer.send(self.probe(&req));
+                }
                 other => log::info!("agent: {other:?} came with nothing to act on, no effect"),
             }
             if from_app {
@@ -973,24 +993,13 @@ impl Agent {
                     .iter()
                     .rev()
                     .map_while(|m| match m {
-                        Message::ToolResult { call_id, text, .. } => {
-                            let text = crate::answer::detail(text);
-                            Some((call_id.as_str(), text.starts_with("not ") || text.starts_with("error")))
-                        }
+                        Message::ToolResult { call_id, text, .. } => Some((call_id.as_str(), refusal(crate::answer::detail(text)))),
                         _ => None,
                     })
                     .filter_map(|(id, no)| no.then_some(id))
                     .collect();
                 let acted = self.history.iter().rev().find_map(|m| match m {
-                    // Only a click: a field is listed by its name, not what it holds, so after typing or a key
-                    // "nothing changed" would be false and the model would type it again. A click into a text box
-                    // only sets the caret: "nothing changed" there made a 35B click it five times (bench 2026-12-19).
-                    Message::Assistant { calls, .. } => {
-                        Some(
-                            calls.iter().any(|c| c.name == "click" && !refused.contains(&c.id.as_str()) && !crate::textmode::on_text_box(c, &self.listed))
-                                && calls.iter().all(|c| c.name != "type_text" && c.name != "key"),
-                        )
-                    }
+                    Message::Assistant { calls, .. } => Some(clicked(calls, &refused, &self.listed)),
                     _ => None,
                 });
                 // Each acting call was answered with what it changed (`agent/hands.rs`): no second change line.
@@ -1309,20 +1318,11 @@ impl Agent {
                         let unseen = matches!(c.name.as_str(), "open_app" | "open_url" | "quit_app" | "done")
                             && executed.iter().any(|(p, _)| acts(&p.name));
                         let (result, a) = if unseen {
-                            ("not run: you have not seen what your last action did. The next turn shows the screen: check the result there, then go on.".to_string(), After::Continue)
-                        } else if let Some(r) = self.loop_refusal(&c) {
-                            r
-                        } else if let Some((r, end)) = crate::sentinel::before(&mut self.reflexes, &self.shared, &self.rx, &c, &self.listed) {
-                            (r, if end { After::Finish } else { After::Interrupt })
-                        } else if chat_mode {
-                            self.execute_extension(&c).unwrap_or_else(|| {
-                                (format!("error: {} is not available in chat mode", c.name), After::Continue)
-                            })
+                            let r = "not run: you have not seen what your last action did. The next turn shows the screen: check the result there, then go on.";
+                            (self.answered(&c, r.to_string()), After::Continue)
                         } else {
-                            self.execute(&c)
+                            self.act(&c, chat_mode)
                         };
-                        // One answer for every acting call, run or refused, on a list turn.
-                        let result = self.answered(&c, result);
                         rec.0.ms_act += acted.elapsed().as_millis() as u64;
                         rec.0.tool_calls.push(c.name.clone());
                         executed.push((c, result));
@@ -2777,7 +2777,7 @@ impl Agent {
                 AgentCmd::Resume => self.shared.takeover.store(false, Ordering::SeqCst),
                 AgentCmd::ApproveReview | AgentCmd::CancelReview | AgentCmd::Live(_) => {}
                 // Another app's task never joins the user's (the bridge refuses while one runs; this covers a race).
-                other @ AgentCmd::FromApp(_) => self.defer(other),
+                other @ (AgentCmd::FromApp(_) | AgentCmd::Probe(..)) => self.defer(other),
             }
         }
     }

@@ -399,6 +399,9 @@ pub struct BehaviorConfig {
     /// hands until they are quiet, an action chosen on a screen that changed since is not run, and a dialog in
     /// front is named first in the turn (`sentinel.rs`). Off by default.
     pub reflexes: bool,
+    /// Test hooks on the bridge (`probe_look`, `probe_act`): the list a model would get and one tool call run as a
+    /// model's, with no model. For a bench machine; off by default, so a normal install does not offer them.
+    pub probe: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -420,6 +423,7 @@ impl Default for BehaviorConfig {
             live_session: false,
             record_slices: true,
             reflexes: false,
+            probe: false,
         }
     }
 }
