@@ -947,7 +947,7 @@ impl Agent {
                 }));
             }
             parts.extend(self.reflexes.look(cfg.behavior.reflexes).into_iter().map(Part::Text));
-            if let Some(mut listed) = self.text_turn(cfg) {
+            if let Some((mut listed, unreadable)) = self.text_turn(cfg) {
                 // Text mode, before the eyes too: a text-only small model reads the list. It goes with the newest
                 // message only, like frames.
                 // Mid-task: what the last action changed, said outright (the list alone was not read closely).
@@ -993,6 +993,9 @@ impl Agent {
                 } else {
                     parts.push(Part::Text("The screen now, as a list of controls:".into()));
                     self.frames.push(Part::Text(crate::textmode::list(window.as_deref(), &listed)));
+                }
+                if unreadable {
+                    self.frames.push(Part::Text(crate::textmode::UNREADABLE.into()));
                 }
                 self.listed = listed;
                 self.listed_in = window;
@@ -1375,7 +1378,7 @@ impl Agent {
 
     /// Text mode's list for this turn: the front window's controls, unless the model asked to look or none are
     /// listed (then the turn has a picture).
-    fn text_turn(&mut self, cfg: &Config) -> Option<Vec<ax::Element>> {
+    fn text_turn(&mut self, cfg: &Config) -> Option<(Vec<ax::Element>, bool)> {
         // A text-only brain with no eyes cannot use a picture: it keeps the list even when it asked to look.
         let blind = !cfg.active_model().vision && cfg.eyes.is_none();
         let look = std::mem::take(&mut self.want_look);
@@ -1385,9 +1388,10 @@ impl Agent {
         // Only what is on the main display: a control off it (another display, scrolled away) cannot be clicked
         // (live, 2026-12-19: a click at y -112).
         let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
-        let mut listed = ax::named_on_screen(None);
+        // The window's content may not be readable as controls (a page whose tree was not built): said, not hidden.
+        let (mut listed, unreadable) = ax::window_list();
         listed.retain(|e| ax::on_display(e, (w as f64, h as f64)));
-        Some(crate::textmode::lean(listed)).filter(|l| !l.is_empty())
+        Some((crate::textmode::lean(listed), unreadable)).filter(|(l, _)| !l.is_empty())
     }
 
     fn system_prompt(&mut self, cfg: &Config, m: &ModelConfig, text_only: bool) -> String {

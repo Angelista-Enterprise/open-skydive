@@ -123,14 +123,70 @@ pub fn pressable(role: &str) -> bool {
     PRESSABLE.contains(&role)
 }
 
-/// A pop-up button's label: its name and the option it shows (`Size: Medium`), so the list says what is chosen and
-/// a choice shows as a change. Named only by its name, a Chrome `<select>` looked the same before and after a 35B
-/// picked an option (bench 2026-12-21). An unnamed one (most AppKit pop-ups) is its value alone, as before.
-pub fn popup_label(name: &str, value: Option<&str>) -> String {
-    match value.map(str::trim).filter(|v| !v.is_empty() && *v != name) {
+/// Said after a disabled control's label (and its state).
+const DISABLED: &str = " (disabled)";
+/// A state longer than this is part of a name with a colon in it (`Note: read this first`), not a state.
+const STATE_MAX: usize = 30;
+
+/// A control's label with its state, the one place a state goes into a label (`state_of` reads it back): `Size:
+/// Medium` (a pop-up's chosen option), `Gift wrap: on`, `Express: selected`, `Pay (disabled)`, `Gift wrap: on
+/// (disabled)`. Named only by its name, a Chrome `<select>` looked the same before and after a 35B picked an option
+/// (bench 2026-12-21), and a checkbox looked the same on and off, so a 4-step task took 69 (2026-12-21). An unnamed
+/// control stays unnamed; an unnamed pop-up (most AppKit ones) is its value alone, as before.
+pub fn stated(name: &str, state: Option<&str>, enabled: bool) -> String {
+    if name.is_empty() {
+        return String::new();
+    }
+    let mut s = match state.map(str::trim).filter(|v| !v.is_empty() && *v != name) {
         Some(v) => format!("{name}: {v}"),
         None => name.to_string(),
+    };
+    if !enabled {
+        s.push_str(DISABLED);
     }
+    s
+}
+
+/// The name and the state of a label `stated` made: (`Gift wrap`, `on`), (`Pay`, `disabled`), (`Gift wrap`, `on,
+/// disabled`); the state is empty when it has none. The name is the label's start.
+pub fn state_of(label: &str) -> (&str, String) {
+    let (rest, off) = label.strip_suffix(DISABLED).map_or((label, false), |r| (r, true));
+    let (name, st) = rest.rsplit_once(": ").filter(|(_, s)| s.chars().count() <= STATE_MAX).unwrap_or((rest, ""));
+    let st = match (st, off) {
+        (s, false) => s.to_string(),
+        ("", true) => "disabled".into(),
+        (s, true) => format!("{s}, disabled"),
+    };
+    (name, st)
+}
+
+/// Whether a listed label says its control is disabled.
+pub fn disabled(label: &str) -> bool {
+    label.ends_with(DISABLED)
+}
+
+/// A control's state in the list's fixed words, from the attributes its role has (`num` reads one as a number, a
+/// boolean as 0 or 1): a checkbox or switch `on`, `off` or `mixed`; a radio button (an option, an AppKit tab)
+/// `selected`; a tab, row or cell `selected`; a disclosure triangle, or a button, link or row that opens something,
+/// `expanded` or `collapsed`. None when it has none. Only the attributes the role needs are read: each is a call into
+/// the app.
+pub fn state_words(role: &str, num: impl Fn(&str) -> Option<i64>) -> Option<String> {
+    let mut w = Vec::new();
+    match role {
+        "AXCheckBox" | "AXSwitch" | "AXToggle" => w.extend(num("AXValue").map(|v| match v {
+            0 => "off",
+            1 => "on",
+            _ => "mixed",
+        })),
+        "AXRadioButton" => w.extend(num("AXValue").filter(|v| *v == 1).map(|_| "selected")),
+        "AXDisclosureTriangle" => w.extend(num("AXValue").map(|v| if v == 0 { "collapsed" } else { "expanded" })),
+        "AXTab" | "AXRow" | "AXCell" => w.extend(num("AXSelected").filter(|v| *v != 0).map(|_| "selected")),
+        _ => {}
+    }
+    if matches!(role, "AXButton" | "AXMenuButton" | "AXLink" | "AXRow") {
+        w.extend(num("AXExpanded").map(|v| if v == 0 { "collapsed" } else { "expanded" }));
+    }
+    (!w.is_empty()).then(|| w.join(", "))
 }
 
 /// Whether two frames are the same element's (a point or two apart).
@@ -492,11 +548,60 @@ pub fn typed(focused: Option<(Element, Option<String>, bool)>, text: &str) -> Ty
     }
 }
 
+/// The attributes that make an app build its full Accessibility tree. Chromium and Electron build a page's tree only
+/// when an assistive app asks: a fresh Chrome listed its toolbar and tabs and not one control of the page, and a 35B
+/// wandered 150 steps (2026-12-21). The manual one first: the enhanced one can change window animation in some apps,
+/// so it is asked only when a page still reads empty after the first ask.
+pub const ASK_MANUAL: &str = "AXManualAccessibility";
+pub const ASK_ENHANCED: &str = "AXEnhancedUserInterface";
+
+/// What osd asked each app (by process id) for its full tree, so each ask is made once.
+#[derive(Default)]
+pub struct Asked(std::collections::BTreeMap<i32, u8>);
+
+impl Asked {
+    /// The attribute to set on app `pid` now, if any: the manual one the first time, the enhanced one once when its
+    /// content is `still_empty` after that.
+    pub fn next(&mut self, pid: i32, still_empty: bool) -> Option<&'static str> {
+        let stage = self.0.entry(pid).or_default();
+        let ask = match (*stage, still_empty) {
+            (0, _) => ASK_MANUAL,
+            (1, true) => ASK_ENHANCED,
+            _ => return None,
+        };
+        *stage += 1;
+        Some(ask)
+    }
+}
+
+/// A content region smaller than this (points, each side) is a widget, not the window's content.
+const MIN_CONTENT: f64 = 100.0;
+
+/// A content region of a window: its frame, and whether it has children.
+pub type Area = ((f64, f64, f64, f64), bool);
+
+/// Whether a window's content cannot be read as controls: one of its content regions (an outermost web area: frame,
+/// has children) of real size has no children, or holds none of the listed controls and texts. Then the list is only
+/// the app around the content, and a model must not take it for the whole screen.
+pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
+    areas.iter().any(|&(f, kids)| {
+        let holds = |e: &Element| {
+            let (x, y) = e.center();
+            x >= f.0 && x <= f.0 + f.2 && y >= f.1 && y <= f.1 + f.3
+        };
+        f.2 >= MIN_CONTENT && f.3 >= MIN_CONTENT && (!kids || !listed.iter().any(holds))
+    })
+}
+
 #[cfg(target_os = "macos")]
 pub use mac::{
     board_labels, can_press, controls_near, element_at, focused, full_screen, labelled_near, named_on_screen, on_top, press,
-    screen_key, trusted, web_area,
+    screen_key, trusted, web_area, window_list,
 };
+#[cfg(not(target_os = "macos"))]
+pub fn window_list() -> (Vec<Element>, bool) {
+    (Vec::new(), false)
+}
 #[cfg(target_os = "macos")]
 pub use mac::front_modal;
 #[cfg(not(target_os = "macos"))]
@@ -695,6 +800,9 @@ mod mac {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFBooleanTrue: CFTypeRef;
+        static kCFBooleanFalse: CFTypeRef;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFNumberGetValue(n: CFTypeRef, kind: isize, out: *mut c_void) -> bool;
         fn CFRelease(r: CFTypeRef);
         fn CFRetain(r: CFTypeRef) -> CFTypeRef;
         fn CFGetTypeID(r: CFTypeRef) -> usize;
@@ -775,7 +883,42 @@ mod mac {
         ok.then_some((p.x, p.y, s.w, s.h))
     }
 
+    /// A number or boolean attribute as a number (a boolean is 0 or 1).
+    fn int_of(r: CFTypeRef) -> Option<i64> {
+        // SAFETY: reads CoreFoundation constants and the type of a live reference; CFBoolean values are singletons.
+        if r == unsafe { kCFBooleanTrue } {
+            return Some(1);
+        }
+        if r == unsafe { kCFBooleanFalse } {
+            return Some(0);
+        }
+        if r.is_null() || unsafe { CFGetTypeID(r) != CFNumberGetTypeID() } {
+            return None;
+        }
+        let mut n: i64 = 0;
+        // SAFETY: `r` is a CFNumber; kind 4 (kCFNumberSInt64Type) writes one i64 to `n`.
+        unsafe { CFNumberGetValue(r, 4, &mut n as *mut i64 as *mut c_void) }.then_some(n)
+    }
+
+    /// What a control is called, with its state (`super::stated`): the list shows whether a checkbox is on, which
+    /// option is chosen, and that a control is disabled.
     fn label(e: CFTypeRef, role: &str) -> String {
+        let name = name(e, role);
+        if name.is_empty() || !actionable(role) {
+            return name;
+        }
+        let num = |n: &str| attr(e, n).and_then(|v| int_of(v.0));
+        let state = if role == "AXPopUpButton" {
+            attr_string(e, "AXValue")
+        } else if super::takes_text(role) {
+            None
+        } else {
+            super::state_words(role, num)
+        };
+        super::stated(&name, state.as_deref(), num("AXEnabled") != Some(0))
+    }
+
+    fn name(e: CFTypeRef, role: &str) -> String {
         // A field's value is what was typed, not its name.
         let value = if matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField") {
             "AXPlaceholderValue"
@@ -787,7 +930,6 @@ mod mac {
         let order = if role == "AXStaticText" { [value, "AXTitle", "AXDescription", "AXHelp"] } else { ["AXTitle", "AXDescription", value, "AXHelp"] };
         for n in order {
             if let Some(s) = attr_string(e, n) {
-                let s = if role == "AXPopUpButton" && matches!(n, "AXTitle" | "AXDescription") { super::popup_label(&s, attr_string(e, value).as_deref()) } else { s };
                 return crate::tools::ellipsize(&s, 80);
             }
         }
@@ -836,21 +978,88 @@ mod mac {
         Some(Element { label: label(e, &role), role, frame })
     }
 
-    /// Chromium browsers (Chrome, Brave, Arc, Comet, Edge) build the tree
-    /// of a web page only when an assistive app asks for it. Returns
-    /// whether this is the first time we asked this app.
-    fn wake(pid: i32) -> bool {
-        use std::collections::HashSet;
-        use std::sync::Mutex;
-        static WOKEN: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
-        let mut w = WOKEN.lock().unwrap_or_else(|e| e.into_inner());
-        if !w.get_or_insert_with(HashSet::new).insert(pid) {
-            return false;
-        }
+    /// Asks app `pid` for its full tree when `Asked` says so (`super::ASK_MANUAL`). True when it asked now.
+    fn ask(pid: i32, still_empty: bool) -> bool {
+        static ASKED: std::sync::Mutex<super::Asked> = std::sync::Mutex::new(super::Asked(std::collections::BTreeMap::new()));
+        let Some(name) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).next(pid, still_empty) else { return false };
         let app = Owned(unsafe { AXUIElementCreateApplication(pid) });
-        let key = cfstr("AXManualAccessibility");
+        let key = cfstr(name);
+        // SAFETY: `app` and `key` are live owned references; kCFBooleanTrue is a CoreFoundation constant. An app that
+        // does not know the attribute returns an error, which changes nothing.
         unsafe { AXUIElementSetAttributeValue(app.0, key.0, kCFBooleanTrue) };
         true
+    }
+
+    /// The first ask of an app (Chromium browsers and Electron apps build a page's tree only when asked). True when
+    /// it asked now.
+    fn wake(pid: i32) -> bool {
+        ask(pid, false)
+    }
+
+    /// How long a page's tree may take to appear after an ask: read again every `REREAD` until then.
+    const TREE_WAIT: Duration = Duration::from_millis(800);
+    const REREAD: Duration = Duration::from_millis(100);
+
+    /// Text mode's list: the front window's labelled controls and texts, and whether its content is unreadable as
+    /// controls (`super::unreadable`). Right after an ask the window is read again for a short while until it reads;
+    /// content still empty after the first ask gets the enhanced ask once, and the same short wait.
+    pub fn window_list() -> (Vec<Element>, bool) {
+        let pid = focused_app().map(|a| {
+            let mut pid = 0;
+            // SAFETY: `a` is a live owned AXUIElement; `pid` outlives the call.
+            unsafe { AXUIElementGetPid(a.0, &mut pid) };
+            pid
+        });
+        let pid = pid.filter(|p| *p > 0);
+        let mut got = if pid.is_some_and(wake) {
+            std::thread::sleep(Duration::from_millis(150));
+            reread(read_window())
+        } else {
+            read_window()
+        };
+        if got.1 && pid.is_some_and(|p| ask(p, true)) {
+            got = reread(read_window());
+        }
+        got
+    }
+
+    fn read_window() -> (Vec<Element>, bool) {
+        let win = front_window();
+        let areas = win.as_ref().map(content_areas).unwrap_or_default();
+        let listed = scan(win, 300, |_| true);
+        let unreadable = super::unreadable(&areas, &listed);
+        (listed, unreadable)
+    }
+
+    /// Reads again while the content is unreadable, at most `TREE_WAIT`.
+    fn reread(mut got: (Vec<Element>, bool)) -> (Vec<Element>, bool) {
+        let end = Instant::now() + TREE_WAIT;
+        while got.1 && Instant::now() < end {
+            std::thread::sleep(REREAD);
+            got = read_window();
+        }
+        got
+    }
+
+    /// The window's content regions: each outermost AXWebArea (not the frames inside a page), its frame and whether
+    /// it has children. Breadth first, bounded like `web_area`.
+    fn content_areas(win: &Owned) -> Vec<super::Area> {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut queue = std::collections::VecDeque::from([retained(win.0)]);
+        let (mut out, mut seen) = (Vec::new(), 0);
+        while let Some(e) = queue.pop_front() {
+            seen += 1;
+            if seen > 1500 || Instant::now() > deadline {
+                break;
+            }
+            let kids = children(e.0);
+            if attr_string(e.0, "AXRole").as_deref() == Some("AXWebArea") {
+                out.extend(frame(e.0).map(|f| (f, !kids.is_empty())));
+                continue;
+            }
+            queue.extend(kids);
+        }
+        out
     }
 
     pub fn trusted() -> bool {
@@ -1321,14 +1530,85 @@ mod tests {
             assert!(!pressable(r), "{r}");
         }
         assert!(same_frame((10.0, 10.0, 80.0, 24.0), (11.0, 9.0, 80.0, 25.0)));
-        assert_eq!(popup_label("Size", Some("Medium")), "Size: Medium");
-        assert_eq!(popup_label("Size", Some(" ")), "Size");
-        assert_eq!(popup_label("Medium", Some("Medium")), "Medium");
+        assert_eq!(stated("Size", Some("Medium"), true), "Size: Medium");
+        assert_eq!(stated("Size", Some(" "), true), "Size");
+        assert_eq!(stated("Medium", Some("Medium"), true), "Medium");
         assert!(!same_frame((10.0, 10.0, 80.0, 24.0), (10.0, 40.0, 80.0, 24.0)));
     }
 
     fn el(role: &str, label: &str, x: f64, y: f64, w: f64, h: f64) -> Element {
         Element { role: role.into(), label: label.into(), frame: (x, y, w, h) }
+    }
+
+    /// Chrome before its page tree is built: toolbar and tabs only, the page an empty web area (2026-12-21).
+    fn chrome_frame() -> Vec<Element> {
+        vec![el("AXButton", "Back", 10.0, 40.0, 30.0, 30.0), el("AXTextField", "Address and search bar", 100.0, 40.0, 900.0, 30.0), el("AXRadioButton", "New Tab", 20.0, 5.0, 200.0, 30.0)]
+    }
+    const PAGE: (f64, f64, f64, f64) = (0.0, 80.0, 1440.0, 800.0);
+
+    /// A fake control's attributes, as `state_words` reads them.
+    fn attrs<'a>(a: &'a [(&'a str, i64)]) -> impl Fn(&str) -> Option<i64> + 'a {
+        move |n| a.iter().find(|(k, _)| *k == n).map(|(_, v)| *v)
+    }
+
+    #[test]
+    fn each_state_has_its_fixed_words() {
+        let s = |role, a: &[(&str, i64)]| state_words(role, attrs(a));
+        assert_eq!(s("AXCheckBox", &[("AXValue", 1)]).as_deref(), Some("on"));
+        assert_eq!(s("AXCheckBox", &[("AXValue", 0)]).as_deref(), Some("off"));
+        assert_eq!(s("AXCheckBox", &[("AXValue", 2)]).as_deref(), Some("mixed"));
+        assert_eq!(s("AXSwitch", &[("AXValue", 1)]).as_deref(), Some("on"));
+        assert_eq!(s("AXRadioButton", &[("AXValue", 1)]).as_deref(), Some("selected"));
+        assert_eq!(s("AXRadioButton", &[("AXValue", 0)]), None);
+        assert_eq!(s("AXTab", &[("AXSelected", 1)]).as_deref(), Some("selected"));
+        assert_eq!(s("AXRow", &[("AXSelected", 1), ("AXExpanded", 0)]).as_deref(), Some("selected, collapsed"));
+        assert_eq!(s("AXDisclosureTriangle", &[("AXValue", 1)]).as_deref(), Some("expanded"));
+        assert_eq!(s("AXButton", &[("AXExpanded", 1)]).as_deref(), Some("expanded"));
+        // A plain button, and an attribute its role does not use (a button's AXValue), say nothing.
+        assert_eq!(s("AXButton", &[("AXValue", 1)]), None);
+    }
+
+    #[test]
+    fn a_state_goes_into_the_label_and_back_out() {
+        assert_eq!(stated("Gift wrap", Some("on"), true), "Gift wrap: on");
+        assert_eq!(stated("Pay", None, false), "Pay (disabled)");
+        assert_eq!(stated("Gift wrap", Some("on"), false), "Gift wrap: on (disabled)");
+        assert_eq!(stated("", Some("on"), true), "");
+        assert_eq!(state_of("Gift wrap: on"), ("Gift wrap", "on".into()));
+        assert_eq!(state_of("Pay (disabled)"), ("Pay", "disabled".into()));
+        assert_eq!(state_of("Gift wrap: on (disabled)"), ("Gift wrap", "on, disabled".into()));
+        assert_eq!(state_of("Compose"), ("Compose", String::new()));
+        // A long tail after a colon is part of the name.
+        let long = "Note: this offer ends when the last of the boxes is sold";
+        assert_eq!(state_of(long), (long, String::new()));
+        assert!(disabled("Pay (disabled)") && !disabled("Pay"));
+    }
+
+    #[test]
+    fn an_empty_page_is_said_unreadable() {
+        assert!(unreadable(&[(PAGE, false)], &chrome_frame()));
+        // A page with children but none listed in it (built, nothing named) reads no better.
+        assert!(unreadable(&[(PAGE, true)], &chrome_frame()));
+    }
+
+    #[test]
+    fn a_read_page_or_a_plain_window_is_not() {
+        let mut full = chrome_frame();
+        full.push(el("AXLink", "Sign in", 600.0, 300.0, 80.0, 20.0));
+        assert!(!unreadable(&[(PAGE, true)], &full));
+        // A native app (no web area) and a tiny web widget say nothing.
+        assert!(!unreadable(&[], &chrome_frame()));
+        assert!(!unreadable(&[((500.0, 500.0, 40.0, 20.0), false)], &chrome_frame()));
+    }
+
+    #[test]
+    fn each_app_is_asked_once_and_the_enhanced_ask_only_for_an_empty_page() {
+        let mut asked = Asked::default();
+        assert_eq!(asked.next(7, false), Some(ASK_MANUAL));
+        assert_eq!(asked.next(7, false), None);
+        assert_eq!(asked.next(7, true), Some(ASK_ENHANCED));
+        assert_eq!(asked.next(7, true), None);
+        assert_eq!(asked.next(8, true), Some(ASK_MANUAL));
     }
 
     #[test]
