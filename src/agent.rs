@@ -55,6 +55,8 @@ pub(crate) const PRESSED: &str = "(pressed without moving the pointer)";
 
 /// Messages kept in context (older ones are dropped, the task is kept).
 const HISTORY_TAIL: usize = 30;
+/// Live session: messages kept before a cut (about 80 turns; 64K tokens of kept cache stayed flat on the 35B).
+const LIVE_HISTORY_MAX: usize = 240;
 /// Most model calls for one chat reply when it uses skills/MCP tools.
 const CHAT_TOOL_ROUNDS: usize = 8;
 /// A "Reply" or "Comment" click this soon after the agent typed posts
@@ -1145,19 +1147,7 @@ impl Agent {
     }
 
     fn trim_history(&mut self) {
-        if self.history.len() <= HISTORY_TAIL + 1 {
-            return;
-        }
-        // Keep the first user message (the task) and a tail starting at a
-        // user message so tool calls and results stay paired.
-        // Live: cut to half, so the request's start stays the same bytes for several turns (prefix cache).
-        let mut start = self.history.len() - if self.live.on { HISTORY_TAIL / 2 } else { HISTORY_TAIL };
-        while start < self.history.len() && !matches!(self.history[start], Message::User(_)) {
-            start += 1;
-        }
-        if start >= self.history.len() || start <= 1 {
-            return;
-        }
+        let Some(start) = cut_at(&self.history, self.live.on) else { return };
         let first = self.history[0].without_images();
         let mut tail = self.history.split_off(start);
         self.history.clear();
@@ -1412,6 +1402,22 @@ impl Agent {
         s.push_str(self.lessons.get_or_insert_with(crate::lessons::prompt));
         s
     }
+}
+
+/// Where `trim_history` cuts, if it does: the first message (the task) stays, and the tail starts at a user message
+/// so tool calls and results stay paired. Live: the history only grows until a rare cut, then keeps half (a kept model
+/// session reads only each turn's new tokens; a cut every few turns made 18% of the local 35B's steps read the whole
+/// prompt again, 2026-12-20).
+fn cut_at(history: &[Message], live: bool) -> Option<usize> {
+    let max = if live { LIVE_HISTORY_MAX } else { HISTORY_TAIL };
+    if history.len() <= max + 1 {
+        return None;
+    }
+    let mut start = history.len() - if live { max / 2 } else { max };
+    while start < history.len() && !matches!(history[start], Message::User(_)) {
+        start += 1;
+    }
+    (start > 1 && start < history.len()).then_some(start)
 }
 
 /// The request's messages: the history, with the newest frames added to its
@@ -3217,6 +3223,18 @@ mod prefix_tests {
     fn body(m: &OpenAiCompatible, history: &[Message], tag: &str, tools: &[ToolSpec]) -> Value {
         let messages = with_frames(history, frames(tag));
         m.build_body(&Request { system: "system", messages: &messages, tools })
+    }
+
+    #[test]
+    fn a_live_history_only_grows_until_a_rare_cut_to_half() {
+        let turn = |i: usize| [Message::user_text(format!("turn {i}")), Message::Assistant { text: String::new(), calls: vec![] }];
+        let history = |turns: usize| -> Vec<Message> { (0..turns).flat_map(turn).collect() };
+        assert_eq!(cut_at(&history(20), false), Some(10), "today's loop cuts at 30 messages");
+        assert_eq!(cut_at(&history(20), true), None, "live keeps them");
+        assert_eq!(cut_at(&history(LIVE_HISTORY_MAX / 2), true), None);
+        let long = history(LIVE_HISTORY_MAX / 2 + 1);
+        let at = cut_at(&long, true).expect("past the max: a cut");
+        assert!(matches!(long[at], Message::User(_)) && long.len() - at == LIVE_HISTORY_MAX / 2);
     }
 
     /// The base prompt is sent on every turn: keep it small.
