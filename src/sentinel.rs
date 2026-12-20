@@ -101,9 +101,14 @@ pub fn same_window(seen: &str, now: &str) -> bool {
 /// The result of a click or typing whose screen changed since the model chose it, if it did.
 pub fn changed_line(seen: Option<&str>, now: Option<&str>, target_there: bool) -> Option<String> {
     let moved = seen.zip(now).is_some_and(|(s, n)| !same_window(s, n));
-    (moved || !target_there).then(|| {
-        let now = now.map(|n| n.replace(" | ", ", ").trim_end_matches(", ").to_string()).unwrap_or_else(|| "unknown".into());
-        format!("not run: the screen changed since you chose this (now: {now})")
+    let now = || now.map(|n| n.replace(" | ", ", ").trim_end_matches(", ").to_string()).unwrap_or_else(|| "unknown".into());
+    if moved {
+        return Some(format!("not run: the screen changed since you chose this (now: {})", now()));
+    }
+    // Same window: the control moved or something is over it. "The screen changed" sent a 35B back to the same
+    // covered option of an open menu 100 times (bench 2026-12-21).
+    (!target_there).then(|| {
+        format!("not run: that control is covered or moved (now: {}): an open menu, list or dialog may be over it; pick from what is open, or press esc to close it", now())
     })
 }
 
@@ -160,7 +165,7 @@ pub fn before<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel:
 
 /// The listed control a click by id or listed name means.
 fn click_target(call: &ToolCall, listed: &[Element]) -> Option<Element> {
-    let c = crate::textmode::by_id(call, listed, |x, y| (x, y), |_| true)?.ok()?;
+    let c = crate::textmode::by_id(call, listed, |x, y| (x, y), |_| true, ax::on_top)?.ok()?;
     let at = (c.args.get("x")?.as_f64()?, c.args.get("y")?.as_f64()?);
     let label = c.args.get("target")?.as_str()?;
     listed.iter().find(|e| e.center() == at && e.label == label).cloned()
@@ -336,10 +341,7 @@ mod tests {
             changed_line(Some("Notes | A"), Some("Safari | Inbox"), true).as_deref(),
             Some("not run: the screen changed since you chose this (now: Safari, Inbox)")
         );
-        assert_eq!(
-            changed_line(Some("Calculator | "), Some("Calculator | "), false).as_deref(),
-            Some("not run: the screen changed since you chose this (now: Calculator)")
-        );
+        assert!(changed_line(Some("Calculator | "), Some("Calculator | "), false).is_some_and(|l| l.starts_with("not run: that control is covered or moved (now: Calculator)")));
     }
 
     #[test]

@@ -123,6 +123,16 @@ pub fn pressable(role: &str) -> bool {
     PRESSABLE.contains(&role)
 }
 
+/// A pop-up button's label: its name and the option it shows (`Size: Medium`), so the list says what is chosen and
+/// a choice shows as a change. Named only by its name, a Chrome `<select>` looked the same before and after a 35B
+/// picked an option (bench 2026-12-21). An unnamed one (most AppKit pop-ups) is its value alone, as before.
+pub fn popup_label(name: &str, value: Option<&str>) -> String {
+    match value.map(str::trim).filter(|v| !v.is_empty() && *v != name) {
+        Some(v) => format!("{name}: {v}"),
+        None => name.to_string(),
+    }
+}
+
 /// Whether two frames are the same element's (a point or two apart).
 pub fn same_frame(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
     (a.0 - b.0).abs() <= 2.0 && (a.1 - b.1).abs() <= 2.0 && (a.2 - b.2).abs() <= 2.0 && (a.3 - b.3).abs() <= 2.0
@@ -777,6 +787,7 @@ mod mac {
         let order = if role == "AXStaticText" { [value, "AXTitle", "AXDescription", "AXHelp"] } else { ["AXTitle", "AXDescription", value, "AXHelp"] };
         for n in order {
             if let Some(s) = attr_string(e, n) {
+                let s = if role == "AXPopUpButton" && matches!(n, "AXTitle" | "AXDescription") { super::popup_label(&s, attr_string(e, value).as_deref()) } else { s };
                 return crate::tools::ellipsize(&s, 80);
             }
         }
@@ -1310,6 +1321,9 @@ mod tests {
             assert!(!pressable(r), "{r}");
         }
         assert!(same_frame((10.0, 10.0, 80.0, 24.0), (11.0, 9.0, 80.0, 25.0)));
+        assert_eq!(popup_label("Size", Some("Medium")), "Size: Medium");
+        assert_eq!(popup_label("Size", Some(" ")), "Size");
+        assert_eq!(popup_label("Medium", Some("Medium")), "Medium");
         assert!(!same_frame((10.0, 10.0, 80.0, 24.0), (10.0, 40.0, 80.0, 24.0)));
     }
 

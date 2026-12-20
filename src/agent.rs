@@ -2008,7 +2008,7 @@ impl Agent {
             return ("ok; the next turn has a screenshot".into(), After::Continue);
         }
         let by_id = if call.name == "click" {
-            crate::textmode::by_id(call, &self.listed, |x, y| self.screen_to_model(x.round() as i32, y.round() as i32), ax::can_press)
+            crate::textmode::by_id(call, &self.listed, |x, y| self.screen_to_model(x.round() as i32, y.round() as i32), ax::can_press, ax::on_top)
         } else {
             None
         };

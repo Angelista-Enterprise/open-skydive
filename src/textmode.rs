@@ -220,11 +220,13 @@ pub fn on_text_box(call: &ToolCall, listed: &[Element]) -> bool {
 /// are both numbers, bench 2026-12-19) and serves alone without an id. None on a picture turn with no id (then x
 /// and y); on a list turn a click must name a listed control.
 /// `presses` says whether a click on a listed text can do anything (`ax::can_press`): plain text is refused.
+/// `on_top` says whether a control is what a click at its centre reaches (`ax::on_top`): see [`reachable`].
 pub fn by_id(
     call: &ToolCall,
     elements: &[Element],
     to_model: impl Fn(f64, f64) -> (f64, f64),
     presses: impl Fn(&Element) -> bool,
+    on_top: impl Fn(&Element) -> bool,
 ) -> Option<Result<ToolCall, String>> {
     let target = call.args.get("target").and_then(Value::as_str).map(label_of);
     let hits: Vec<&Element> =
@@ -272,6 +274,7 @@ pub fn by_id(
     if e.role == "AXStaticText" && !presses(e) {
         return Some(Err(plain_text(e, elements)));
     }
+    let e = reachable(e, elements, on_top);
     let (cx, cy) = e.center();
     let (x, y) = to_model(cx, cy);
     let mut args = match &call.args {
@@ -283,6 +286,18 @@ pub fn by_id(
     args.insert("y".into(), json!(y));
     args.insert("target".into(), json!(e.label));
     Some(Ok(ToolCall { args: Value::Object(args), ..call.clone() }))
+}
+
+/// The copy of `e` a click reaches. An open menu lists its items twice in some apps: Chrome's `<select>` has its
+/// options in the page and in the native menu over them, and the page's copies are covered while it is open. A 35B
+/// clicked the page's “Medium” 100 times, each refused as covered (bench 2026-12-21). When `e` is covered, a listed
+/// control of the same kind and label that is on top is meant; else `e`. Hit-tests only when `e` has such a twin.
+fn reachable<'a>(e: &'a Element, elements: &'a [Element], on_top: impl Fn(&Element) -> bool) -> &'a Element {
+    let mut twins = elements.iter().take(MAX_LISTED).filter(|t| !std::ptr::eq(*t, e) && t.role == e.role && t.label == e.label).peekable();
+    if twins.peek().is_none() || on_top(e) {
+        return e;
+    }
+    twins.find(|t| on_top(t)).unwrap_or(e)
 }
 
 #[cfg(test)]
@@ -304,13 +319,13 @@ mod tests {
     }
 
     fn pick(c: &ToolCall, els: &[Element]) -> Option<Result<ToolCall, String>> {
-        by_id(c, els, |x, y| (x, y), |_| true)
+        by_id(c, els, |x, y| (x, y), |_| true, |_| true)
     }
 
     #[test]
     fn a_click_by_id_becomes_a_click_at_the_centre_with_the_label() {
         let els = [el("AXButton", "Compose", 0.0), el("AXButton", "Send", 100.0)];
-        let got = by_id(&call(json!({"id": 2, "clicks": 2})), &els, |x, y| (x / 2.0, y / 2.0), |_| true).unwrap().unwrap();
+        let got = by_id(&call(json!({"id": 2, "clicks": 2})), &els, |x, y| (x / 2.0, y / 2.0), |_| true, |_| true).unwrap().unwrap();
         assert_eq!(got.args, json!({"x": 55.0, "y": 7.5, "target": "Send", "clicks": 2}));
         let as_text = pick(&call(json!({"id": "[1]"})), &els).unwrap().unwrap();
         assert_eq!(as_text.args["target"], "Compose");
@@ -347,10 +362,26 @@ mod tests {
     #[test]
     fn plain_text_with_nothing_to_press_is_not_clicked() {
         let els = [el("AXButton", "Search", 0.0), el("AXFullScreenButton", "zoom", 400.0), el("AXStaticText", "To exit full screen, press and hold", 30.0)];
-        let no = by_id(&call(json!({"id": 3})), &els, |x, y| (x, y), |_| false).unwrap().unwrap_err();
+        let no = by_id(&call(json!({"id": 3})), &els, |x, y| (x, y), |_| false, |_| true).unwrap().unwrap_err();
         assert!(no.starts_with("not clicked: text") && no.contains("[1] button \u{201c}Search\u{201d}, [2] window full screen button"), "{no}");
         assert!(pick(&call(json!({"id": 3})), &els).unwrap().is_ok(), "text inside a link or button is clicked");
-        assert!(by_id(&call(json!({"id": 1})), &els, |x, y| (x, y), |_| false).unwrap().is_ok(), "only text is checked");
+        assert!(by_id(&call(json!({"id": 1})), &els, |x, y| (x, y), |_| false, |_| true).unwrap().is_ok(), "only text is checked");
+    }
+
+    #[test]
+    fn an_option_under_its_open_menu_is_clicked_in_the_menu() {
+        // Chrome's open `<select>`: the page's options (y 10) under the native menu's copies (y 40).
+        let mut menu = el("AXMenuItem", "Medium", 0.0);
+        menu.frame.1 = 40.0;
+        let els = [el("AXPopUpButton", "Size: Choose", 0.0), el("AXMenuItem", "Medium", 0.0), el("AXButton", "Submit", 50.0), menu];
+        let in_menu = |e: &Element| e.role != "AXMenuItem" || e.frame.1 == 40.0;
+        let got = by_id(&call(json!({"id": 2, "target": "Medium"})), &els, |x, y| (x, y), |_| true, in_menu).unwrap().unwrap();
+        assert_eq!((got.args["x"].clone(), got.args["y"].clone()), (json!(10.0), json!(45.0)));
+        let got = by_id(&call(json!({"id": 2})), &els, |x, y| (x, y), |_| true, |_| false).unwrap().unwrap();
+        assert_eq!(got.args["y"], json!(15.0), "no copy on top: the listed one, and the reflex says it is covered");
+        let asked = std::cell::Cell::new(0);
+        by_id(&call(json!({"id": 3})), &els, |x, y| (x, y), |_| true, |_| { asked.set(asked.get() + 1); true }).unwrap().unwrap();
+        assert_eq!(asked.get(), 0, "no twin: no hit-test");
     }
 
     #[test]
