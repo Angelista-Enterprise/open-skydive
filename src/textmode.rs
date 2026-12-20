@@ -85,13 +85,22 @@ pub struct Around {
     pub window: Option<String>,
     pub focus: Option<Element>,
     pub full: bool,
+    /// What the focused text box holds (not a secure one), and whether the focus is a secure field.
+    pub held: Option<String>,
+    pub secure: bool,
 }
 
 impl Around {
     pub fn read(window: Option<String>) -> Self {
-        Around { window, focus: crate::ax::focused().map(|(e, _, _)| e), full: crate::ax::full_screen() }
+        let f = crate::ax::focused();
+        let secure = f.as_ref().is_some_and(|(_, _, s)| *s);
+        let held = f.as_ref().and_then(|(_, v, _)| v.clone()).filter(|_| !secure);
+        Around { window, focus: f.map(|(e, _, _)| e), full: crate::ax::full_screen(), held, secure }
     }
 }
+
+/// How a change line starts.
+pub const SINCE: &str = "Since your last action: ";
 
 /// What the last action did to the screen, as one line: the window, full screen, focus, a control whose label (a
 /// value) changed in place, and controls that came or went. None when too much changed in the window (the list
@@ -106,9 +115,18 @@ pub fn changes(old: &[Element], new: &[Element], was: &Around, now: &Around, act
         return None;
     }
     let mut said = Vec::new();
-    let other_window = was.window.is_some() && now.window.is_some() && was.window != now.window;
-    if let Some(w) = now.window.as_deref().filter(|_| other_window) {
-        said.push(format!("the front window is now {w}"));
+    let mut other_window = was.window.is_some() && now.window.is_some() && was.window != now.window;
+    // The same app with another title is the same window: a click that only changed a page's title was not said,
+    // and a 35B looked, reloaded and clicked again (bench 2026-12-21).
+    let app_title = |w: &str| w.split_once(" | ").map_or((w.to_string(), String::new()), |(a, t)| (a.to_string(), t.to_string()));
+    if let (Some(w), Some(n)) = (was.window.as_deref(), now.window.as_deref().filter(|_| other_window)) {
+        let ((a, _), (b, t)) = (app_title(w), app_title(n));
+        if a == b {
+            other_window = false;
+            said.push(format!("the window title is now \u{201c}{t}\u{201d}"));
+        } else {
+            said.push(format!("the front window is now {n}"));
+        }
     }
     if now.full != was.full {
         said.push(if now.full { "the window went full screen (esc or ctrl+cmd+f leaves it)" } else { "the window left full screen" }.into());
@@ -143,7 +161,7 @@ pub fn changes(old: &[Element], new: &[Element], was: &Around, now: &Around, act
         }
     }
     if !said.is_empty() {
-        return Some(format!("Since your last action: {}", said.join("; ")));
+        return Some(format!("{SINCE}{}", said.join("; ")));
     }
     (acted && !delta && had == has).then(|| "Nothing on screen changed since your last action.".to_string())
 }

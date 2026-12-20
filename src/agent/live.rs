@@ -834,10 +834,7 @@ fn drop_reason(e: &str) -> String {
 /// How much the screen fingerprint must move to count as a reaction (a
 /// blinking caret or a hover tint stays below this).
 const CHANGE_MIN: f32 = 0.3;
-use super::PRESSED;
-/// What a click result says when the press did nothing and the pointer
-/// clicked instead.
-const PRESSED_THEN_POINTER: &str = "(the press did nothing, so clicked it with the pointer)";
+use super::{PRESSED, PRESSED_THEN_POINTER};
 /// A change this big is a new window, dialog or page, not a focus ring or
 /// a few typed letters.
 const BIG_CHANGE: f32 = 1.5;

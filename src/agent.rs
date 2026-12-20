@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod hands;
 mod live;
 mod stream;
 #[cfg(target_os = "linux")]
@@ -52,6 +53,8 @@ pub enum AgentCmd {
 
 /// How a click result says it was a press through Accessibility.
 pub(crate) const PRESSED: &str = "(pressed without moving the pointer)";
+/// What a click result says when the press did nothing and the pointer clicked instead.
+pub(crate) const PRESSED_THEN_POINTER: &str = "(the press did nothing, so clicked it with the pointer)";
 
 /// Messages kept in context (older ones are dropped, the task is kept).
 const HISTORY_TAIL: usize = 30;
@@ -171,6 +174,11 @@ pub struct Agent {
     live: stream::Live,
     /// Commands that came while something else ran: the main loop takes them before the channel, none is dropped.
     later: std::collections::VecDeque<AgentCmd>,
+    /// The screen an acting call is judged against (`agent/hands.rs`): the turn's list, then each call's after.
+    seen: Option<crate::answer::Seen>,
+    /// The loop guard for acting calls, and whether it ended the task.
+    loops: crate::answer::Loops,
+    loop_stop: bool,
 }
 
 /// Quick follow-ups of one kind (`Message`, or `Chat` in chat) waiting in `rx`. The first other command goes to
@@ -237,7 +245,7 @@ fn acts(name: &str) -> bool {
 /// run", a stop) or a wait is not the model's repeat and has no key.
 fn ran_keys(executed: &[(ToolCall, String)]) -> (Vec<String>, bool) {
     let starts = |r: &str, ps: &[&str]| {
-        let r = r.trim_start().to_lowercase();
+        let r = crate::answer::detail(r).trim_start().to_lowercase();
         ps.iter().any(|p| r.starts_with(p))
     };
     let mut ran = false;
@@ -429,6 +437,9 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 digits_told: false,
                 live: Default::default(),
                 later: Default::default(),
+                seen: None,
+                loops: Default::default(),
+                loop_stop: false,
             };
             agent.main_loop();
         })
@@ -863,6 +874,8 @@ impl Agent {
         self.feed.wait_newer_than(started - Duration::from_millis(300), Duration::from_secs(3));
         let mut retried_protocol = false;
         self.turn_sigs.clear();
+        self.loops = Default::default();
+        self.loop_stop = false;
         self.nudge = None;
         self.digits_told = false;
         self.live_reset(cfg);
@@ -912,6 +925,7 @@ impl Agent {
             if !said.is_empty() {
                 // New words from the user are a new ask: earlier repeats say nothing about it.
                 self.turn_sigs.clear();
+                self.loops = Default::default();
             }
             let first = !self.history.iter().any(|m| matches!(m, Message::User(_)));
             // The live log: what an app that watches this Mac (Sundial) noted since the last turn. It stays in the
@@ -947,6 +961,7 @@ impl Agent {
                 }));
             }
             parts.extend(self.reflexes.look(cfg.behavior.reflexes).into_iter().map(Part::Text));
+            self.seen = None;
             if let Some(mut listed) = self.text_turn(cfg) {
                 // Text mode, before the eyes too: a text-only small model reads the list. It goes with the newest
                 // message only, like frames.
@@ -958,7 +973,10 @@ impl Agent {
                     .iter()
                     .rev()
                     .map_while(|m| match m {
-                        Message::ToolResult { call_id, text, .. } => Some((call_id.as_str(), text.starts_with("not ") || text.starts_with("error"))),
+                        Message::ToolResult { call_id, text, .. } => {
+                            let text = crate::answer::detail(text);
+                            Some((call_id.as_str(), text.starts_with("not ") || text.starts_with("error")))
+                        }
                         _ => None,
                     })
                     .filter_map(|(id, no)| no.then_some(id))
@@ -975,13 +993,21 @@ impl Agent {
                     }
                     _ => None,
                 });
+                // Each acting call was answered with what it changed (`agent/hands.rs`): no second change line.
+                let answered = self
+                    .history
+                    .iter()
+                    .rev()
+                    .take_while(|m| !matches!(m, Message::User(_)))
+                    .any(|m| matches!(m, Message::ToolResult { text, .. } if crate::answer::answered(text)));
                 let window = ax::screen_key(None);
                 let around = crate::textmode::Around::read(window.clone());
+                self.seen = Some(crate::answer::Seen { list: listed.clone(), around: around.clone() });
                 // Live: the list part first, so the change line leaves out what its changed lines already say.
                 let mut shown = Vec::new();
                 let stable = self.live.on.then(|| self.live_list(window.as_deref(), listed.clone(), &mut shown));
                 let delta = stable.is_some() && self.live.since_full > 0;
-                if let Some(changed) = said.is_empty().then(|| crate::textmode::changes(&self.listed, &listed, &self.around, &around, acted == Some(true), delta)).flatten() {
+                if let Some(changed) = (said.is_empty() && !answered).then(|| crate::textmode::changes(&self.listed, &listed, &self.around, &around, acted == Some(true), delta)).flatten() {
                     parts.push(Part::Text(changed));
                 }
                 if let Some(left) = self.listed_in.as_deref().filter(|w| window.as_deref() != Some(*w)).and_then(|w| crate::textmode::left(w, &self.listed)) {
@@ -1092,6 +1118,10 @@ impl Agent {
             }
             self.live_slice(&turn, &executed);
             self.trim_history();
+            if std::mem::take(&mut self.loop_stop) {
+                self.log("stuck", "stopped: the loop guard refused repeats too often");
+                anyhow::bail!("Stuck: the same step ran again and again on the same screen. Stopped without finishing.");
+            }
 
             // The stuck guard: the same actions on the same screen again changed nothing the times before.
             let (keys, ran) = ran_keys(&executed);
@@ -1277,6 +1307,8 @@ impl Agent {
                             && executed.iter().any(|(p, _)| acts(&p.name));
                         let (result, a) = if unseen {
                             ("not run: you have not seen what your last action did. The next turn shows the screen: check the result there, then go on.".to_string(), After::Continue)
+                        } else if let Some(r) = self.loop_refusal(&c) {
+                            r
                         } else if let Some((r, end)) = crate::sentinel::before(&mut self.reflexes, &self.shared, &self.rx, &c, &self.listed) {
                             (r, if end { After::Finish } else { After::Interrupt })
                         } else if chat_mode {
@@ -1286,6 +1318,8 @@ impl Agent {
                         } else {
                             self.execute(&c)
                         };
+                        // One answer for every acting call, run or refused, on a list turn.
+                        let result = self.answered(&c, result);
                         rec.0.ms_act += acted.elapsed().as_millis() as u64;
                         rec.0.tool_calls.push(c.name.clone());
                         executed.push((c, result));
@@ -1384,10 +1418,7 @@ impl Agent {
         }
         // Only what is on the main display: a control off it (another display, scrolled away) cannot be clicked
         // (live, 2026-12-19: a click at y -112).
-        let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
-        let mut listed = ax::named_on_screen(None);
-        listed.retain(|e| ax::on_display(e, (w as f64, h as f64)));
-        Some(crate::textmode::lean(listed)).filter(|l| !l.is_empty())
+        Some(self.read_list()).filter(|l| !l.is_empty())
     }
 
     fn system_prompt(&mut self, cfg: &Config, m: &ModelConfig, text_only: bool) -> String {

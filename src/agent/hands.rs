@@ -1,0 +1,78 @@
+//! The agent's side of `crate::answer`: the loop guard before an acting call, and its answer after, on a list
+//! turn. Every acting call of a turn goes through these two (`stream_turn`), so there is one copy of the outcome.
+
+use super::{Agent, After};
+use crate::answer::{self, Hands, Seen};
+use crate::ax;
+use crate::llm::ToolCall;
+use std::time::{Duration, Instant};
+
+/// The longest wait for the screen to settle before an acting call is judged; the next turn's own settle then
+/// returns at once. As the fastest tier's turn settle.
+const ANSWER_SETTLE: Duration = Duration::from_millis(700);
+
+struct Eyes<'a>(&'a mut Agent);
+
+impl Hands for Eyes<'_> {
+    fn look(&mut self) -> Seen {
+        if let Some(t) = self.0.last_input_at {
+            self.0.feed.wait_settled(t, ANSWER_SETTLE);
+        }
+        Seen { list: self.0.read_list(), around: crate::textmode::Around::read(ax::screen_key(None)) }
+    }
+
+    /// Only a control pressed through Accessibility that is still on top (never a covered one).
+    fn pointer(&mut self) -> Option<()> {
+        let (e, _) = self.0.last_press.as_ref()?;
+        if !ax::on_top(e) {
+            return None;
+        }
+        self.0.click_pressed_with_pointer()?.ok()?;
+        self.0.last_input_at = Some(Instant::now());
+        Some(())
+    }
+}
+
+impl Agent {
+    /// An acting call on a list turn, which gets an answer.
+    fn answering(&self, call: &ToolCall) -> bool {
+        answer::acting(&call.name) && self.seen.is_some() && !self.listed.is_empty() && ax::trusted()
+    }
+
+    /// Before an acting call: the loop guard's refusal, and the turn's end when it is the last one allowed.
+    pub(super) fn loop_refusal(&mut self, call: &ToolCall) -> Option<(String, After)> {
+        if !self.answering(call) {
+            return None;
+        }
+        let (r, stop) = self.loops.check(&answer::key(call, &self.listed))?;
+        self.log("loop", &format!("refused a repeat of {} {}", call.name, call.args));
+        self.loop_stop = stop;
+        Some((r, if stop { After::Interrupt } else { After::Continue }))
+    }
+
+    /// After an acting call ran or was refused: its answer, with one of the three outcome lines.
+    pub(super) fn answered(&mut self, call: &ToolCall, raw: String) -> String {
+        if !self.answering(call) || answer::answered(&raw) {
+            return raw;
+        }
+        let before = self.seen.clone().unwrap_or_default();
+        let (o, text, after) = answer::answer(&raw, &before, &mut Eyes(self), call.name == "type_text");
+        if let Some(a) = after {
+            self.seen = Some(a);
+        }
+        // The owner's own input is not the model's repeat.
+        if !crate::sentinel::owner_held(&raw) {
+            self.loops.record(answer::key(call, &self.listed), o);
+        }
+        text
+    }
+
+    /// The controls text mode lists: the front window's, on the main display (a control off it, on another display
+    /// or scrolled away, cannot be clicked: live, 2026-12-19, a click at y -112), the acting ones first.
+    pub(super) fn read_list(&self) -> Vec<ax::Element> {
+        let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
+        let mut listed = ax::named_on_screen(None);
+        listed.retain(|e| ax::on_display(e, (w as f64, h as f64)));
+        crate::textmode::lean(listed)
+    }
+}

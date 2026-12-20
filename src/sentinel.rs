@@ -171,6 +171,11 @@ fn click_target(call: &ToolCall, listed: &[Element]) -> Option<Element> {
     listed.iter().find(|e| e.center() == at && e.label == label).cloned()
 }
 
+/// A result of `hold`: the owner's input, not the model's choice, kept the action from running.
+pub fn owner_held(result: &str) -> bool {
+    result.starts_with("not run: the owner")
+}
+
 fn hold<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel::Receiver<T>) -> (String, bool) {
     shared.set_status(Status::Paused);
     shared.push_feed(FeedKind::System, "You are using the Mac: waiting until you stop.");
