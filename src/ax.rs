@@ -126,7 +126,7 @@ pub fn pressable(role: &str) -> bool {
 /// Said after a disabled control's label (and its state).
 const DISABLED: &str = " (disabled)";
 /// A state longer than this is part of a name with a colon in it (`Note: read this first`), not a state.
-const STATE_MAX: usize = 30;
+pub(crate) const STATE_MAX: usize = 30;
 
 /// A control's label with its state, the one place a state goes into a label (`state_of` reads it back): `Size:
 /// Medium` (a pop-up's chosen option), `Gift wrap: on`, `Express: selected`, `Pay (disabled)`, `Gift wrap: on
@@ -183,8 +183,14 @@ pub fn state_words(role: &str, num: impl Fn(&str) -> Option<i64>) -> Option<Stri
         "AXTab" | "AXRow" | "AXCell" => w.extend(num("AXSelected").filter(|v| *v != 0).map(|_| "selected")),
         _ => {}
     }
+    // Chrome answers AXExpanded false on every button and link of a page, so `collapsed` is said only where something
+    // can open: a menu button, a row, a control with a pop-up (every web button read "collapsed", mini 2026-12-21).
     if matches!(role, "AXButton" | "AXMenuButton" | "AXLink" | "AXRow") {
-        w.extend(num("AXExpanded").map(|v| if v == 0 { "collapsed" } else { "expanded" }));
+        match num("AXExpanded") {
+            Some(0) if matches!(role, "AXMenuButton" | "AXRow") || num("AXHasPopup").is_some_and(|v| v != 0) => w.push("collapsed"),
+            Some(0) | None => {}
+            Some(_) => w.push("expanded"),
+        }
     }
     (!w.is_empty()).then(|| w.join(", "))
 }
@@ -911,11 +917,27 @@ mod mac {
         let state = if role == "AXPopUpButton" {
             attr_string(e, "AXValue")
         } else if super::takes_text(role) {
-            None
+            // A named box shows what it holds, its end when long: a model saw “Full name” and not the name already
+            // in it (probe, 2026-12-21). A box listed by what it holds says it once (`stated` drops a state equal to
+            // its name). A secure field holds nothing readable.
+            let held = held(e);
+            let n = held.chars().count();
+            (role != "AXSecureTextField" && n > 0 && !held.ends_with(name.trim_start_matches('\u{2026}'))).then(|| match n {
+                ..=super::STATE_MAX => held.clone(),
+                _ => format!("…{}", held.chars().skip(n + 1 - super::STATE_MAX).collect::<String>()),
+            })
         } else {
             super::state_words(role, num)
         };
         super::stated(&name, state.as_deref(), num("AXEnabled") != Some(0))
+    }
+
+    /// What a text box holds on one line. Line breaks stay visible as ⏎ (joined into one line, the model "fixed" a
+    /// new line that was there). Raw, not attr_string: that joins the lines first, so no ⏎ was ever shown (proof run
+    /// 2026-12-19).
+    fn held(e: CFTypeRef) -> String {
+        let held = attr(e, "AXValue").and_then(|v| string_of(v.0)).unwrap_or_default();
+        held.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ⏎ ")
     }
 
     fn name(e: CFTypeRef, role: &str) -> String {
@@ -936,11 +958,8 @@ mod mac {
         // A text box with no name is still a place to type (TextEdit's page, 2026-12-19: the model could not find
         // it and clicked the title bar): it is listed by what it holds.
         if value == "AXPlaceholderValue" {
-            // Line breaks stay visible as ⏎ (joined into one line, the model "fixed" a new line that was there),
-            // and the end is kept, not the start: new text goes there.
-            // Raw, not attr_string: that joins the lines first, so no ⏎ was ever shown (proof run 2026-12-19).
-            let held = attr(e, "AXValue").and_then(|v| string_of(v.0)).unwrap_or_default();
-            let held = held.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ⏎ ");
+            // The end is kept, not the start: new text goes there.
+            let held = held(e);
             let n = held.chars().count();
             return match n {
                 0 => "empty".into(),
@@ -978,16 +997,24 @@ mod mac {
         Some(Element { label: label(e, &role), role, frame })
     }
 
-    /// Asks app `pid` for its full tree when `Asked` says so (`super::ASK_MANUAL`). True when it asked now.
+    /// Asks app `pid` for its full tree when `Asked` says so (`super::ASK_MANUAL`). True when it asked now. An app
+    /// that refuses the manual attribute is asked the enhanced one at once: Chrome refuses it (-10006) and builds no
+    /// web area until asked, so its page never read as empty and the enhanced ask never came (mini, 2026-12-21).
     fn ask(pid: i32, still_empty: bool) -> bool {
         static ASKED: std::sync::Mutex<super::Asked> = std::sync::Mutex::new(super::Asked(std::collections::BTreeMap::new()));
-        let Some(name) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).next(pid, still_empty) else { return false };
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut name) = asked.next(pid, still_empty) else { return false };
         let app = Owned(unsafe { AXUIElementCreateApplication(pid) });
-        let key = cfstr(name);
-        // SAFETY: `app` and `key` are live owned references; kCFBooleanTrue is a CoreFoundation constant. An app that
-        // does not know the attribute returns an error, which changes nothing.
-        unsafe { AXUIElementSetAttributeValue(app.0, key.0, kCFBooleanTrue) };
-        true
+        loop {
+            let key = cfstr(name);
+            // SAFETY: `app` and `key` are live owned references; kCFBooleanTrue is a CoreFoundation constant. An app
+            // that does not know the attribute returns an error, which changes nothing.
+            let err = unsafe { AXUIElementSetAttributeValue(app.0, key.0, kCFBooleanTrue) };
+            match (err != 0 && name == super::ASK_MANUAL).then(|| asked.next(pid, true)).flatten() {
+                Some(next) => name = next,
+                None => return true,
+            }
+        }
     }
 
     /// The first ask of an app (Chromium browsers and Electron apps build a page's tree only when asked). True when
@@ -996,8 +1023,10 @@ mod mac {
         ask(pid, false)
     }
 
-    /// How long a page's tree may take to appear after an ask: read again every `REREAD` until then.
-    const TREE_WAIT: Duration = Duration::from_millis(800);
+    /// How long a page's tree may take to appear after an ask: read again every `REREAD` until then. A fresh Chrome
+    /// built its web area within 2 s of the enhanced ask (mini, 2026-12-21); a native app with no web area pays this
+    /// once per process.
+    const TREE_WAIT: Duration = Duration::from_millis(1500);
     const REREAD: Duration = Duration::from_millis(100);
 
     /// Text mode's list: the front window's labelled controls and texts, and whether its content is unreadable as
@@ -1017,24 +1046,26 @@ mod mac {
         } else {
             read_window()
         };
-        if got.1 && pid.is_some_and(|p| ask(p, true)) {
+        if got.0.1 && pid.is_some_and(|p| ask(p, true)) {
             got = reread(read_window());
         }
-        got
+        got.0
     }
 
-    fn read_window() -> (Vec<Element>, bool) {
+    /// The list and whether it is unreadable, and whether the window has no content region (yet).
+    fn read_window() -> ((Vec<Element>, bool), bool) {
         let win = front_window();
         let areas = win.as_ref().map(content_areas).unwrap_or_default();
         let listed = scan(win, 300, |_| true);
         let unreadable = super::unreadable(&areas, &listed);
-        (listed, unreadable)
+        ((listed, unreadable), areas.is_empty())
     }
 
-    /// Reads again while the content is unreadable, at most `TREE_WAIT`.
-    fn reread(mut got: (Vec<Element>, bool)) -> (Vec<Element>, bool) {
+    /// Right after an ask: reads again while the content is unreadable or has no region yet (an app builds its page's
+    /// tree a moment after the ask), at most `TREE_WAIT`.
+    fn reread(mut got: ((Vec<Element>, bool), bool)) -> ((Vec<Element>, bool), bool) {
         let end = Instant::now() + TREE_WAIT;
-        while got.1 && Instant::now() < end {
+        while (got.0.1 || got.1) && Instant::now() < end {
             std::thread::sleep(REREAD);
             got = read_window();
         }
@@ -1564,6 +1595,8 @@ mod tests {
         assert_eq!(s("AXRow", &[("AXSelected", 1), ("AXExpanded", 0)]).as_deref(), Some("selected, collapsed"));
         assert_eq!(s("AXDisclosureTriangle", &[("AXValue", 1)]).as_deref(), Some("expanded"));
         assert_eq!(s("AXButton", &[("AXExpanded", 1)]).as_deref(), Some("expanded"));
+        assert_eq!(s("AXButton", &[("AXExpanded", 0)]), None, "a plain web button is not collapsed");
+        assert_eq!(s("AXLink", &[("AXExpanded", 0), ("AXHasPopup", 1)]).as_deref(), Some("collapsed"));
         // A plain button, and an attribute its role does not use (a button's AXValue), say nothing.
         assert_eq!(s("AXButton", &[("AXValue", 1)]), None);
     }

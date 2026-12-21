@@ -187,10 +187,9 @@ fn now_is_line(o: &Element, n: &Element) -> String {
 }
 
 /// Whether `target` names control `e`: its whole label, or its name without the state (`Gift wrap` for `Gift wrap:
-/// on`).
+/// on`, `Full name` for a box that holds a name).
 fn names(e: &Element, target: &str) -> bool {
-    e.label.eq_ignore_ascii_case(target)
-        || (crate::ax::actionable(&e.role) && !crate::ax::takes_text(&e.role) && crate::ax::state_of(&e.label).0.eq_ignore_ascii_case(target))
+    e.label.eq_ignore_ascii_case(target) || (crate::ax::actionable(&e.role) && crate::ax::state_of(&e.label).0.eq_ignore_ascii_case(target))
 }
 
 /// The end of a field's text for a result line: new text goes there. Line breaks stay visible as ⏎.

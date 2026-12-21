@@ -1941,7 +1941,8 @@ impl Agent {
             return Verdict::Allow;
         }
         let Some((field, _, secure)) = ax::focused() else { return Verdict::Allow };
-        match guard::sensitive_field(&field.label, secure) {
+        // By its name: a box's label also says what it holds (`ax::stated`), which is not what kind of box it is.
+        match guard::sensitive_field(ax::state_of(&field.label).0, secure) {
             Some(why) => {
                 log::info!("guard: focused {} is sensitive; reviewing the typing", field.describe());
                 Verdict::Review(why)
@@ -2011,7 +2012,7 @@ impl Agent {
         }
         let (field, _, _) = ax::focused()?;
         let app = crate::apps::front();
-        let why = guard::send_key(combo, &field.role, &field.label, app.as_deref())?;
+        let why = guard::send_key(combo, &field.role, ax::state_of(&field.label).0, app.as_deref())?;
         log::info!("guard: {combo} in {} ({}) sends: confirm first", field.describe(), app.unwrap_or_default());
         Some(why)
     }
@@ -2024,7 +2025,7 @@ impl Agent {
         }
         let (field, _, _) = ax::focused()?;
         let app = crate::apps::front();
-        if !guard::return_sends(&field.role, &field.label, app.as_deref()) {
+        if !guard::return_sends(&field.role, ax::state_of(&field.label).0, app.as_deref()) {
             return None;
         }
         log::info!("guard: a line break in {} sends: confirm first", field.describe());
@@ -2068,6 +2069,9 @@ impl Agent {
         self.confirmed = false;
         let verdict = match guard::check(&planned) {
             Verdict::Allow => match self.field_verdict(&planned) {
+                // A click into a text box named like a post button ("Comment") posts nothing, it sets the caret: it
+                // waited for an OK no one gave, and the agent hung (probe on the mini, 2026-12-21).
+                Verdict::Allow if crate::textmode::on_text_box(call, &self.listed) => Verdict::Allow,
                 Verdict::Allow => self.typed_verdict(&planned),
                 v => v,
             },
@@ -2289,9 +2293,13 @@ impl Agent {
                 // The button the click really lands on: "Post" even when the
                 // model called it "the blue button", or "Reply" after typing.
                 if board.is_none() && !self.confirmed && self.confirm_sends() {
+                    // By its name, and never a text box: a click into a box named \u{201c}Comment\u{201d} after typing
+                    // posts nothing, and it waited for an OK no one gave (probe on the mini, 2026-12-21).
                     let lands_on = match &check {
-                        ax::Check::Hit(e) | ax::Check::Moved { to: e, .. } | ax::Check::Wrong { under: e } => Some(e.label.trim().to_string()),
-                        ax::Check::Unknown => None,
+                        ax::Check::Hit(e) | ax::Check::Moved { to: e, .. } | ax::Check::Wrong { under: e } if !ax::takes_text(&e.role) => {
+                            Some(ax::state_of(e.label.trim()).0.to_string())
+                        }
+                        ax::Check::Hit(_) | ax::Check::Moved { .. } | ax::Check::Wrong { .. } | ax::Check::Unknown => None,
                     };
                     if let Some(l) = lands_on.filter(|l| guard::risky_click(l) || (self.typed_recently() && guard::submits_typed(l)))
                         && let Some(msg) = self.confirm_here(&action.describe(), &format!("Click \u{201c}{l}\u{201d}"))?
