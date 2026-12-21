@@ -160,6 +160,22 @@ pub fn state_of(label: &str) -> (&str, String) {
     (name, st)
 }
 
+/// A focused control's name for the send guards (`guard::send_key`, `return_sends`): its name without its state, and
+/// never what a text box holds. A box with no name is listed by what it holds (`mac::name`): its name is empty, so a
+/// reminder that reads "Send the invoice" is not a message box. `held` is the box's value.
+pub fn field_name<'a>(e: &'a Element, held: Option<&str>) -> &'a str {
+    let name = state_of(&e.label).0;
+    if !takes_text(&e.role) {
+        return name;
+    }
+    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace() && !matches!(c, '\u{23ce}' | '\u{2026}')).collect::<String>();
+    let held = held.map(squash).unwrap_or_default();
+    // All it holds, or its end after a cut (`…` first).
+    let l = squash(&e.label);
+    let by_what_it_holds = !l.is_empty() && (l == held || (e.label.starts_with('\u{2026}') && held.ends_with(&l)));
+    if e.label == "empty" || by_what_it_holds { "" } else { name }
+}
+
 /// Whether a listed label says its control is disabled.
 pub fn disabled(label: &str) -> bool {
     label.ends_with(DISABLED)
@@ -521,6 +537,22 @@ pub enum Typed {
     NoField(Option<Element>),
 }
 
+/// Roles that take typed text in some places and not in others: a web number field is an incrementor (so is a native
+/// stepper, which takes none), a date or time field has a role of its own. Not a group: Chrome's own toolbar groups
+/// pass the test below and the list filled with `text box “empty”` (probe 2026-12-21); an editable web region is a
+/// text area in Chrome already.
+const MAYBE_TEXT: &[&str] = &["AXIncrementor", "AXDateField", "AXTimeField"];
+
+/// Whether a control of `role` takes typed text although its role is not a text box's: `edits` says whether it has the
+/// text attributes (AXNumberOfCharacters) and a value that can be set: an editable text control. Either alone is not
+/// enough: Chrome gives every group AXNumberOfCharacters (every page group read as `text box “empty”`, probe
+/// 2026-12-21), and a native stepper's value can be set. Such a control is a text
+/// box (`mac::role_of`). Chrome's number field was listed as `element “Quantity”` with no value, typing into it was
+/// called "no text box in focus", and a 35B looped to the step limit (bench 2026-12-21).
+pub fn as_text_box(role: &str, edits: impl FnOnce() -> bool) -> bool {
+    MAYBE_TEXT.contains(&role) && edits()
+}
+
 /// Roles that take typed text.
 pub fn takes_text(role: &str) -> bool {
     matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
@@ -796,6 +828,7 @@ mod mac {
         fn AXUIElementCopyElementAtPosition(e: CFTypeRef, x: f32, y: f32, out: *mut CFTypeRef) -> i32;
         fn AXUIElementCopyAttributeValue(e: CFTypeRef, attr: CFTypeRef, out: *mut CFTypeRef) -> i32;
         fn AXUIElementSetAttributeValue(e: CFTypeRef, attr: CFTypeRef, v: CFTypeRef) -> i32;
+        fn AXUIElementIsAttributeSettable(e: CFTypeRef, attr: CFTypeRef, settable: *mut u8) -> i32;
         fn AXUIElementGetPid(e: CFTypeRef, pid: *mut i32) -> i32;
         fn AXUIElementSetMessagingTimeout(e: CFTypeRef, secs: f32) -> i32;
         fn AXUIElementPerformAction(e: CFTypeRef, action: CFTypeRef) -> i32;
@@ -848,6 +881,25 @@ mod mac {
             return None;
         }
         Some(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
+    }
+
+    /// Whether attribute `name` of `e` can be set (an editable value).
+    fn settable(e: CFTypeRef, name: &str) -> bool {
+        let key = cfstr(name);
+        let mut out: u8 = 0;
+        // SAFETY: `e` and `key` are live references; `out` outlives the call and takes one Boolean.
+        unsafe { AXUIElementIsAttributeSettable(e, key.0, &mut out) == 0 && out != 0 }
+    }
+
+    /// A value as text: a string, or a number (a web number field's value is a number; 2.0 reads `2`).
+    fn text_of(r: CFTypeRef) -> Option<String> {
+        // SAFETY: reads the type of a live reference before reading it as a number.
+        if r.is_null() || unsafe { CFGetTypeID(r) != CFNumberGetTypeID() } {
+            return string_of(r);
+        }
+        let mut n: f64 = 0.0;
+        // SAFETY: `r` is a CFNumber; kind 6 (kCFNumberFloat64Type) writes one f64 to `n`.
+        unsafe { CFNumberGetValue(r, 6, &mut n as *mut f64 as *mut c_void) }.then(|| n.to_string())
     }
 
     fn attr(e: CFTypeRef, name: &str) -> Option<Owned> {
@@ -936,7 +988,7 @@ mod mac {
     /// new line that was there). Raw, not attr_string: that joins the lines first, so no ⏎ was ever shown (proof run
     /// 2026-12-19).
     fn held(e: CFTypeRef) -> String {
-        let held = attr(e, "AXValue").and_then(|v| string_of(v.0)).unwrap_or_default();
+        let held = attr(e, "AXValue").and_then(|v| text_of(v.0)).unwrap_or_default();
         held.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ⏎ ")
     }
 
@@ -987,6 +1039,9 @@ mod mac {
             && let Some(sub) = attr_string(e, "AXSubrole").filter(|s| super::SUBROLES.contains(&s.as_str()))
         {
             return sub;
+        }
+        if super::as_text_box(&role, || attr(e, "AXNumberOfCharacters").is_some() && settable(e, "AXValue")) {
+            return "AXTextField".into();
         }
         role
     }
@@ -1112,7 +1167,7 @@ mod mac {
         })?;
         let secure = attr_string(f.0, "AXSubrole").as_deref() == Some("AXSecureTextField");
         // The raw value, whitespace kept for the caller to normalise.
-        let value = attr(f.0, "AXValue").and_then(|v| string_of(v.0));
+        let value = attr(f.0, "AXValue").and_then(|v| if super::takes_text(&e.role) { text_of(v.0) } else { string_of(v.0) });
         Some((e, value, secure))
     }
 
@@ -1389,13 +1444,23 @@ mod mac {
 
     /// The app with focus. The system-wide question gives nothing to some processes (one started from a shell,
     /// 2026-12-19): then the app in front by its process id.
+    /// Never Open Skydive itself: with its own bar in front the list read `Open Skydive Bar` with 0 controls (bench
+    /// 2026-12-21). Then the app behind it, as the user sees it.
     fn focused_app() -> Option<Owned> {
         let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
         unsafe { AXUIElementSetMessagingTimeout(sys.0, 0.25) };
-        attr(sys.0, "AXFocusedApplication").or_else(|| {
+        let app = attr(sys.0, "AXFocusedApplication").or_else(|| {
             let pid = crate::apps::front_pid().filter(|p| *p > 0)?;
             Some(Owned(unsafe { AXUIElementCreateApplication(pid) }))
-        })
+        })?;
+        let mut pid = 0;
+        // SAFETY: `app` is a live owned AXUIElement; `pid` outlives the call.
+        if unsafe { AXUIElementGetPid(app.0, &mut pid) } != 0 || pid as u32 != std::process::id() {
+            return Some(app);
+        }
+        let behind = crate::apps::behind_us().and_then(|n| crate::apps::pid_of(&n)).filter(|p| *p > 0)?;
+        // SAFETY: creates an owned AXUIElement for a process id; released on drop.
+        Some(Owned(unsafe { AXUIElementCreateApplication(behind) }))
     }
 
     fn front_window() -> Option<Owned> {
@@ -1869,6 +1934,19 @@ mod tests {
         let l = pick_landmarks(&found, (330.0, 300.0), "e4", display);
         assert!(l.iter().all(|e| e.label != "e4" && e.label != "Play" && !e.label.starts_with("clicks") && e.label != "Far away"));
         assert!(pick_landmarks(&[], (0.0, 0.0), "x", display).is_empty());
+    }
+
+    #[test]
+    fn a_control_with_text_editing_is_a_text_box() {
+        // Chrome's number field (an incrementor), a date or time field: by their text editing.
+        for role in ["AXIncrementor", "AXDateField", "AXTimeField"] {
+            assert!(as_text_box(role, || true), "{role}");
+            assert!(!as_text_box(role, || false), "{role}: a native stepper takes no text");
+        }
+        // Other roles are what their role says, and are not asked: a group, a button.
+        for role in ["AXGroup", "AXButton"] {
+            assert!(!as_text_box(role, || panic!("not asked")), "{role}");
+        }
     }
 
     #[test]

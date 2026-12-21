@@ -92,6 +92,19 @@ enum ReviewOutcome {
     Approved,
     Cancelled,
     Stopped,
+    /// No OK came (`[behavior] unattended`, `owner_wait_secs`): not run, with what the model is told.
+    NoOwner(String),
+}
+
+/// What the model is told when an action that waits for the owner's OK is not run because no OK came: `waited` is the
+/// wait in seconds, None when `unattended = deny` refused it at once. It starts "not run: " (the answer's `Not run.`)
+/// and says what can be done instead, so a small model does not try it again.
+fn no_owner(waited: Option<f32>) -> String {
+    let why = match waited {
+        Some(s) => format!("it waits for the owner's OK (it sends, posts, pays or deletes) and no OK came within {s:.0} s"),
+        None => "it sends, posts, pays or deletes, and this Mac runs without its owner (unattended = deny)".into(),
+    };
+    format!("not run: {why}. Do not try it again: finish with done and a note that it waits for the owner's OK, or reach the goal another way.")
 }
 
 pub struct Agent {
@@ -1868,6 +1881,7 @@ impl Agent {
                     ));
                 }
                 ReviewOutcome::Stopped => return Some(("stopped by the user".into(), After::Interrupt)),
+                ReviewOutcome::NoOwner(msg) => return Some((msg, After::Continue)),
             }
         }
         self.shared.set_status(Status::Acting(desc.clone()));
@@ -1940,9 +1954,9 @@ impl Agent {
         if !matches!(planned.action, Action::Type { .. }) || planned.sensitive {
             return Verdict::Allow;
         }
-        let Some((field, _, secure)) = ax::focused() else { return Verdict::Allow };
+        let Some((field, held, secure)) = ax::focused() else { return Verdict::Allow };
         // By its name: a box's label also says what it holds (`ax::stated`), which is not what kind of box it is.
-        match guard::sensitive_field(ax::state_of(&field.label).0, secure) {
+        match guard::sensitive_field(ax::field_name(&field, held.as_deref()), secure) {
             Some(why) => {
                 log::info!("guard: focused {} is sensitive; reviewing the typing", field.describe());
                 Verdict::Review(why)
@@ -1998,6 +2012,7 @@ impl Agent {
                 Ok(Some("not done: the user cancelled this during review. Do not retry it unless they ask.".into()))
             }
             ReviewOutcome::Stopped => Err(Interrupted.into()),
+            ReviewOutcome::NoOwner(msg) => Ok(Some(msg)),
         }
     }
 
@@ -2010,9 +2025,9 @@ impl Agent {
         if !(n.ends_with("enter") || n.ends_with("return") || n.ends_with("space")) {
             return None;
         }
-        let (field, _, _) = ax::focused()?;
+        let (field, held, _) = ax::focused()?;
         let app = crate::apps::front();
-        let why = guard::send_key(combo, &field.role, ax::state_of(&field.label).0, app.as_deref())?;
+        let why = guard::send_key(combo, &field.role, ax::field_name(&field, held.as_deref()), app.as_deref())?;
         log::info!("guard: {combo} in {} ({}) sends: confirm first", field.describe(), app.unwrap_or_default());
         Some(why)
     }
@@ -2023,9 +2038,9 @@ impl Agent {
         if !self.confirm_sends() || !text.contains('\n') {
             return None;
         }
-        let (field, _, _) = ax::focused()?;
+        let (field, held, _) = ax::focused()?;
         let app = crate::apps::front();
-        if !guard::return_sends(&field.role, ax::state_of(&field.label).0, app.as_deref()) {
+        if !guard::return_sends(&field.role, ax::field_name(&field, held.as_deref()), app.as_deref()) {
             return None;
         }
         log::info!("guard: a line break in {} sends: confirm first", field.describe());
@@ -2099,6 +2114,7 @@ impl Agent {
                     );
                 }
                 ReviewOutcome::Stopped => return ("stopped by the user".into(), After::Interrupt),
+                ReviewOutcome::NoOwner(msg) => return (msg, After::Continue),
             }
         }
 
@@ -2835,13 +2851,21 @@ impl Agent {
     }
 
     /// Pause before an action. `waits`: it sends, posts, pays or deletes,
-    /// so it waits for an explicit OK (unless `confirm_sends` is off, when
-    /// it counts down like the rest).
+    /// so it waits for an explicit OK (unless `confirm_sends` is off or
+    /// `unattended` is allow, when it counts down like the rest). No wait is
+    /// longer than `owner_wait_secs`; `unattended = deny` does not wait.
     fn review(&mut self, desc: &str, reason: &str, waits: bool) -> ReviewOutcome {
-        let (secs, waits) = {
+        use crate::config::Unattended;
+        let (secs, waits, deny, limit) = {
             let b = &self.shared.config.read().behavior;
-            (b.review_seconds.max(0.0), waits && b.confirm_sends)
+            let waits = waits && b.confirm_sends && b.unattended != Unattended::Allow;
+            (b.review_seconds.max(0.0), waits, waits && b.unattended == Unattended::Deny, b.owner_wait_secs.max(1.0))
         };
+        if deny {
+            self.log("review", &format!("not run, unattended = deny: {reason}"));
+            self.shared.push_feed(FeedKind::System, format!("Not run (no owner here): {reason}"));
+            return ReviewOutcome::NoOwner(no_owner(None));
+        }
         let review = Review {
             description: desc.to_string(),
             reason: reason.to_string(),
@@ -2859,6 +2883,12 @@ impl Agent {
             // may not be looked at within the countdown.
             if !waits && review.remaining().is_zero() && !(secs > 0.0 && (crate::telegram::hold_reviews() || crate::phone::hold_reviews())) {
                 return ReviewOutcome::Approved;
+            }
+            // Past the countdown, an OK that is waited for (here or on the phone) has a time limit.
+            if review.started.elapsed().as_secs_f32() >= limit.max(secs) {
+                self.log("review", &format!("not run, no OK within {limit:.0} s: {reason}"));
+                self.shared.push_feed(FeedKind::System, format!("Not run (no OK came): {reason}"));
+                return ReviewOutcome::NoOwner(no_owner(Some(limit)));
             }
             match self.rx.recv_timeout(Duration::from_millis(30)) {
                 Ok(AgentCmd::ApproveReview) => return ReviewOutcome::Approved,
@@ -3342,6 +3372,21 @@ mod browser_tests {
         assert_eq!(pick_browser(Some("Safari"), None, Some("Brave Browser"), "open lichess").as_deref(), Some("Safari"));
         assert_eq!(pick_browser(None, None, Some("Brave Browser"), "open lichess").as_deref(), Some("Brave Browser"));
         assert_eq!(pick_browser(None, None, None, "x"), None);
+    }
+}
+
+#[cfg(test)]
+mod no_owner_tests {
+    use super::no_owner;
+
+    #[test]
+    fn an_ok_that_never_came_is_not_run_and_says_what_to_do() {
+        for (w, says) in [(Some(60.0), "within 60 s"), (None, "unattended = deny")] {
+            let m = no_owner(w);
+            assert!(crate::answer::refused(&m) && m.contains(says), "{m}");
+            assert!(!crate::sentinel::owner_held(&m), "the model's call, counted by the loop guard: {m}");
+            assert!(m.contains("finish with done") && m.contains("another way"), "{m}");
+        }
     }
 }
 

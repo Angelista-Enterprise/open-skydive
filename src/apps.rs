@@ -133,7 +133,24 @@ pub fn behind_us() -> Option<String> {
 /// can't be activated.
 #[cfg(target_os = "macos")]
 pub fn activate(name: &str) -> bool {
-    use objc2_app_kit::{NSApplicationActivationOptions, NSApplicationActivationPolicy, NSWorkspace};
+    use objc2_app_kit::NSApplicationActivationOptions;
+    running(name).is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::empty()))
+}
+
+/// The process id of the running app `name` names (as `activate` picks it).
+#[cfg(target_os = "macos")]
+pub fn pid_of(name: &str) -> Option<i32> {
+    Some(running(name)?.processIdentifier())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pid_of(_: &str) -> Option<i32> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn running(name: &str) -> Option<objc2::rc::Retained<objc2_app_kit::NSRunningApplication>> {
+    use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
     let apps = NSWorkspace::sharedWorkspace().runningApplications();
     // Only apps with windows and a Dock icon ("Google Chrome Helper" and
     // background copies can't come to the front); the exact name first.
@@ -152,7 +169,7 @@ pub fn activate(name: &str) -> bool {
             best = Some(app);
         }
     }
-    best.is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::empty()))
+    best
 }
 
 #[cfg(not(target_os = "macos"))]

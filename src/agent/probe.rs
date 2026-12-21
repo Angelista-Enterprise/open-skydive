@@ -74,7 +74,24 @@ impl Agent {
         self.feed.set_active(true);
         let t = Instant::now();
         let (before, before_around, before_in) = (self.listed.clone(), self.around.clone(), self.listed_in.clone());
+        // `"behavior": {"unattended": "deny", "owner_wait_secs": 5}`: a check of the owner's-OK wait sets them for this
+        // call only.
+        let set = req.get("behavior");
+        let saved = self.cfg().behavior.clone();
+        if let Some(b) = set {
+            let mut c = self.shared.config.write();
+            if let Some(u) = b.get("unattended").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+                c.behavior.unattended = u;
+            }
+            if let Some(s) = b.get("owner_wait_secs").and_then(Value::as_f64) {
+                c.behavior.owner_wait_secs = s as f32;
+            }
+        }
         let (result, after) = self.act(&call, false);
+        if set.is_some() {
+            let mut c = self.shared.config.write();
+            (c.behavior.unattended, c.behavior.owner_wait_secs) = (saved.unattended, saved.owner_wait_secs);
+        }
         self.feed.wait_settled(t, SETTLE_MAX);
         self.feed.set_active(false);
         self.shared.set_status(crate::shared::Status::Idle);

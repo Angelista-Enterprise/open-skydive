@@ -402,6 +402,23 @@ pub struct BehaviorConfig {
     /// Test hooks on the bridge (`probe_look`, `probe_act`): the list a model would get and one tool call run as a
     /// model's, with no model. For a bench machine; off by default, so a normal install does not offer them.
     pub probe: bool,
+    /// An action that waits for the owner's OK (it sends, posts, pays or deletes) when no one may be at the Mac: `ask`
+    /// waits up to `owner_wait_secs`, then answers it was not run; `deny` answers that at once; `allow` runs it after
+    /// the review countdown, as "Wait for my OK" off does. `allow` is for a bench user on made-up data only.
+    pub unattended: Unattended,
+    /// The longest wait for the owner's OK (seconds). Without one a task waited for ever and blocked the bench
+    /// (2026-12-21). A minute: time to see the notice and answer from across the room, and a model's turn is not lost.
+    pub owner_wait_secs: f32,
+}
+
+/// `[behavior] unattended`: what an action waiting for the owner's OK does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Unattended {
+    #[default]
+    Ask,
+    Deny,
+    Allow,
 }
 
 impl Default for BehaviorConfig {
@@ -424,6 +441,8 @@ impl Default for BehaviorConfig {
             record_slices: true,
             reflexes: false,
             probe: false,
+            unattended: Unattended::Ask,
+            owner_wait_secs: 60.0,
         }
     }
 }

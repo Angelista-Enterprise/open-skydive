@@ -386,6 +386,27 @@ mod tests {
     }
 
     #[test]
+    fn a_box_is_judged_by_its_name_not_by_what_it_holds() {
+        use crate::ax::{field_name, stated, Element};
+        let boxed = |role: &str, label: String| Element { role: role.into(), label, frame: (0.0, 0.0, 10.0, 10.0) };
+        // A reminder (no name, listed by what it holds) that reads like a message: Return adds it, sends nothing.
+        let held = "Send the invoice to BOX-484";
+        let reminder = boxed("AXTextField", held.into());
+        assert_eq!(field_name(&reminder, Some(held)), "");
+        assert_eq!(send_key("return", "AXTextField", field_name(&reminder, Some(held)), Some("Reminders")), None);
+        let cut = boxed("AXTextArea", "\u{2026}post the parcel today".into());
+        assert_eq!(field_name(&cut, Some("Remember to post the parcel today")), "");
+        // A named box keeps its name, whatever it holds: a message box still sends.
+        let msg = boxed("AXTextArea", stated("Message", Some("hi Mira"), true));
+        assert_eq!(field_name(&msg, Some("hi Mira")), "Message");
+        assert!(send_key("return", "AXTextArea", field_name(&msg, Some("hi Mira")), Some("Google Chrome")).is_some());
+        // Any box in a chat app, named or not.
+        assert!(send_key("return", "AXTextArea", field_name(&boxed("AXTextArea", "hi".into()), Some("hi")), Some("Messages")).is_some());
+        // A button is named as listed.
+        assert_eq!(field_name(&boxed("AXButton", "Send".into()), None), "Send");
+    }
+
+    #[test]
     fn return_on_a_focused_post_button_presses_it() {
         assert!(send_key("return", "AXButton", "Post", None).is_some());
         assert!(send_key("space", "AXButton", "Send", None).is_some());
