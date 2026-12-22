@@ -1073,7 +1073,7 @@ mod mac {
             return said_when(at, date);
         }
         let held = attr(e, "AXValue").and_then(|v| text_of(v.0)).unwrap_or_default();
-        held.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ⏎ ")
+        crate::textmode::one_line(&held)
     }
 
     /// CoreFoundation counts seconds from 2001-01-01 UTC.
@@ -1509,7 +1509,8 @@ mod mac {
             return false;
         }
         let read = |n: &str| attr(f.0, n).and_then(|v| string_of(v.0));
-        let Some(was) = read("AXValue") else { return false };
+        // None in a new, empty note: Notes gives no value until it holds something (mini, 2026-12-22).
+        let was = read("AXValue");
         if read("AXSelectedText").as_deref() == Some(text) {
             return false;
         }
@@ -1518,11 +1519,11 @@ mod mac {
         if unsafe { AXUIElementSetAttributeValue(f.0, key.0, new.0) } != 0 {
             return false;
         }
-        // A late change must not be typed a second time by keys.
+        // A late change, or one that cannot be read, must not be typed a second time by keys.
         (0..10).any(|_| {
             std::thread::sleep(Duration::from_millis(50));
-            read("AXValue").is_none_or(|v| v != was)
-        })
+            read("AXValue") != was
+        }) || was.is_none()
     }
 
     /// Whether `e` is inside a web page.

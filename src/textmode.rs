@@ -230,9 +230,20 @@ fn names(e: &Element, target: &str) -> bool {
     e.label.eq_ignore_ascii_case(target) || (crate::ax::actionable(&e.role) && crate::ax::state_of(&e.label).0.eq_ignore_ascii_case(target))
 }
 
-/// The end of a field's text for a result line: new text goes there. Line breaks stay visible as ⏎.
+/// A field's text on one line, each line break as ⏎, blank lines in a row as one. The break at the end shows too: a
+/// 35B could not see it, typed another one first and left a blank line (bench 2026-12-22).
+pub fn one_line(text: &str) -> String {
+    let mut lines: Vec<String> = text.split('\n').map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+    lines.dedup_by(|a, b| a.is_empty() && b.is_empty());
+    if lines.iter().all(String::is_empty) {
+        return String::new();
+    }
+    lines.join(" ⏎ ").replace("⏎  ⏎", "⏎ ⏎").trim().to_string()
+}
+
+/// The end of a field's text for a result line: new text goes there.
 pub fn end_of(text: &str) -> String {
-    let t = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ⏎ ");
+    let t = one_line(text);
     let n = t.chars().count();
     if n > LABEL_MAX { format!("…{}", t.chars().skip(n - LABEL_MAX).collect::<String>()) } else { t }
 }
@@ -686,7 +697,8 @@ mod tests {
         let other = Around { window: Some("Finder | Downloads".into()), ..was.clone() };
         let many: Vec<Element> = (0..9).map(|i| el("AXButton", &format!("b{i}"), 0.0)).collect();
         assert_eq!(changes(&old, &many, &was, &other, true, false).unwrap(), "Since your last action: the front window is now Finder | Downloads");
-        assert_eq!(end_of("Dear Mira,\n\nthanks"), "Dear Mira, ⏎ thanks");
+        assert_eq!(end_of("Dear Mira,\n\n\nthanks"), "Dear Mira, ⏎ ⏎ thanks");
+        assert_eq!((one_line("a  b\r\nc\n").as_str(), one_line("c").as_str(), one_line(" \n\n").as_str()), ("a b ⏎ c ⏎", "c", ""));
         assert!(end_of(&"x".repeat(90)).starts_with('…'));
     }
 
