@@ -145,11 +145,11 @@ pub fn ellipsize(s: &str, max: usize) -> String {
 }
 
 pub(crate) fn sensitive_prop() -> Value {
-    json!({"type": "boolean", "description": "true if it sends, posts, submits, pays, buys, shares or deletes; the user reviews first"})
+    json!({"type": "boolean", "description": "true if it sends, posts, submits, pays, buys, shares or deletes"})
 }
 
 pub(crate) fn reason_prop() -> Value {
-    json!({"type": "string"})
+    json!({"type": "string", "description": "if sensitive"})
 }
 
 fn xy() -> Value {
@@ -318,8 +318,14 @@ fn req_num(v: &Value, k: &str) -> Result<f64> {
     num(v, k).ok_or_else(|| anyhow!("missing number '{k}'"))
 }
 
+/// A number counts as its text: Qwen's call format has no types, so a local server hands `95` over as a number, and a
+/// 35B was refused 20 times for typing it (bench 2026-12-22).
 fn string(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(|s| s.as_str()).map(str::to_string)
+    match v.get(k)? {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 fn req_str(v: &Value, k: &str) -> Result<String> {
@@ -577,6 +583,15 @@ mod tests {
         assert_eq!(notches(-10000.0), -MAX_PIXEL_NOTCHES);
         let p = parse(&call("scroll", json!({"x": 500, "y": 500, "dy": -800}))).unwrap();
         assert!(matches!(p.action, Action::Scroll { dy: -12, .. }), "{:?}", p.action);
+    }
+
+    #[test]
+    fn a_number_is_typed_and_pressed_as_its_text() {
+        let p = parse(&call("type_text", json!({"text": 95}))).unwrap();
+        assert!(matches!(&p.action, Action::Type { text } if text == "95"), "{:?}", p.action);
+        let p = parse(&call("key", json!({"combo": 9}))).unwrap();
+        assert!(matches!(&p.action, Action::Key { combo } if combo == "9"), "{:?}", p.action);
+        assert!(parse(&call("type_text", json!({}))).is_err());
     }
 
     fn call(name: &str, args: Value) -> ToolCall {

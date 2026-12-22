@@ -273,9 +273,12 @@ pub fn keypad_digit(target: &str, listed: &[Element]) -> bool {
 }
 
 /// The control a click's `to` means, as a click on it. Ids start at 1: a 35B filled in 0 for `not a drag` and was
-/// refused until the loop stop (bench 2026-12-22).
+/// refused until the loop stop, and the local one wrote "none" (bench 2026-12-22).
 pub fn drop_call(call: &ToolCall) -> Option<ToolCall> {
-    let to = call.args.get("to").filter(|v| call.name == "click" && !v.is_null() && v.as_u64() != Some(0) && !matches!(v.as_str(), Some("" | "0")))?;
+    let blank = |s: &str| matches!(s.trim().to_lowercase().as_str(), "" | "0" | "none" | "null" | "false");
+    let to = call.args.get("to").filter(|v| {
+        call.name == "click" && !v.is_null() && !v.is_boolean() && v.as_u64() != Some(0) && !v.as_str().is_some_and(blank)
+    })?;
     let args = if to.is_u64() { json!({"id": to}) } else { json!({"target": to}) };
     Some(ToolCall { args, ..call.clone() })
 }
@@ -324,9 +327,9 @@ pub fn specs(mut specs: Vec<ToolSpec>, looks: bool) -> Vec<ToolSpec> {
         let (x, y) = (s.parameters["properties"]["x"].clone(), s.parameters["properties"]["y"].clone());
         let target = s.parameters["properties"]["target"].clone();
         s.description = if looks {
-            "Click a control of the newest list by its id and its label as target; on a turn with a screenshot and no list, by x and y. clicks 2 opens a file or folder."
+            "Click a control of the newest list by its id and its label as target; on a turn with a screenshot and no list, by x and y. clicks 2 opens a file or folder. Leave out every other field you do not need."
         } else {
-            "Click a control of the newest list by its id and its label as target. clicks 2 opens a file or folder."
+            "Click a control of the newest list by its id and its label as target. clicks 2 opens a file or folder. Leave out every other field you do not need."
         };
         s.parameters = json!({"type": "object", "properties": {
             "id": {"type": "integer"},
@@ -462,6 +465,14 @@ fn reachable<'a>(e: &'a Element, elements: &'a [Element], on_top: impl Fn(&Eleme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_to_that_says_none_is_no_drag() {
+        for v in [json!("none"), json!("None"), json!("null"), json!(""), json!(0), json!(false), Value::Null] {
+            assert!(drop_call(&call(json!({"id": 1, "target": "a", "to": v}))).is_none(), "{v}");
+        }
+        assert!(drop_call(&call(json!({"id": 1, "target": "a", "to": 2}))).is_some());
+    }
 
     fn el(role: &str, label: &str, x: f64) -> Element {
         Element { role: role.into(), label: label.into(), frame: (x, 10.0, 20.0, 10.0) }
