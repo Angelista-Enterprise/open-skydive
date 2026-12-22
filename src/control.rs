@@ -15,6 +15,13 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 
+/// Between a held key and the click it goes with.
+const HOLD_LEAD: Duration = Duration::from_millis(30);
+/// A drag's pointer path: this many steps, one each tick (about 0.4 s), then the pause over the target.
+const DRAG_STEPS: u32 = 30;
+const DRAG_TICK: Duration = Duration::from_millis(12);
+const DROP_PAUSE: Duration = Duration::from_millis(250);
+
 pub struct Controller {
     backend: Backend,
     shared: Arc<Shared>,
@@ -297,6 +304,22 @@ impl Controller {
         Ok(())
     }
 
+    /// A click with a key kept pressed (cmd adds a row to a selection, shift extends it), or a plain one.
+    pub fn click_holding(&mut self, x: i32, y: i32, button: Button, count: u32, hold: Option<&str>) -> Result<()> {
+        let Some(key) = hold.map(name_to_key).transpose()? else { return self.click(x, y, button, count) };
+        self.move_to(x, y)?;
+        self.check()?;
+        let (x, y) = self.clamp(x, y);
+        let _busy = BusyGuard::new(&self.shared);
+        Self::raw_key(&mut self.backend, key, Direction::Press)?;
+        // The click takes the held keys from the window server: let the key arrive first.
+        std::thread::sleep(HOLD_LEAD);
+        let r = Self::raw_click(&mut self.backend, x, y, button, count.clamp(1, 3));
+        std::thread::sleep(HOLD_LEAD);
+        Self::raw_key(&mut self.backend, key, Direction::Release)?;
+        r
+    }
+
     pub fn click(&mut self, x: i32, y: i32, button: Button, count: u32) -> Result<()> {
         self.move_to(x, y)?;
         self.check()?;
@@ -339,11 +362,29 @@ impl Controller {
             Self::raw_button(&mut self.backend, Button::Left, Direction::Press)?;
         }
         std::thread::sleep(Duration::from_millis(60));
-        let r = self.move_to(to.0, to.1);
-        std::thread::sleep(Duration::from_millis(60));
+        let r = self.drag_path(from, to);
+        // The target shows that it takes the drop before the button is let go.
+        std::thread::sleep(DROP_PAUSE);
         let _busy = BusyGuard::new(&self.shared);
         Self::raw_button(&mut self.backend, Button::Left, Direction::Release)?;
         r
+    }
+
+    /// The pointer from `from` to `to` in small steps whatever the mouse speed is: an app starts a drag only after
+    /// several drag events, and one jump gives it one.
+    fn drag_path(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
+        let to = self.clamp(to.0, to.1);
+        for i in 1..=DRAG_STEPS {
+            self.check()?;
+            let t = ease_in_out(i as f32 / DRAG_STEPS as f32);
+            let at = |a: i32, b: i32| (a as f32 + (b - a) as f32 * t).round() as i32;
+            let (x, y) = (at(from.0, to.0), at(from.1, to.1));
+            let _busy = BusyGuard::new(&self.shared);
+            Self::raw_move(&mut self.backend, x, y)?;
+            self.shared.set_agent_pos(x, y);
+            std::thread::sleep(DRAG_TICK);
+        }
+        Ok(())
     }
 
     pub fn scroll(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {

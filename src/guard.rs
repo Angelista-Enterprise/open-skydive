@@ -319,13 +319,13 @@ mod tests {
         ));
         // The model flagged it as sending or deleting: that waits for an OK.
         assert!(matches!(
-            check(&planned(Action::Click { at: Some((1.0, 1.0)), button: "left".into(), clicks: 1, target: None }, true)),
+            check(&planned(Action::Click { at: Some((1.0, 1.0)), button: "left".into(), clicks: 1, target: None, hold: None }, true)),
             Verdict::Confirm(_)
         ));
     }
 
     fn click(target: &str) -> Action {
-        Action::Click { at: Some((1.0, 1.0)), button: "left".into(), clicks: 1, target: Some(target.into()) }
+        Action::Click { at: Some((1.0, 1.0)), button: "left".into(), clicks: 1, target: Some(target.into()), hold: None }
     }
 
     #[test]

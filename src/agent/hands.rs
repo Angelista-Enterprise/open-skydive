@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 /// returns at once. As the fastest tier's turn settle.
 const ANSWER_SETTLE: Duration = Duration::from_millis(700);
 
+/// How long an action that shows nothing yet gets before it is said to have done nothing.
+const LATE: Duration = Duration::from_millis(500);
+
 struct Eyes<'a>(&'a mut Agent);
 
 impl Hands for Eyes<'_> {
@@ -19,6 +22,11 @@ impl Hands for Eyes<'_> {
             self.0.feed.wait_settled(t, ANSWER_SETTLE);
         }
         Seen { list: self.0.read_list().0, around: crate::textmode::Around::read(ax::screen_key(None)) }
+    }
+
+    fn later(&mut self) -> Option<Seen> {
+        std::thread::sleep(LATE);
+        Some(self.look())
     }
 
     /// Only a control pressed through Accessibility that is still on top (never a covered one).

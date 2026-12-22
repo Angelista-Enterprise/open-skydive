@@ -106,7 +106,7 @@ fn run(path: &str, rounds: usize, task: &str, text: bool) -> Result<()> {
         // The text row is a real text-mode turn: its tools and its prompt section.
         let (system, tools) = match width {
             Some(_) => (SYSTEM.to_string(), tools.clone()),
-            None => (format!("{SYSTEM}{}", crate::textmode::PROMPT), crate::textmode::specs(tools.clone())),
+            None => (format!("{SYSTEM}{}\n", crate::textmode::PROMPT), crate::textmode::specs(tools.clone(), false)),
         };
         let messages = [Message::User(parts)];
         let mut body = client.build_body(&Request { system: &system, messages: &messages, tools: &tools });

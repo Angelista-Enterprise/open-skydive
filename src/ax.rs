@@ -553,6 +553,34 @@ pub fn as_text_box(role: &str, edits: impl FnOnce() -> bool) -> bool {
     MAYBE_TEXT.contains(&role) && edits()
 }
 
+/// `now` with the date or the time (`date`) that `text` says put in it, as people write one: `5 March 2027`, `March 5`,
+/// `2027-03-05`, `5/3/2027` (in the Mac's order, `day_first`), `9:30`, `9:30 pm`. None when it says none.
+pub fn when(text: &str, now: chrono::NaiveDateTime, date: bool, day_first: bool) -> Option<chrono::NaiveDateTime> {
+    use chrono::{Datelike, NaiveDate, NaiveTime};
+    let t = text.trim().replace(',', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    if !date {
+        let time = ["%H:%M", "%H:%M:%S", "%I:%M %p", "%I:%M%p"].iter().find_map(|f| NaiveTime::parse_from_str(&t, f).ok())?;
+        return Some(now.date().and_time(time));
+    }
+    let numbers = if day_first { "%d/%m/%Y" } else { "%m/%d/%Y" };
+    let with_year = format!("{t} {}", now.year());
+    let read = |s: &str| ["%d %B %Y", "%B %d %Y", "%Y-%m-%d", numbers].iter().find_map(|f| NaiveDate::parse_from_str(s, f).ok());
+    let day = read(&t.replace(['.', '-'], "/")).or_else(|| read(&t)).or_else(|| read(&with_year))?;
+    // `5/3/27` is not the year 27.
+    (day.year() >= 1000).then(|| day.and_time(now.time()))
+}
+
+/// The text that names the control at `frame` on its row: the nearest one to its left that ends in a colon (`Starts:`).
+pub fn row_name(frame: (f64, f64, f64, f64), texts: &[Element]) -> Option<String> {
+    let (x, y, _, h) = frame;
+    let end = |t: &Element| t.frame.0 + t.frame.2;
+    texts
+        .iter()
+        .filter(|t| t.label.len() > 1 && t.label.ends_with(':') && end(t) <= x + 4.0 && ((t.frame.1 + t.frame.3 / 2.0) - (y + h / 2.0)).abs() <= 8.0)
+        .max_by(|a, b| end(a).total_cmp(&end(b)))
+        .map(|t| t.label.trim_end_matches(':').trim().to_string())
+}
+
 /// Roles that take typed text.
 pub fn takes_text(role: &str) -> bool {
     matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
@@ -633,13 +661,44 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    board_labels, can_press, controls_near, element_at, focused, full_screen, labelled_near, named_on_screen, on_top, press,
-    screen_key, trusted, web_area, window_list,
+    board_labels, can_press, controls_near, element_at, focused, full_screen, insert, labelled_near, named_on_screen, on_top,
+    press, reaches, screen_key, set_when, trusted, uncover, web_area, window_list,
 };
 #[cfg(not(target_os = "macos"))]
 pub fn window_list() -> (Vec<Element>, bool) {
     (Vec::new(), false)
 }
+/// Where to take hold of `e` to drag it: its name or icon. The empty part of a row in a file list starts a selection
+/// there, not a drag.
+pub fn grip(e: &Element) -> (f64, f64) {
+    let name = matches!(e.role.as_str(), "AXRow" | "AXCell").then(|| grip_in(e, &window_list().0));
+    name.filter(|&p| reaches(e, p)).unwrap_or_else(|| spot(e))
+}
+
+/// Where a click on `e` goes: its centre, else a part of it that something else does not cover. A system prompt lay
+/// over the middle of Finder's rows and every click on one was refused (bench 2026-12-21).
+pub fn spot(e: &Element) -> (f64, f64) {
+    spot_in(e, |p| reaches(e, p)).unwrap_or(e.center())
+}
+
+/// The first point of `e` that is `free`: the centre, then its ends from the left (where a name starts), then above
+/// and below the middle.
+fn spot_in(e: &Element, free: impl Fn((f64, f64)) -> bool) -> Option<(f64, f64)> {
+    let (x, y, w, h) = e.frame;
+    let end = (w / 4.0).min(12.0);
+    let at = |fx: f64, fy: f64| (x + w * fx, y + h * fy);
+    let (mid, left, right) = (y + h / 2.0, x + end, x + w - end);
+    let points = [e.center(), (left, mid), at(0.25, 0.5), at(0.75, 0.5), (right, mid), at(0.5, 0.2), at(0.5, 0.8)];
+    points.into_iter().find(|&p| free(p))
+}
+
+fn grip_in(e: &Element, all: &[Element]) -> (f64, f64) {
+    let name = state_of(&e.label).0;
+    let inside = |t: &&Element| t.role != e.role && t.frame.2 < e.frame.2 && e.contains(t.center()) && state_of(&t.label).0 == name;
+    // A name's box can be as wide as its column: the text starts at its left.
+    all.iter().find(inside).map_or(e.center(), |t| (t.frame.0 + (t.frame.2 / 2.0).min(12.0), t.center().1))
+}
+
 #[cfg(target_os = "macos")]
 pub use mac::front_modal;
 #[cfg(not(target_os = "macos"))]
@@ -771,6 +830,22 @@ pub fn on_top(_: &Element) -> bool {
     true
 }
 #[cfg(not(target_os = "macos"))]
+pub fn reaches(_: &Element, _: (f64, f64)) -> bool {
+    true
+}
+#[cfg(not(target_os = "macos"))]
+pub fn uncover(_: &Element) -> Result<(), String> {
+    Ok(())
+}
+#[cfg(not(target_os = "macos"))]
+pub fn insert(_: &str) -> bool {
+    false
+}
+#[cfg(not(target_os = "macos"))]
+pub fn set_when(_: &str) -> Option<String> {
+    None
+}
+#[cfg(not(target_os = "macos"))]
 pub fn named_on_screen(_: Option<(f64, f64)>) -> Vec<Element> {
     Vec::new()
 }
@@ -840,6 +915,12 @@ mod mac {
     unsafe extern "C" {
         static kCFBooleanTrue: CFTypeRef;
         static kCFBooleanFalse: CFTypeRef;
+        fn CFDateGetTypeID() -> usize;
+        fn CFDateGetAbsoluteTime(d: CFTypeRef) -> f64;
+        fn CFDateCreate(alloc: CFTypeRef, at: f64) -> CFTypeRef;
+        fn CFLocaleCopyCurrent() -> CFTypeRef;
+        fn CFDateFormatterCreate(alloc: CFTypeRef, locale: CFTypeRef, date: isize, time: isize) -> CFTypeRef;
+        fn CFDateFormatterGetFormat(f: CFTypeRef) -> CFTypeRef;
         fn CFNumberGetTypeID() -> usize;
         fn CFNumberGetValue(n: CFTypeRef, kind: isize, out: *mut c_void) -> bool;
         fn CFRelease(r: CFTypeRef);
@@ -988,11 +1069,96 @@ mod mac {
     /// new line that was there). Raw, not attr_string: that joins the lines first, so no ⏎ was ever shown (proof run
     /// 2026-12-19).
     fn held(e: CFTypeRef) -> String {
+        if let Some((at, date)) = date_field(e) {
+            return said_when(at, date);
+        }
         let held = attr(e, "AXValue").and_then(|v| text_of(v.0)).unwrap_or_default();
         held.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ⏎ ")
     }
 
+    /// CoreFoundation counts seconds from 2001-01-01 UTC.
+    const CF_EPOCH: i64 = 978_307_200;
+    /// The year, month and day bits of AXDateTimeComponents (NSDatePicker's elements).
+    const DATE_PARTS: i64 = 0xe0;
+
+    /// A native date field's value in local time, and whether it takes a date (else a time). Calendar's Starts and
+    /// Ends are two each; not listed at all, a 35B had no way to set an event's day (bench 2026-12-21).
+    fn date_field(e: CFTypeRef) -> Option<(chrono::NaiveDateTime, bool)> {
+        let parts = attr(e, "AXDateTimeComponents").and_then(|v| int_of(v.0))?;
+        let v = attr(e, "AXValue")?;
+        // SAFETY: reads the type of a live reference before reading it as a date.
+        let at = unsafe { (CFGetTypeID(v.0) == CFDateGetTypeID()).then(|| CFDateGetAbsoluteTime(v.0)) }?;
+        let at = chrono::DateTime::from_timestamp(at as i64 + CF_EPOCH, 0)?.with_timezone(&chrono::Local).naive_local();
+        Some((at, parts & DATE_PARTS != 0))
+    }
+
+    fn said_when(at: chrono::NaiveDateTime, date: bool) -> String {
+        at.format(if date { "%-d %B %Y" } else { "%H:%M" }).to_string()
+    }
+
+    /// Whether this Mac writes the day before the month.
+    fn day_first() -> bool {
+        // SAFETY: both create calls return owned references; the format string belongs to the formatter, which lives
+        // until the end of the function. Style 1 is short, 0 is none.
+        let (locale, f);
+        let format = unsafe {
+            locale = Owned(CFLocaleCopyCurrent());
+            f = Owned(CFDateFormatterCreate(std::ptr::null(), locale.0, 1, 0));
+            if f.0.is_null() { None } else { string_of(CFDateFormatterGetFormat(f.0)) }
+        };
+        format.is_none_or(|s| s.find('d') < s.find('M'))
+    }
+
+    /// Typing into the focused native date field: the date or time `text` says is set as its value (keys go to the
+    /// part under the last click, so `5 March 2027` typed there is lost). What it holds then. None: not such a field,
+    /// or no date in `text`.
+    pub fn set_when(text: &str) -> Option<String> {
+        let f = attr(focused_app()?.0, "AXFocusedUIElement")?;
+        let (now, date) = date_field(f.0)?;
+        let at = super::when(text, now, date, day_first())?.and_local_timezone(chrono::Local).earliest()?;
+        let key = cfstr("AXValue");
+        // SAFETY: creates an owned date and sets it on a live element.
+        unsafe {
+            let v = Owned(CFDateCreate(std::ptr::null(), (at.timestamp() - CF_EPOCH) as f64));
+            AXUIElementSetAttributeValue(f.0, key.0, v.0);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        date_field(f.0).map(|(at, date)| said_when(at, date))
+    }
+
+    /// The name an unnamed control has on screen: its title element, or the text before it on its row (`Repeat:` before
+    /// a pop-up that says only `Never`).
+    fn titled(e: CFTypeRef) -> Option<String> {
+        if let Some(s) = attr(e, "AXTitleUIElement").and_then(|t| attr_string(t.0, "AXValue").or_else(|| attr_string(t.0, "AXTitle"))) {
+            return Some(s.trim_end_matches(':').trim().to_string()).filter(|s| !s.is_empty());
+        }
+        let at = frame(e)?;
+        let mut holder = attr(e, "AXParent")?;
+        let mut kids = children(holder.0);
+        if kids.len() == 1 {
+            holder = attr(holder.0, "AXParent")?;
+            kids = children(holder.0);
+        }
+        let texts: Vec<Element> = kids
+            .iter()
+            .take(80)
+            .filter(|k| attr_string(k.0, "AXRole").as_deref() == Some("AXStaticText"))
+            .filter_map(|k| Some(Element { role: "AXStaticText".into(), label: attr_string(k.0, "AXValue")?, frame: frame(k.0)? }))
+            .collect();
+        super::row_name(at, &texts)
+    }
+
     fn name(e: CFTypeRef, role: &str) -> String {
+        if matches!(role, "AXCheckBox" | "AXPopUpButton" | "AXTextField" | "AXComboBox")
+            && ["AXTitle", "AXDescription", "AXPlaceholderValue"].iter().all(|n| attr_string(e, n).is_none())
+            && let Some(t) = titled(e)
+        {
+            return match date_field(e) {
+                Some((_, true)) => format!("{t} date"),
+                Some((_, false)) => format!("{t} time"),
+                None => t,
+            };
+        }
         // A field's value is what was typed, not its name.
         let value = if matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField") {
             "AXPlaceholderValue"
@@ -1039,6 +1205,9 @@ mod mac {
             && let Some(sub) = attr_string(e, "AXSubrole").filter(|s| super::SUBROLES.contains(&s.as_str()))
         {
             return sub;
+        }
+        if role == "AXDateTimeArea" && settable(e, "AXValue") {
+            return "AXTextField".into();
         }
         if super::as_text_box(&role, || attr(e, "AXNumberOfCharacters").is_some() && settable(e, "AXValue")) {
             return "AXTextField".into();
@@ -1111,7 +1280,16 @@ mod mac {
     fn read_window() -> ((Vec<Element>, bool), bool) {
         let win = front_window();
         let areas = win.as_ref().map(content_areas).unwrap_or_default();
-        let listed = scan(win, 300, |_| true);
+        let mut menus = Vec::new();
+        let listed = scan(win, 300, |_| true, Some(&mut menus));
+        // An open menu takes every click and key until it closes: only its items can be used now. Finder's 40 items
+        // under its 60 rows were cut off at the list's end (bench 2026-12-21).
+        for m in menus {
+            let items = scan(Some(m), 300, |_| true, None);
+            if items.iter().any(on_top) {
+                return ((items, false), false);
+            }
+        }
         let unreadable = super::unreadable(&areas, &listed);
         ((listed, unreadable), areas.is_empty())
     }
@@ -1167,7 +1345,8 @@ mod mac {
         })?;
         let secure = attr_string(f.0, "AXSubrole").as_deref() == Some("AXSecureTextField");
         // The raw value, whitespace kept for the caller to normalise.
-        let value = attr(f.0, "AXValue").and_then(|v| if super::takes_text(&e.role) { text_of(v.0) } else { string_of(v.0) });
+        let when = date_field(f.0).map(|(at, date)| said_when(at, date));
+        let value = when.or_else(|| attr(f.0, "AXValue").and_then(|v| if super::takes_text(&e.role) { text_of(v.0) } else { string_of(v.0) }));
         Some((e, value, secure))
     }
 
@@ -1206,13 +1385,13 @@ mod mac {
     }
 
     /// Press `target` (an element a click check confirmed) through
-    /// Accessibility, without moving the pointer. Looks it up again at its
-    /// centre and presses only the element with the same role and frame.
+    /// Accessibility, without moving the pointer. Looks it up again where a
+    /// click would go and presses only the element with the same role and frame.
     pub fn press(target: &Element) -> Result<(), &'static str> {
         if !super::pressable(&target.role) {
             return Err("not a button or link");
         }
-        let (cx, cy) = target.center();
+        let (cx, cy) = super::spot(target);
         let h = hit(cx, cy).ok_or("nothing there")?;
         let mut cur = retained(h.0);
         for _ in 0..5 {
@@ -1242,18 +1421,120 @@ mod mac {
     /// covered by an open dialog, menu or popover. True when nothing can be
     /// read there (no reason to drop it).
     pub fn on_top(target: &Element) -> bool {
-        let (cx, cy) = target.center();
-        let Some(h) = hit(cx, cy) else { return true };
+        reaches(target, target.center())
+    }
+
+    /// [`on_top`] for a click at `p`.
+    pub fn reaches(target: &Element, p: (f64, f64)) -> bool {
+        let Some(h) = hit(p.0, p.1) else { return true };
+        // Our own bar or chat gives way to the click (`Agent::clear_way`).
+        if pid_of(h.0) == Some(std::process::id() as i32) {
+            return true;
+        }
+        let is_it = |e: CFTypeRef| role_of(e) == target.role && frame(e).is_some_and(|f| super::same_frame(f, target.frame));
         let mut cur = retained(h.0);
         for _ in 0..6 {
-            if role_of(cur.0) == target.role
-                && frame(cur.0).is_some_and(|f| super::same_frame(f, target.frame))
-            {
+            if is_it(cur.0) {
                 return true;
             }
             match attr(cur.0, "AXParent") {
                 Some(p) => cur = p,
                 None => break,
+            }
+        }
+        // An app may answer with what holds the control: in the Open panel a hit on the search field gives the split
+        // view around it (2026-12-22). What covers a control does not hold it. A page's own hit-test is exact.
+        if in_page(h.0) {
+            return false;
+        }
+        let at = |e: CFTypeRef| frame(e).is_some_and(|(x, y, w, h)| p.0 >= x && p.0 <= x + w && p.1 >= y && p.1 <= y + h);
+        let mut level = vec![h];
+        for _ in 0..4 {
+            level = level.iter().flat_map(|e| children(e.0)).take(200).filter(|k| at(k.0)).collect();
+            if level.iter().any(|k| is_it(k.0)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn pid_of(e: CFTypeRef) -> Option<i32> {
+        let mut pid = 0;
+        // SAFETY: `e` is a live AXUIElement; `pid` outlives the call.
+        (unsafe { AXUIElementGetPid(e, &mut pid) } == 0 && pid > 0).then_some(pid)
+    }
+
+    /// Makes `target`, a control of the front window, something a click can reach. A window of another app that lies
+    /// over the front app's window is put behind it (the front app can have the keys while its window is behind); one
+    /// that stays (a system prompt) leaves the parts it does not cover ([`super::spot`]). Err: what covers it, empty
+    /// when that is not known.
+    pub fn uncover(target: &Element) -> Result<(), String> {
+        if on_top(target) {
+            return Ok(());
+        }
+        let (cx, cy) = target.center();
+        let over = || hit(cx, cy).and_then(|h| pid_of(h.0));
+        let front = focused_app().and_then(|a| pid_of(a.0));
+        if over().is_some_and(|p| Some(p) != front)
+            && let Some(w) = front_window()
+        {
+            let raise = cfstr("AXRaise");
+            // SAFETY: both are live owned references; an element without the action returns an error.
+            unsafe { AXUIElementPerformAction(w.0, raise.0) };
+            std::thread::sleep(Duration::from_millis(200));
+            log::info!("ax: raised the front window over another app's");
+            if on_top(target) {
+                return Ok(());
+            }
+        }
+        if super::spot_in(target, |p| reaches(target, p)).is_some() {
+            return Ok(());
+        }
+        Err(if over() == front {
+            element_at(cx, cy).map(|e| e.describe()).unwrap_or_default()
+        } else {
+            // SAFETY: a plain constructor; the new reference is owned.
+            let app = over().map(|p| Owned(unsafe { AXUIElementCreateApplication(p) }));
+            let name = app.and_then(|a| attr_string(a.0, "AXTitle")).filter(|n| !n.is_empty());
+            name.map(|n| format!("a window of {n}")).unwrap_or_default()
+        })
+    }
+
+    /// Puts `text` at the caret of the focused native text area as one edit, so macOS does not change it on the way:
+    /// typed by keys, `tape` on a new line became `Tape` (bench 2026-12-21). False when that is not possible or did
+    /// nothing: then the keys type it.
+    pub fn insert(text: &str) -> bool {
+        let Some(f) = focused_app().and_then(|a| attr(a.0, "AXFocusedUIElement")) else { return false };
+        if role_of(f.0) != "AXTextArea" || !settable(f.0, "AXSelectedText") || in_page(f.0) {
+            return false;
+        }
+        let read = |n: &str| attr(f.0, n).and_then(|v| string_of(v.0));
+        let Some(was) = read("AXValue") else { return false };
+        if read("AXSelectedText").as_deref() == Some(text) {
+            return false;
+        }
+        let (key, new) = (cfstr("AXSelectedText"), cfstr(text));
+        // SAFETY: `f`, `key` and `new` are live owned references.
+        if unsafe { AXUIElementSetAttributeValue(f.0, key.0, new.0) } != 0 {
+            return false;
+        }
+        // A late change must not be typed a second time by keys.
+        (0..10).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            read("AXValue").is_none_or(|v| v != was)
+        })
+    }
+
+    /// Whether `e` is inside a web page.
+    fn in_page(e: CFTypeRef) -> bool {
+        let mut cur = retained(e);
+        for _ in 0..40 {
+            match attr(cur.0, "AXParent") {
+                Some(p) => cur = p,
+                None => return false,
+            }
+            if attr_string(cur.0, "AXRole").as_deref() == Some("AXWebArea") {
+                return true;
             }
         }
         false
@@ -1306,42 +1587,56 @@ mod mac {
 
     /// Labelled texts and controls in the front window (for aim checks).
     pub fn named_on_screen(at: Option<(f64, f64)>) -> Vec<Element> {
-        scan(window_at(at), 300, |_| true)
+        scan(window_at(at), 300, |_| true, None)
     }
 
     /// One-character texts (a-h, 1-8): a board's edge labels, if any.
     pub fn board_labels() -> Vec<Element> {
-        scan(front_window(), 120, |l| {
+        let one = |l: &str| {
             let mut c = l.chars();
             c.next().is_some_and(|c| "abcdefgh12345678".contains(c.to_ascii_lowercase())) && c.next().is_none()
-        })
+        };
+        scan(front_window(), 120, one, None)
     }
 
     /// Labelled controls and texts in the front window whose label passes
-    /// `keep`, at most `cap` of them, within 400 ms.
-    fn scan(win: Option<Owned>, cap: usize, keep: impl Fn(&str) -> bool) -> Vec<Element> {
+    /// `keep`, at most `cap` of them, within 400 ms. An app's own menus that are drawn go into `menus` (not a web
+    /// page's: its menu is part of the page).
+    fn scan(win: Option<Owned>, cap: usize, keep: impl Fn(&str) -> bool, mut menus: Option<&mut Vec<Owned>>) -> Vec<Element> {
         let Some(win) = win else { return Vec::new() };
         let deadline = Instant::now() + Duration::from_millis(400);
         let mut out = Vec::new();
-        let mut stack = vec![retained(win.0)];
+        let mut stack = vec![(retained(win.0), false)];
         let mut seen = 0;
-        while let Some(e) = stack.pop() {
+        while let Some((e, in_page)) = stack.pop() {
             seen += 1;
             if seen > 6000 || Instant::now() > deadline || out.len() > cap {
                 break;
             }
             let role = role_of(e.0);
+            let in_page = in_page || role == "AXWebArea";
+            if role == "AXMenu" && !in_page {
+                // A closed submenu is in the tree with no size.
+                if !frame(e.0).is_some_and(|f| f.2 > 1.0 && f.3 > 1.0) {
+                    continue;
+                }
+                if let Some(m) = menus.as_deref_mut() {
+                    m.push(retained(e.0));
+                }
+            }
             if (actionable(&role) || role == "AXStaticText")
                 && let Some(frame) = frame(e.0)
             {
+                // An item shown only while option is held (Always Open With) follows the one it replaces, at its place.
+                let alternate = |last: &Element| role == "AXMenuItem" && last.role == role && super::same_frame(last.frame, frame);
                 let l = label(e.0, &role);
                 let l = l.trim();
-                if !l.is_empty() && keep(l) {
+                if !l.is_empty() && keep(l) && !out.last().is_some_and(alternate) {
                     out.push(Element { role, label: l.to_string(), frame });
                 }
             }
             // Reversed onto the stack, so they come off in reading order (a table listed bottom row first).
-            stack.extend(children(e.0).into_iter().rev());
+            stack.extend(children(e.0).into_iter().rev().map(|k| (k, in_page)));
         }
         out
     }
@@ -1439,7 +1734,7 @@ mod mac {
             None => return None,
         };
         let title = attr_string(front.0, "AXTitle").unwrap_or_default();
-        Some((title, scan(Some(front), 20, |_| true)))
+        Some((title, scan(Some(front), 20, |_| true, None)))
     }
 
     /// The app with focus. The system-wide question gives nothing to some processes (one started from a shell,
@@ -1533,6 +1828,54 @@ mod tests {
         let (exact, named) = best_named("Messaging", &cards);
         assert!(named.len() == 1 && named[0].role == "AXButton", "{exact} {named:?}");
         assert!(best_named("Quantum", &cards).1.is_empty());
+    }
+
+    #[test]
+    fn a_date_or_time_is_read_as_people_write_it() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).and_then(|d| d.and_hms_opt(19, 0, 0)).unwrap();
+        let day = |s: &str, day_first| when(s, now, true, day_first).map(|d| d.format("%Y-%m-%d %H:%M").to_string());
+        for s in ["5 March 2027", "March 5, 2027", "5 Mar 2027", "2027-03-05", "5/3/2027", "05-03-2027", "5 march 2027\n"] {
+            assert_eq!(day(s, true).as_deref(), Some("2027-03-05 19:00"), "{s}");
+        }
+        assert_eq!(day("3/5/2027", false).as_deref(), Some("2027-03-05 19:00"));
+        assert_eq!(day("5 March", true).as_deref(), Some("2026-03-05 19:00"));
+        assert!(day("tomorrow", true).is_none() && day("5/3/27", true).is_none() && day("5", true).is_none());
+        let time = |s: &str| when(s, now, false, true).map(|d| d.format("%Y-%m-%d %H:%M").to_string());
+        assert_eq!(time("9:30").as_deref(), Some("2026-12-22 09:30"));
+        assert_eq!(time("9:30 PM").as_deref(), Some("2026-12-22 21:30"));
+        assert!(time("5 March 2027").is_none());
+    }
+
+    #[test]
+    fn an_unnamed_control_takes_the_text_before_it() {
+        let texts = [
+            el("AXStaticText", "Starts:", 10.0, 100.0, 50.0, 16.0),
+            el("AXStaticText", "Repeat:", 10.0, 130.0, 50.0, 16.0),
+            el("AXStaticText", "to", 150.0, 100.0, 10.0, 16.0),
+        ];
+        assert_eq!(row_name((70.0, 98.0, 60.0, 22.0), &texts).as_deref(), Some("Starts"));
+        assert_eq!(row_name((170.0, 98.0, 60.0, 22.0), &texts).as_deref(), Some("Starts"), "the second field of the row");
+        assert_eq!(row_name((70.0, 160.0, 60.0, 22.0), &texts), None);
+        assert_eq!(row_name((0.0, 130.0, 8.0, 16.0), &texts), None, "a text after it is not its name");
+    }
+
+    #[test]
+    fn a_row_is_dragged_by_its_name() {
+        let row = el("AXRow", "a.txt: selected", 0.0, 100.0, 600.0, 20.0);
+        let name = el("AXStaticText", "a.txt", 40.0, 102.0, 200.0, 16.0);
+        let other = el("AXStaticText", "a.txt", 40.0, 140.0, 200.0, 16.0);
+        assert_eq!(grip_in(&row, &[other.clone(), row.clone(), name]), (52.0, 110.0));
+        assert_eq!(grip_in(&row, &[other, row.clone()]), row.center());
+    }
+
+    #[test]
+    fn a_covered_middle_leaves_the_ends() {
+        let row = el("AXCell", "a.txt", 100.0, 100.0, 400.0, 20.0);
+        assert_eq!(spot_in(&row, |_| true), Some((300.0, 110.0)), "the centre when it is free");
+        // A prompt over x 250 to 510: the left end, never a point under it.
+        assert_eq!(spot_in(&row, |p| !(250.0..510.0).contains(&p.0)), Some((112.0, 110.0)));
+        assert_eq!(spot_in(&row, |p| p.0 > 450.0), Some((488.0, 110.0)));
+        assert_eq!(spot_in(&row, |_| false), None, "all of it covered");
     }
 
     #[test]

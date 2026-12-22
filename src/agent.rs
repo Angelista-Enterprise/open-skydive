@@ -1051,7 +1051,7 @@ impl Agent {
             } else if use_eyes && cfg.eyes.is_none() && cfg.capture.text_first {
                 // A blind small model and an empty list (an app still opening, 4B bench 2026-12-19): say so, not fail.
                 self.listed.clear();
-                parts.push(Part::Text("The screen now: no controls are listed yet (an app may still be opening). Wait, then go on.".into()));
+                parts.push(Part::Text(crate::textmode::nothing_listed(ax::screen_key(None).as_deref())));
             } else if use_eyes {
                 self.listed.clear();
                 let desc = self.describe_screen(cfg, &frames)?;
@@ -1090,8 +1090,10 @@ impl Agent {
             self.turn_prep.2 = skills::prompt_section(&active_skills).len();
             let mut specs = tools::specs();
             if cfg.capture.text_first {
+                let looks = !blind(cfg);
                 system.push_str(crate::textmode::PROMPT);
-                specs = crate::textmode::specs(specs);
+                system.push_str(if looks { crate::textmode::LOOK } else { "\n" });
+                specs = crate::textmode::specs(specs, looks);
             }
             specs.extend(extension_specs(&active_skills));
             self.live_specs(&mut system, &mut specs);
@@ -1427,9 +1429,8 @@ impl Agent {
     /// listed (then the turn has a picture).
     fn text_turn(&mut self, cfg: &Config) -> Option<(Vec<ax::Element>, bool)> {
         // A text-only brain with no eyes cannot use a picture: it keeps the list even when it asked to look.
-        let blind = !cfg.active_model().vision && cfg.eyes.is_none();
         let look = std::mem::take(&mut self.want_look);
-        if !cfg.capture.text_first || (look && !blind) {
+        if !cfg.capture.text_first || (look && !blind(cfg)) {
             return None;
         }
         Some(self.read_list()).filter(|(l, _)| !l.is_empty())
@@ -1447,6 +1448,11 @@ impl Agent {
         s.push_str(self.lessons.get_or_insert_with(crate::lessons::prompt));
         s
     }
+}
+
+/// Whether no picture can reach the model: a text-only brain with no eyes. It is offered no `look` and no points.
+fn blind(cfg: &Config) -> bool {
+    !cfg.active_model().vision && cfg.eyes.is_none()
 }
 
 /// Where `trim_history` cuts, if it does: the first message (the task) stays, and the tail starts at a user message
@@ -1506,7 +1512,12 @@ fn instructions(
             "windows" => "Windows (use ctrl / win for shortcuts)",
             _ => "Linux (use ctrl for shortcuts)",
         };
-        let see = if text_only {
+        // Text mode clicks by a list's ids: talk of points and coordinates sent a 35B clicking x and y on turns with
+        // no picture (bench 2026-12-21).
+        let by_id = cfg.capture.text_first && text_only;
+        let see = if by_id {
+            "You cannot see images: each turn lists the controls of the front window, read live from the screen.".to_string()
+        } else if text_only {
             "You cannot see images: each turn includes a precise text description of the live \
              screen with element coordinates. Use those coordinates as given."
                 .to_string()
@@ -1517,7 +1528,12 @@ fn instructions(
                  changed."
             )
         };
-        let coords = coordinate_rules(space, w, h);
+        let coords = if by_id { String::new() } else { coordinate_rules(space, w, h) };
+        let click = if by_id {
+            "When you click, give the control's id from the newest list and its label in target."
+        } else {
+            "When you click, give x, y at the middle of the element and its on-screen label in target."
+        };
         // In a voice call every word is spoken and the next step waits for
         // it: announcing a step and then confirming it doubles the time and
         // sounds like the request read back. In chat, a line per turn is
@@ -1553,8 +1569,7 @@ fn instructions(
              How to work:\n\
              - Be fast: when confident, do several actions in one turn (click a field, type, \
                press enter). Prefer shortcuts, open_app and open_url over hunting with the mouse.\n\
-             {narrate}- When you click, give x, y at the middle of the element and its on-screen \
-               label in target. The result says what was really clicked: believe it over what you \
+             {narrate}- {click} The result says what was really clicked: believe it over what you \
                expected, and never claim success the result or screen doesn't show.\n\
              - The user's newest message takes priority over earlier ones. Speech arrives in \
                pieces: \"and then open LinkedIn\" continues the earlier request. Call done only when \
@@ -2052,11 +2067,27 @@ impl Agent {
             return r;
         }
         if call.name == "look" {
+            if blind(&self.shared.config.read()) {
+                return ("error: there are no pictures here, the list is all there is. Scroll for more of it, or use the keyboard.".into(), After::Continue);
+            }
             self.want_look = true;
             return ("ok; the next turn has a screenshot".into(), After::Continue);
         }
+        if let Some(d) = crate::textmode::drag(call, &self.listed, |x, y| self.screen_to_model(x.round() as i32, y.round() as i32), ax::on_top, ax::grip) {
+            return match d {
+                Ok((drag, said)) => {
+                    let (text, after) = self.execute_inner(&drag);
+                    (if text == "ok" { said } else { text }, after)
+                }
+                Err(e) => (e, After::Continue),
+            };
+        }
         let by_id = if call.name == "click" {
-            crate::textmode::by_id(call, &self.listed, |x, y| self.screen_to_model(x.round() as i32, y.round() as i32), ax::can_press, ax::on_top)
+            let place = |e: &ax::Element| {
+                let (x, y) = ax::spot(e);
+                self.screen_to_model(x.round() as i32, y.round() as i32)
+            };
+            crate::textmode::by_id(call, &self.listed, place, ax::can_press, ax::on_top)
         } else {
             None
         };
@@ -2066,11 +2097,11 @@ impl Agent {
             None => call,
         };
         // A number clicked digit by digit loses a digit: a 35B entered 3 for 30 and 12 for 16 (bench 2026-12-19).
-        // Once per task the first digit click is sent back; the same click again goes through.
-        let digit = |t: &str| t.len() == 1 && t.chars().all(|c| c.is_ascii_digit());
-        if call.name == "click" && !self.digits_told && call.args.get("target").and_then(|t| t.as_str()).is_some_and(digit) {
+        // Once per task the first digit click is sent back; the same click again goes through. Only on a keypad: a
+        // page's option “1” was sent back too (bench 2026-12-21).
+        if call.name == "click" && !self.digits_told && call.args.get("target").and_then(|t| t.as_str()).is_some_and(|t| crate::textmode::keypad_digit(t, &self.listed)) {
             self.digits_told = true;
-            return ("not clicked: enter a number by typing the whole entry with type_text, such as {\"text\": \"12*34=\"}, not by clicking its digit buttons one at a time (a digit gets lost that way). If this app takes no typing, click the digit again.".into(), After::Continue);
+            return ("not clicked: enter numbers by typing them with type_text, not by clicking digit buttons one at a time (a digit gets lost that way). Type each step with its own =, in order: {\"text\": \"12+34=*5=\"} adds 12 and 34, then multiplies the result by 5. If this app takes no typing, click the digit again.".into(), After::Continue);
         }
         let planned = match tools::parse(call) {
             Ok(p) => p,
@@ -2203,7 +2234,7 @@ impl Agent {
     fn perform(&mut self, action: &Action) -> Result<(String, After)> {
         let ok = |s: &str| Ok((s.to_string(), After::Continue));
         match action {
-            Action::Click { at, button, clicks, target } => {
+            Action::Click { at, button, clicks, target, hold } => {
                 let (mut sx, mut sy, check) = match at {
                     Some((x, y)) => {
                         let (sx, sy) = self.to_screen(*x, *y);
@@ -2213,7 +2244,7 @@ impl Agent {
                         let name = target.as_deref().unwrap_or("");
                         match self.find_named(name) {
                             Ok(e) => {
-                                let (cx, cy) = e.center();
+                                let (cx, cy) = ax::spot(&e);
                                 (cx.round() as i32, cy.round() as i32, ax::Check::Hit(e))
                             }
                             Err(true) => {
@@ -2234,7 +2265,7 @@ impl Agent {
                 let check = self.caption_to_tile(check);
                 let lands = match &check {
                     ax::Check::Moved { to, .. } => {
-                        let (cx, cy) = to.center();
+                        let (cx, cy) = ax::spot(to);
                         (cx.round() as i32, cy.round() as i32)
                     }
                     _ => (sx, sy),
@@ -2268,8 +2299,7 @@ impl Agent {
                     }
                     ax::Check::Hit(e) => format!("ok; clicked {}", e.describe()),
                     ax::Check::Moved { to, from } => {
-                        let (cx, cy) = to.center();
-                        (sx, sy) = (cx.round() as i32, cy.round() as i32);
+                        (sx, sy) = lands;
                         let (mx, my) = self.screen_to_model(sx, sy);
                         log::info!("click: moved onto {} at ({sx}, {sy})", to.describe());
                         format!(
@@ -2323,7 +2353,7 @@ impl Agent {
                         return ok(&msg);
                     }
                 }
-                if board.is_none() && *clicks == 1 && button_from(button) == enigo::Button::Left {
+                if board.is_none() && hold.is_none() && *clicks == 1 && button_from(button) == enigo::Button::Left {
                     let known = match &check {
                         ax::Check::Hit(e) | ax::Check::Moved { to: e, .. } => Some(e),
                         _ => None,
@@ -2363,8 +2393,11 @@ impl Agent {
                 self.clear_way(sx, sy);
                 self.ripple(sx, sy);
                 self.last_clicked = Some((sx, sy));
-                self.ctl_mut()?.click(sx, sy, button_from(button), *clicks)?;
-                ok(&said)
+                self.ctl_mut()?.click_holding(sx, sy, button_from(button), *clicks, hold.as_deref())?;
+                ok(&match hold {
+                    Some(h) => format!("{said} with {h} held"),
+                    None => said,
+                })
             }
             Action::Move { at, target } => {
                 let name = target.as_deref().unwrap_or("");
@@ -2431,7 +2464,19 @@ impl Agent {
                     }
                     self.focus_for_keys()?;
                 }
-                self.ctl_mut()?.type_text(text)?;
+                if self.shared.stop_requested() {
+                    return Err(Interrupted.into());
+                }
+                if let Some(now) = ax::set_when(text) {
+                    self.typed_at = Some(Instant::now());
+                    return ok(&format!("ok; the field now holds \u{201c}{now}\u{201d}"));
+                }
+                // Where Return sends, the keys must send it: a line break put in as text does not.
+                let sends = text.contains('\n')
+                    && ax::focused().is_some_and(|(f, held, _)| guard::return_sends(&f.role, ax::field_name(&f, held.as_deref()), crate::apps::front().as_deref()));
+                if sends || !ax::insert(text) {
+                    self.ctl_mut()?.type_text(text)?;
+                }
                 self.typed_at = Some(Instant::now());
                 ok(&typed_result(text))
             }
@@ -3591,7 +3636,7 @@ mod guide_tests {
 
     #[test]
     fn guide_mode_shows_steps_instead_of_doing_them() {
-        let click = Action::Click { at: Some((1.0, 2.0)), button: "left".into(), clicks: 1, target: Some("View job".into()) };
+        let click = Action::Click { at: Some((1.0, 2.0)), button: "left".into(), clicks: 1, target: Some("View job".into()), hold: None };
         assert!(guided(&click));
         assert!(guided(&Action::Type { text: "hi".into() }));
         assert!(guided(&Action::OpenUrl { url: "https://example.com".into(), app: None }));
@@ -3601,7 +3646,7 @@ mod guide_tests {
         assert!(!guided(&Action::Wait { seconds: 1.0 }));
         let line = guide_line(&click, Some("link “View job”"));
         assert!(line.starts_with("shown, not done") && line.contains("click “View job”") && line.contains("circled"), "{line}");
-        let dbl = Action::Click { at: None, button: "left".into(), clicks: 2, target: Some("Report.pdf".into()) };
+        let dbl = Action::Click { at: None, button: "left".into(), clicks: 2, target: Some("Report.pdf".into()), hold: None };
         assert!(guide_line(&dbl, None).contains("double-click"));
         assert!(guide_line(&Action::Key { combo: "cmd+s".into() }, None).contains("press cmd+s"));
 

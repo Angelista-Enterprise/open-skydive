@@ -48,6 +48,11 @@ pub enum Outcome {
 pub trait Hands {
     fn look(&mut self) -> Seen;
     fn pointer(&mut self) -> Option<()>;
+    /// The screen a moment later, for an effect that shows late (a press, files dropped on a folder): it is not called
+    /// no effect, and a second click must not follow one that worked.
+    fn later(&mut self) -> Option<Seen> {
+        None
+    }
 }
 
 /// A result the hands gave without acting: refused, an error, or stopped.
@@ -102,7 +107,13 @@ pub fn answer(raw: &str, before: &Seen, hands: &mut impl Hands, typing: bool) ->
     }
     let mut raw = raw.to_string();
     let mut after = hands.look();
-    if !differs(before, &after) && raw.contains(crate::agent::PRESSED) && hands.pointer().is_some() {
+    let pressed = raw.contains(crate::agent::PRESSED);
+    // Taking hold of a row selects it: a drag has changed something before what it moves has moved (probe 2026-12-22).
+    let dragged = raw.starts_with("ok; dragged");
+    if (dragged || !differs(before, &after)) && !(typing && after.around.secure) {
+        after = hands.later().unwrap_or(after);
+    }
+    if pressed && !differs(before, &after) && hands.pointer().is_some() {
         raw = raw.replace(crate::agent::PRESSED, crate::agent::PRESSED_THEN_POINTER);
         after = hands.look();
     }
@@ -185,6 +196,7 @@ mod tests {
         looks: Vec<Seen>,
         point: bool,
         pointed: usize,
+        late: Option<Seen>,
     }
 
     impl Hands for Fake {
@@ -195,10 +207,13 @@ mod tests {
             self.pointed += 1;
             self.point.then_some(())
         }
+        fn later(&mut self) -> Option<Seen> {
+            self.late.take()
+        }
     }
 
     fn fake(looks: Vec<Seen>, point: bool) -> Fake {
-        Fake { looks, point, pointed: 0 }
+        Fake { looks, point, pointed: 0, late: None }
     }
 
     fn call(name: &str, args: Value) -> ToolCall {
@@ -243,6 +258,17 @@ mod tests {
         let mut f = fake(vec![seen("Safari | Cart", &[])], true);
         assert_eq!(answer(&pressed, &a, &mut f, false).0, Outcome::Changed);
         assert_eq!(f.pointed, 0);
+        // The change came late: no second click either (a paste was made twice, bench 2026-12-21).
+        let mut f = Fake { late: Some(seen("Safari | Cart", &[])), ..fake(vec![a.clone()], true) };
+        assert_eq!(answer(&pressed, &a, &mut f, false).0, Outcome::Changed);
+        assert_eq!(f.pointed, 0);
+        // The same for a drag, which moves its files a moment later (probe, 2026-12-22).
+        let mut f = Fake { late: Some(seen("Safari | Cart", &[])), ..fake(vec![a.clone()], true) };
+        assert_eq!(answer("ok; dragged row \u{201c}a\u{201d} onto row \u{201c}b\u{201d}", &a, &mut f, false).0, Outcome::Changed);
+        // The row it took hold of is selected at once: what moved is still waited for.
+        let picked = seen("Safari | Shop", &[el("AXButton", "Buy"), el("AXRow", "a: selected")]);
+        let mut f = Fake { late: Some(seen("Safari | Cart", &[])), ..fake(vec![picked], false) };
+        assert!(answer("ok; dragged row \u{201c}a\u{201d} onto row \u{201c}b\u{201d}", &a, &mut f, false).1.contains("Cart"));
         // Covered (the hands say no): nothing changed is said, no pointer click.
         let mut f = fake(vec![a.clone()], false);
         assert_eq!(answer(&pressed, &a, &mut f, false).0, Outcome::NoEffect);

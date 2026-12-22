@@ -20,6 +20,9 @@ pub fn lean(mut elements: Vec<Element>) -> Vec<Element> {
     // A table's cell is a child of its row and of its column: listed once.
     let mut seen = std::collections::BTreeSet::new();
     elements.retain(|e| seen.insert(format!("{} {} {:?}", e.role, e.label, e.frame)));
+    // A row's name inside the row says nothing more: Finder's 22 files took 44 of the 80 places (bench 2026-12-21).
+    let holders: Vec<Element> = elements.iter().filter(|e| crate::ax::actionable(&e.role)).cloned().collect();
+    elements.retain(|e| e.role != "AXStaticText" || !holders.iter().any(|h| crate::ax::state_of(&h.label).0 == e.label && h.contains(e.center())));
     elements.sort_by_key(|e| e.role == "AXStaticText");
     elements.truncate(MAX_LISTED);
     elements
@@ -28,8 +31,21 @@ pub fn lean(mut elements: Vec<Element>) -> Vec<Element> {
 pub const PROMPT: &str = "\n\nTEXT MODE: each turn lists the controls of the front window as `[n] kind \u{201c}label\u{201d}`, \
 not a picture. To click one, call click with its id n. To type in a field, click its id, then call type_text. \
 To enter numbers or text into an app (a calculator, a form), type them with type_text and key, not by clicking each button. \
-A `text` line is words on screen, not a control. \
-When the list does not show what you need, call look: the next turn then has a screenshot.\n";
+A `text` line is words on screen, not a control.";
+
+/// Added to `PROMPT` for a model that can get a picture.
+pub const LOOK: &str = " When the list does not show what you need, call look: the next turn then has a screenshot.\n";
+
+/// Said on a turn with nothing to list, to a model that gets no picture. An app with no window open is named with what
+/// opens one: a 35B was told to wait and waited (bench 2026-12-21).
+pub fn nothing_listed(window: Option<&str>) -> String {
+    match window.map(|w| w.split_once(" | ").unwrap_or((w, ""))) {
+        Some((app, "")) if !app.is_empty() => format!(
+            "The screen now: {app} is in front with no window open (or it is still opening one). Open a window or a file in it (cmd+n, cmd+o), or go to another app with open_app."
+        ),
+        _ => "The screen now: no controls are listed yet (an app may still be opening). Wait, then go on.".into(),
+    }
+}
 
 /// Said after the list when the window's content cannot be read as controls (`ax::unreadable`): one fixed line, so a
 /// kept model session changes as little as it can, and a small model does not take the app's frame for the screen.
@@ -129,7 +145,9 @@ pub fn changes(old: &[Element], new: &[Element], was: &Around, now: &Around, act
     let app_title = |w: &str| w.split_once(" | ").map_or((w.to_string(), String::new()), |(a, t)| (a.to_string(), t.to_string()));
     if let (Some(w), Some(n)) = (was.window.as_deref(), now.window.as_deref().filter(|_| other_window)) {
         let ((a, _), (b, t)) = (app_title(w), app_title(n));
-        if a == b {
+        if a == b && t.is_empty() && new.is_empty() {
+            said.push(format!("the window closed; {a} has no window open now"));
+        } else if a == b {
             other_window = false;
             said.push(format!("the window title is now \u{201c}{t}\u{201d}"));
         } else {
@@ -138,6 +156,12 @@ pub fn changes(old: &[Element], new: &[Element], was: &Around, now: &Around, act
     }
     if now.full != was.full {
         said.push(if now.full { "the window went full screen (esc or ctrl+cmd+f leaves it)" } else { "the window left full screen" }.into());
+    }
+    // An open menu is the whole list (`ax::window_list`), its first item first; Finder's holds tag buttons too.
+    let menu = |l: &[Element]| l.first().is_some_and(|e| e.role == "AXMenuItem");
+    let menu_moved = menu(old) != menu(new);
+    if menu_moved {
+        said.push(if menu(new) { "a menu opened: the list shows its items (esc closes it)" } else { "the menu closed" }.into());
     }
     // By where it starts or ends: a text box grows as it fills, to the right or (a right-aligned display) to the left:
     // by its start only, Calculator's display "moved focus" on every digit (bench 2026-12-19).
@@ -159,13 +183,27 @@ pub fn changes(old: &[Element], new: &[Element], was: &Around, now: &Around, act
     let now_is: Vec<(&Element, &Element)> = fresh.iter().filter_map(|n| gone.iter().find(|o| same(o, n)).map(|o| (*o, *n))).collect();
     let fresh: Vec<String> = fresh.iter().filter(|n| !now_is.iter().any(|(_, m)| std::ptr::eq(*m, **n))).map(|e| e.describe()).collect();
     let gone: Vec<String> = gone.iter().filter(|o| !now_is.iter().any(|(m, _)| std::ptr::eq(*m, **o))).map(|e| e.describe()).collect();
-    if !delta && !other_window && now_is.len() + fresh.len() + gone.len() <= CHANGES_MAX {
-        said.extend(now_is.iter().map(|(o, n)| now_is_line(o, n)));
+    let few = now_is.len() + fresh.len() + gone.len() <= CHANGES_MAX;
+    // Many changes in a view that is still mostly the same: the first of each kind, what was chosen or turned on before
+    // the rest. Finder enables five buttons with the first row selected, and "much changed" hid the row (probe,
+    // 2026-12-22).
+    let same_view = old.iter().filter(|e| has.contains(&key(e))).count() * 2 >= old.len().max(new.len());
+    if !delta && !other_window && !menu_moved && (few || same_view) {
+        let max = if few { CHANGES_MAX } else { CHANGES_MAX / 2 };
+        let chosen = |(o, n): &(&Element, &Element)| {
+            let (was, is) = (crate::ax::state_of(&o.label).1, crate::ax::state_of(&n.label).1);
+            crate::ax::actionable(&o.role) && was != is && !is.is_empty() && !crate::ax::disabled(&n.label)
+        };
+        let (first, rest): (Vec<_>, Vec<_>) = now_is.iter().copied().partition(chosen);
+        said.extend(first.into_iter().chain(rest).take(max).map(|(o, n)| now_is_line(o, n)));
         if !fresh.is_empty() {
-            said.push(format!("new: {}", fresh.join(", ")));
+            said.push(format!("new: {}", fresh[..fresh.len().min(max)].join(", ")));
         }
         if !gone.is_empty() {
-            said.push(format!("gone: {}", gone.join(", ")));
+            said.push(format!("gone: {}", gone[..gone.len().min(max)].join(", ")));
+        }
+        if !few {
+            said.push("more changed: the list shows it".into());
         }
     }
     if !said.is_empty() {
@@ -216,15 +254,69 @@ fn plain_text(e: &Element, elements: &[Element]) -> String {
     format!("not clicked: {} is plain text with nothing to press under it, so a click there does nothing.{near} Or use the keyboard (esc, tab, return, a shortcut).", e.describe())
 }
 
-/// The tool list for text mode: click takes an id, and `look` asks for a picture.
-pub fn specs(mut specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
+/// Whether `target` is a digit of a keypad in the list: one digit, with most of the other nine as buttons beside it.
+pub fn keypad_digit(target: &str, listed: &[Element]) -> bool {
+    let digit = |t: &str| t.len() == 1 && t.chars().all(|c| c.is_ascii_digit());
+    let digits: std::collections::BTreeSet<&str> = listed.iter().filter(|e| e.role == "AXButton" && digit(&e.label)).map(|e| e.label.as_str()).collect();
+    digits.len() >= 8 && digits.contains(target)
+}
+
+/// The control a click's `to` means, as a click on it. Ids start at 1: a 35B filled in 0 for `not a drag` and was
+/// refused until the loop stop (bench 2026-12-22).
+pub fn drop_call(call: &ToolCall) -> Option<ToolCall> {
+    let to = call.args.get("to").filter(|v| call.name == "click" && !v.is_null() && v.as_u64() != Some(0) && !matches!(v.as_str(), Some("" | "0")))?;
+    let args = if to.is_u64() { json!({"id": to}) } else { json!({"target": to}) };
+    Some(ToolCall { args, ..call.clone() })
+}
+
+/// A click with `to` as the drag it asks for, and what to say when it is done. `grip` is where a control is taken hold of,
+/// and dropped on: a folder's name takes a file, the empty part of its row does not.
+pub fn drag(
+    call: &ToolCall,
+    elements: &[Element],
+    to_model: impl Fn(f64, f64) -> (f64, f64),
+    on_top: impl Fn(&Element) -> bool,
+    grip: impl Fn(&Element) -> (f64, f64),
+) -> Option<Result<(ToolCall, String), String>> {
+    let to = drop_call(call)?;
+    let find = |c: &ToolCall| -> Result<Element, String> {
+        let c = by_id(c, elements, Element::center, |_| true, &on_top).unwrap_or_else(|| Err("error: a drag needs a list: no controls are listed now".into()))?;
+        let at = (c.args["x"].as_f64(), c.args["y"].as_f64());
+        let hit = |e: &&Element| (Some(e.center().0), Some(e.center().1)) == at && c.args["target"] == json!(e.label);
+        elements.iter().find(hit).cloned().ok_or_else(|| "error: that is not in the newest list".to_string())
+    };
+    Some(find(call).and_then(|a| find(&to).map(|b| (a, b))).and_then(|(a, b)| {
+        if a == b {
+            return Err("error: id and to are the same control: to is where it is dropped".into());
+        }
+        // The selection drags as one: dropped on a row of itself it goes nowhere (bench 2026-12-22).
+        let chosen = |e: &Element| crate::ax::state_of(&e.label).1.split(", ").any(|w| w == "selected");
+        if chosen(&a) && chosen(&b) {
+            return Err(format!(
+                "error: {} is selected too, and all selected rows drag together, so they cannot be dropped on it. Select only what must move (click the first, hold cmd for the others), then drag one of those to it.",
+                b.describe()
+            ));
+        }
+        let ((gx, gy), (cx, cy)) = (grip(&a), grip(&b));
+        let ((x1, y1), (x2, y2)) = (to_model(gx, gy), to_model(cx, cy));
+        let args = json!({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "sensitive": call.args.get("sensitive"), "reason": call.args.get("reason")});
+        Ok((ToolCall { name: "drag".into(), args, ..call.clone() }, format!("ok; dragged {} onto {}", a.describe(), b.describe())))
+    }))
+}
+
+/// The tool list for text mode: click takes an id, and `look` asks for a picture (`looks`: the model can get one).
+pub fn specs(mut specs: Vec<ToolSpec>, looks: bool) -> Vec<ToolSpec> {
     specs.retain(|s| KEEP.contains(&s.name));
     for s in specs.iter_mut().filter(|s| s.name == "click") {
         // x and y stay for a turn with a screenshot and no list (Finder with no window in front): with id only, a
         // 35B sent ids it made up for nine turns (bench 2026-12-19).
         let (x, y) = (s.parameters["properties"]["x"].clone(), s.parameters["properties"]["y"].clone());
         let target = s.parameters["properties"]["target"].clone();
-        s.description = "Click a control of the newest list by its id and its label as target; on a turn with a screenshot and no list, by x and y. button right or clicks 2 when needed.";
+        s.description = if looks {
+            "Click a control of the newest list by its id and its label as target; on a turn with a screenshot and no list, by x and y. clicks 2 opens a file or folder."
+        } else {
+            "Click a control of the newest list by its id and its label as target. clicks 2 opens a file or folder."
+        };
         s.parameters = json!({"type": "object", "properties": {
             "id": {"type": "integer"},
             "target": target,
@@ -232,15 +324,22 @@ pub fn specs(mut specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
             "y": y,
             "button": {"type": "string", "enum": ["left", "right"]},
             "clicks": {"type": "integer"},
+            "hold": {"type": "string", "enum": ["cmd", "shift"], "description": "cmd adds a row to the selection, shift selects up to it"},
+            "to": {"type": "integer", "description": "only to drag it (and all selected rows with it): the id to drop it on"},
             "sensitive": crate::tools::sensitive_prop(),
             "reason": crate::tools::reason_prop()
         }, "required": ["target"]});
+        if let (false, Some(p)) = (looks, s.parameters["properties"].as_object_mut()) {
+            p.retain(|k, _| k != "x" && k != "y");
+        }
     }
-    specs.push(ToolSpec {
-        name: "look",
-        description: "Get a screenshot on the next turn, when the list is not enough.",
-        parameters: json!({"type": "object", "properties": {}}),
-    });
+    if looks {
+        specs.push(ToolSpec {
+            name: "look",
+            description: "Get a screenshot on the next turn, when the list is not enough.",
+            parameters: json!({"type": "object", "properties": {}}),
+        });
+    }
     specs
 }
 
@@ -258,7 +357,7 @@ pub fn on_text_box(call: &ToolCall, listed: &[Element]) -> bool {
     listed.iter().any(|e| e.label == t && is_box(e)) || by_id.is_some_and(is_box)
 }
 
-/// A click by id as the click the rest of the agent knows: the control's centre (through `to_model`) and its label.
+/// A click by id as the click the rest of the agent knows: the point `place` gives for the control, and its label.
 /// An error when the id is not in the newest list. The target names the control too: when only one is listed by
 /// that name, the name wins over the id (a 35B clicked [10] “1” for “2” on Calculator's keypad, where ids and labels
 /// are both numbers, bench 2026-12-19) and serves alone without an id. None on a picture turn with no id (then x
@@ -268,7 +367,7 @@ pub fn on_text_box(call: &ToolCall, listed: &[Element]) -> bool {
 pub fn by_id(
     call: &ToolCall,
     elements: &[Element],
-    to_model: impl Fn(f64, f64) -> (f64, f64),
+    place: impl Fn(&Element) -> (f64, f64),
     presses: impl Fn(&Element) -> bool,
     on_top: impl Fn(&Element) -> bool,
 ) -> Option<Result<ToolCall, String>> {
@@ -301,7 +400,7 @@ pub fn by_id(
             None if hits.len() > 1 => {
                 return Some(Err(format!("error: {} controls are named \u{201c}{}\u{201d} in the newest list: click one by its id", hits.len(), target.unwrap_or_default())))
             }
-            None => return Some(Err("error: that is not in the newest list, and a list turn has no picture to click by x and y: click a listed control by its id, or call look for a picture".into())),
+            None => return Some(Err("error: that is not in the newest list, and a list turn has no picture to click by x and y: click a listed control by its id".into())),
         },
         Some(id) => {
             let n = id.as_u64().or_else(|| id.as_str().and_then(|s| s.trim().trim_matches(['[', ']']).parse().ok()));
@@ -310,7 +409,7 @@ pub fn by_id(
                 return Some(Err("error: the screen now is a picture, not a list, so there are no ids: click by x and y from the picture".into()));
             }
             let Some(e) = n.filter(|&n| n >= 1 && n as usize <= MAX_LISTED).and_then(|n| elements.get(n as usize - 1)) else {
-                return Some(Err(format!("error: no control {id} in the newest list; pick an id from it, or call look")));
+                return Some(Err(format!("error: no control {id} in the newest list; pick an id from it")));
             };
             named.unwrap_or(e)
         }
@@ -325,8 +424,7 @@ pub fn by_id(
         )));
     }
     let e = reachable(e, elements, on_top);
-    let (cx, cy) = e.center();
-    let (x, y) = to_model(cx, cy);
+    let (x, y) = place(e);
     let mut args = match &call.args {
         Value::Object(m) => m.clone(),
         _ => serde_json::Map::new(),
@@ -369,13 +467,13 @@ mod tests {
     }
 
     fn pick(c: &ToolCall, els: &[Element]) -> Option<Result<ToolCall, String>> {
-        by_id(c, els, |x, y| (x, y), |_| true, |_| true)
+        by_id(c, els, Element::center, |_| true, |_| true)
     }
 
     #[test]
     fn a_click_by_id_becomes_a_click_at_the_centre_with_the_label() {
         let els = [el("AXButton", "Compose", 0.0), el("AXButton", "Send", 100.0)];
-        let got = by_id(&call(json!({"id": 2, "clicks": 2})), &els, |x, y| (x / 2.0, y / 2.0), |_| true, |_| true).unwrap().unwrap();
+        let got = by_id(&call(json!({"id": 2, "clicks": 2})), &els, |e| (e.center().0 / 2.0, e.center().1 / 2.0), |_| true, |_| true).unwrap().unwrap();
         assert_eq!(got.args, json!({"x": 55.0, "y": 7.5, "target": "Send", "clicks": 2}));
         let as_text = pick(&call(json!({"id": "[1]"})), &els).unwrap().unwrap();
         assert_eq!(as_text.args["target"], "Compose");
@@ -412,10 +510,10 @@ mod tests {
     #[test]
     fn plain_text_with_nothing_to_press_is_not_clicked() {
         let els = [el("AXButton", "Search", 0.0), el("AXFullScreenButton", "zoom", 400.0), el("AXStaticText", "To exit full screen, press and hold", 30.0)];
-        let no = by_id(&call(json!({"id": 3})), &els, |x, y| (x, y), |_| false, |_| true).unwrap().unwrap_err();
+        let no = by_id(&call(json!({"id": 3})), &els, Element::center, |_| false, |_| true).unwrap().unwrap_err();
         assert!(no.starts_with("not clicked: text") && no.contains("[1] button \u{201c}Search\u{201d}, [2] window full screen button"), "{no}");
         assert!(pick(&call(json!({"id": 3})), &els).unwrap().is_ok(), "text inside a link or button is clicked");
-        assert!(by_id(&call(json!({"id": 1})), &els, |x, y| (x, y), |_| false, |_| true).unwrap().is_ok(), "only text is checked");
+        assert!(by_id(&call(json!({"id": 1})), &els, Element::center, |_| false, |_| true).unwrap().is_ok(), "only text is checked");
     }
 
     #[test]
@@ -425,13 +523,72 @@ mod tests {
         menu.frame.1 = 40.0;
         let els = [el("AXPopUpButton", "Size: Choose", 0.0), el("AXMenuItem", "Medium", 0.0), el("AXButton", "Submit", 50.0), menu];
         let in_menu = |e: &Element| e.role != "AXMenuItem" || e.frame.1 == 40.0;
-        let got = by_id(&call(json!({"id": 2, "target": "Medium"})), &els, |x, y| (x, y), |_| true, in_menu).unwrap().unwrap();
+        let got = by_id(&call(json!({"id": 2, "target": "Medium"})), &els, Element::center, |_| true, in_menu).unwrap().unwrap();
         assert_eq!((got.args["x"].clone(), got.args["y"].clone()), (json!(10.0), json!(45.0)));
-        let got = by_id(&call(json!({"id": 2})), &els, |x, y| (x, y), |_| true, |_| false).unwrap().unwrap();
+        let got = by_id(&call(json!({"id": 2})), &els, Element::center, |_| true, |_| false).unwrap().unwrap();
         assert_eq!(got.args["y"], json!(15.0), "no copy on top: the listed one, and the reflex says it is covered");
         let asked = std::cell::Cell::new(0);
-        by_id(&call(json!({"id": 3})), &els, |x, y| (x, y), |_| true, |_| { asked.set(asked.get() + 1); true }).unwrap().unwrap();
+        by_id(&call(json!({"id": 3})), &els, Element::center, |_| true, |_| { asked.set(asked.get() + 1); true }).unwrap().unwrap();
         assert_eq!(asked.get(), 0, "no twin: no hit-test");
+    }
+
+    #[test]
+    fn a_click_with_to_is_a_drag_between_two_listed_controls() {
+        let els = [el("AXRow", "a.txt: selected", 0.0), el("AXRow", "invoices", 100.0)];
+        let drag = |args| drag(&call(args), &els, |x, y| (x, y), |_| true, |e| (e.frame.0 + 1.0, e.center().1));
+        let (c, said) = drag(json!({"id": 1, "target": "a.txt", "to": 2})).unwrap().unwrap();
+        assert_eq!((c.name.as_str(), c.args["x1"].clone(), c.args["x2"].clone()), ("drag", json!(1.0), json!(101.0)));
+        assert_eq!(said, "ok; dragged row \u{201c}a.txt: selected\u{201d} onto row \u{201c}invoices\u{201d}");
+        assert!(drag(json!({"id": 1, "to": "invoices"})).unwrap().is_ok(), "by its name too");
+        assert!(drag(json!({"id": 1, "to": 9})).unwrap().is_err() && drag(json!({"id": 1, "to": 1})).unwrap().is_err());
+        for none in [json!(null), json!(0), json!("0"), json!("")] {
+            assert!(drag(json!({"id": 1, "to": none})).is_none(), "a plain click");
+        }
+        assert!(drag(json!({"id": 1})).is_none());
+    }
+
+    #[test]
+    fn a_selection_is_not_dropped_on_a_row_of_itself() {
+        let els = [el("AXRow", "a.txt: selected", 0.0), el("AXRow", "invoices: collapsed, selected", 100.0)];
+        let no = drag(&call(json!({"id": 1, "to": 2})), &els, |x, y| (x, y), |_| true, Element::center).unwrap().unwrap_err();
+        assert!(no.starts_with("error: ") && no.contains("invoices"), "{no}");
+    }
+
+    #[test]
+    fn only_a_keypads_digit_is_one() {
+        let pad: Vec<Element> = (0..10).map(|i| el("AXButton", &i.to_string(), i as f64 * 30.0)).collect();
+        assert!(keypad_digit("4", &pad) && !keypad_digit("Clear", &pad));
+        let scale: Vec<Element> = (1..6).map(|i| el("AXRadioButton", &i.to_string(), i as f64 * 30.0)).collect();
+        assert!(!keypad_digit("1", &scale));
+    }
+
+    #[test]
+    fn an_open_menu_and_a_closed_window_are_said() {
+        let a = Around { window: Some("Finder | live".into()), ..Around::default() };
+        let (rows, menu) = ([el("AXRow", "a.txt", 0.0)], [el("AXMenuItem", "Rename", 0.0), el("AXButton", "Red", 0.0)]);
+        assert_eq!(changes(&rows, &menu, &a, &a, true, false).unwrap(), "Since your last action: a menu opened: the list shows its items (esc closes it)");
+        assert_eq!(changes(&menu, &rows, &a, &a, true, false).unwrap(), "Since your last action: the menu closed");
+        let none = Around { window: Some("Finder | ".into()), ..Around::default() };
+        assert_eq!(changes(&rows, &[], &a, &none, true, false).unwrap(), "Since your last action: the window closed; Finder has no window open now");
+        assert!(nothing_listed(Some("TextEdit | ")).contains("TextEdit is in front with no window open") && nothing_listed(None).contains("Wait"));
+    }
+
+    #[test]
+    fn many_changes_in_the_same_view_say_the_chosen_row_first() {
+        let view = |row: &str, off: &str| -> Vec<Element> {
+            let tools = ["Share", "Tags", "Group", "Copy", "Move", "Print"].iter().enumerate().map(|(i, n)| el("AXButton", &format!("{n}{off}"), 100.0 * i as f64));
+            let rows = (0..8).map(|i| el("AXRow", &format!("file {i}"), 1000.0 + 100.0 * i as f64));
+            tools.chain(rows).chain([el("AXRow", row, 3000.0)]).collect()
+        };
+        let a = Around::default();
+        let got = changes(&view("b.txt", " (disabled)"), &view("b.txt: selected", ""), &a, &a, true, false).unwrap();
+        assert!(got.starts_with("Since your last action: row “b.txt” is now selected; ") && got.ends_with("more changed: the list shows it"), "{got}");
+    }
+
+    #[test]
+    fn a_rows_own_name_is_not_listed_again() {
+        let got = lean(vec![el("AXRow", "a.txt: selected", 0.0), el("AXStaticText", "a.txt", 2.0), el("AXStaticText", "a.txt", 300.0), el("AXStaticText", "4 KB", 5.0)]);
+        assert_eq!(got.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["a.txt: selected", "a.txt", "4 KB"]);
     }
 
     #[test]
@@ -459,7 +616,11 @@ mod tests {
 
     #[test]
     fn text_mode_clicks_by_id_and_can_look() {
-        let s = specs(crate::tools::specs());
+        let s = specs(crate::tools::specs(), false);
+        assert!(!s.iter().any(|s| s.name == "look"), "no picture can reach a text-only model");
+        let p = &s.iter().find(|s| s.name == "click").unwrap().parameters["properties"];
+        assert!(p["x"].is_null() && p["to"].is_object() && p["hold"].is_object());
+        let s = specs(crate::tools::specs(), true);
         let click = s.iter().find(|s| s.name == "click").unwrap();
         assert!(click.parameters["properties"]["id"].is_object() && click.parameters["properties"]["x"].is_object());
         assert!(s.iter().any(|s| s.name == "look"));

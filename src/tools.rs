@@ -19,7 +19,8 @@ pub enum AnnotateKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     /// `at` is where the model aimed; without it the click goes by `target`'s name.
-    Click { at: Option<(f64, f64)>, button: String, clicks: u32, target: Option<String> },
+    /// `hold`: a key kept pressed during it (`cmd`, `shift`, ...).
+    Click { at: Option<(f64, f64)>, button: String, clicks: u32, target: Option<String>, hold: Option<String> },
     /// Hover. Like a click, `target` names what to hover; the point is
     /// moved onto it when off, and it alone is enough.
     Move { at: Option<(f64, f64)>, target: Option<String> },
@@ -439,6 +440,7 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
                 _ => num(&a, "clicks").map(|c| c.clamp(1.0, 3.0) as u32).unwrap_or(1),
             },
             target,
+            hold: string(&a, "hold").map(|h| h.trim().to_lowercase()).filter(|h| !h.is_empty() && h != "none"),
         }
         }
         "move_mouse" | "move" | "hover" | "mouse_move" => {
@@ -629,12 +631,14 @@ mod tests {
     #[test]
     fn parses_click_variants() {
         let p = parse(&call("click", json!({"x": 10, "y": "20", "sensitive": true, "reason": "Send"}))).unwrap();
-        assert_eq!(p.action, Action::Click { at: Some((10.0, 20.0)), button: "left".into(), clicks: 1, target: None });
+        assert_eq!(p.action, Action::Click { at: Some((10.0, 20.0)), button: "left".into(), clicks: 1, target: None, hold: None });
         assert!(p.sensitive);
         let p = parse(&call("double_click", json!({"coordinate": [5, 6]}))).unwrap();
-        assert_eq!(p.action, Action::Click { at: Some((5.0, 6.0)), button: "left".into(), clicks: 2, target: None });
+        assert_eq!(p.action, Action::Click { at: Some((5.0, 6.0)), button: "left".into(), clicks: 2, target: None, hold: None });
         let p = parse(&call("click", json!({"x": 1, "y": 2, "target": "Polish"}))).unwrap();
-        assert_eq!(p.action, Action::Click { at: Some((1.0, 2.0)), button: "left".into(), clicks: 1, target: Some("Polish".into()) });
+        assert_eq!(p.action, Action::Click { at: Some((1.0, 2.0)), button: "left".into(), clicks: 1, target: Some("Polish".into()), hold: None });
+        let p = parse(&call("click", json!({"x": 1, "y": 2, "target": "b.txt", "hold": "Cmd"}))).unwrap();
+        assert!(matches!(p.action, Action::Click { hold: Some(ref h), .. } if h == "cmd"), "a held key");
         let p = parse(&call("click", json!({"x": 1, "y": 2, "double_click": "True"}))).unwrap();
         assert!(matches!(p.action, Action::Click { clicks: 2, .. }), "a double_click flag is two clicks");
         assert!(parse(&call("key", json!({"combo": "cmd+"}))).is_err(), "a combo with no key");
@@ -644,7 +648,7 @@ mod tests {
     #[test]
     fn a_click_can_be_by_name_only() {
         let p = parse(&call("click", json!({"target": "Compose"}))).unwrap();
-        assert_eq!(p.action, Action::Click { at: None, button: "left".into(), clicks: 1, target: Some("Compose".into()) });
+        assert_eq!(p.action, Action::Click { at: None, button: "left".into(), clicks: 1, target: Some("Compose".into()), hold: None });
         assert!(parse(&call("click", json!({}))).is_err(), "no point and no name: nothing to click");
     }
 

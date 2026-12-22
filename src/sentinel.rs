@@ -98,8 +98,9 @@ pub fn same_window(seen: &str, now: &str) -> bool {
     a == b && (t.starts_with(u) || u.starts_with(t))
 }
 
-/// The result of a click or typing whose screen changed since the model chose it, if it did.
-pub fn changed_line(seen: Option<&str>, now: Option<&str>, target_there: bool) -> Option<String> {
+/// The result of a click or typing whose screen changed since the model chose it, if it did. `target`: what covers the
+/// control when a click cannot reach it (empty when not known).
+pub fn changed_line(seen: Option<&str>, now: Option<&str>, target: Result<(), String>) -> Option<String> {
     let moved = seen.zip(now).is_some_and(|(s, n)| !same_window(s, n));
     let now = || now.map(|n| n.replace(" | ", ", ").trim_end_matches(", ").to_string()).unwrap_or_else(|| "unknown".into());
     if moved {
@@ -107,8 +108,9 @@ pub fn changed_line(seen: Option<&str>, now: Option<&str>, target_there: bool) -
     }
     // Same window: the control moved or something is over it. "The screen changed" sent a 35B back to the same
     // covered option of an open menu 100 times (bench 2026-12-21).
-    (!target_there).then(|| {
-        format!("not run: that control is covered or moved (now: {}): an open menu, list or dialog may be over it; pick from what is open, or press esc to close it", now())
+    target.err().map(|by| {
+        let by = if by.is_empty() { "an open menu, list or dialog may be over it".to_string() } else { format!("at its place is {by}") };
+        format!("not run: that control is covered or moved (now: {}): {by}; pick from what is open, or press esc to close it", now())
     })
 }
 
@@ -159,13 +161,19 @@ pub fn before<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel:
     if !matches!(call.name.as_str(), "click" | "type_text") {
         return None;
     }
-    let target_there = click_target(call, listed).is_none_or(|e| ax::on_top(&e));
-    changed_line(r.seen_window.as_deref(), ax::screen_key(None).as_deref(), target_there).map(|l| (l, false))
+    // Another window in front is said as such: nothing of the one it covers is raised.
+    let now = ax::screen_key(None);
+    if let Some(l) = changed_line(r.seen_window.as_deref(), now.as_deref(), Ok(())) {
+        return Some((l, false));
+    }
+    let drop = crate::textmode::drop_call(call).and_then(|c| click_target(&c, listed));
+    let there = click_target(call, listed).into_iter().chain(drop).try_for_each(|e| ax::uncover(&e));
+    changed_line(r.seen_window.as_deref(), now.as_deref(), there).map(|l| (l, false))
 }
 
 /// The listed control a click by id or listed name means.
 fn click_target(call: &ToolCall, listed: &[Element]) -> Option<Element> {
-    let c = crate::textmode::by_id(call, listed, |x, y| (x, y), |_| true, ax::on_top)?.ok()?;
+    let c = crate::textmode::by_id(call, listed, Element::center, |_| true, ax::on_top)?.ok()?;
     let at = (c.args.get("x")?.as_f64()?, c.args.get("y")?.as_f64()?);
     let label = c.args.get("target")?.as_str()?;
     listed.iter().find(|e| e.center() == at && e.label == label).cloned()
@@ -340,13 +348,15 @@ mod tests {
 
     #[test]
     fn a_changed_screen_names_what_is_in_front_now() {
-        assert_eq!(changed_line(Some("Notes | A"), Some("Notes | A"), true), None);
-        assert_eq!(changed_line(None, Some("Notes | A"), true), None, "nothing seen: no check");
+        assert_eq!(changed_line(Some("Notes | A"), Some("Notes | A"), Ok(())), None);
+        assert_eq!(changed_line(None, Some("Notes | A"), Ok(())), None, "nothing seen: no check");
         assert_eq!(
-            changed_line(Some("Notes | A"), Some("Safari | Inbox"), true).as_deref(),
+            changed_line(Some("Notes | A"), Some("Safari | Inbox"), Ok(())).as_deref(),
             Some("not run: the screen changed since you chose this (now: Safari, Inbox)")
         );
-        assert!(changed_line(Some("Calculator | "), Some("Calculator | "), false).is_some_and(|l| l.starts_with("not run: that control is covered or moved (now: Calculator)")));
+        let covered = |by: &str| changed_line(Some("Calculator | "), Some("Calculator | "), Err(by.into())).unwrap();
+        assert!(covered("").starts_with("not run: that control is covered or moved (now: Calculator): an open menu"));
+        assert!(covered("the window TextEdit, note").contains("at its place is the window TextEdit, note;"));
     }
 
     #[test]
