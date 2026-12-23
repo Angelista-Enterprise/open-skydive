@@ -6,7 +6,7 @@
 //! is on in Settings; the socket is readable by this user only.
 
 use crate::agent::AgentCmd;
-use crate::shared::Shared;
+use crate::shared::{Shared, Status};
 use base64::Engine;
 use crossbeam_channel::Sender;
 use serde_json::{json, Value};
@@ -84,8 +84,8 @@ pub fn start(_: Arc<Shared>, _: Sender<AgentCmd>) {}
 const TASK_GAP: std::time::Duration = std::time::Duration::from_secs(2);
 /// When the last task from another app was handed over, and the done count then.
 static LAST_TASK: parking_lot::Mutex<Option<(std::time::Instant, u64)>> = parking_lot::Mutex::new(None);
-/// The longest a `wait` holds its connection.
-const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// The longest a `wait` holds its connection: a little past the hour a caller gives a long job, so its own limit comes first.
+const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(61 * 60);
 
 /// One agent acts at a time. Another app's task never joins a live call
 /// (it would reach the model as if the user had said it) or a task that is
@@ -176,12 +176,32 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 .map(|f| json!({"kind": format!("{:?}", f.kind), "text": f.text}))
                 .collect();
             drop(ui);
+            let status = shared.status();
+            let review = match &status {
+                Status::Review(r) => json!({"what": r.description, "why": r.reason}),
+                _ => Value::Null,
+            };
             json!({
-                "status": format!("{:?}", shared.status()),
+                "status": format!("{status:?}"),
+                "review": review,
                 "working": shared.running.load(std::sync::atomic::Ordering::SeqCst),
                 "done": APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst),
                 "feed": feed
             })
+        }
+        // The user's answer to the review on screen, given in the asking app. It names the review it answers
+        // (`what`, from `status`): a late yes never approves another step. Not an MCP tool: a model can't call it.
+        "review" => {
+            let Some(allow) = req.get("allow").and_then(Value::as_bool) else {
+                return json!({"error": "give allow as true or false"});
+            };
+            match shared.status() {
+                Status::Review(r) if req.get("what").and_then(Value::as_str) == Some(r.description.as_str()) => {
+                    let _ = agent.send(if allow { AgentCmd::ApproveReview } else { AgentCmd::CancelReview });
+                    json!({"ok": true})
+                }
+                _ => json!({"error": "that review is not waiting any more"}),
+            }
         }
         "stop" => {
             shared.request_stop();
@@ -365,6 +385,32 @@ mod tests {
         // Stop always goes through.
         shared.live.store(true, SeqCst);
         assert_eq!(handle(&shared, &tx, &json!({"op": "stop"}))["ok"], true);
+    }
+
+    #[test]
+    fn a_review_is_answered_only_by_the_words_it_shows() {
+        let mut cfg = crate::config::Config::default();
+        cfg.behavior.allow_other_apps = true;
+        let shared = crate::shared::Shared::new(cfg);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let answer = |what: &str, allow: bool| handle(&shared, &tx, &json!({"op": "review", "what": what, "allow": allow}));
+        assert!(answer("Click Send", true)["error"].is_string(), "nothing waits");
+        shared.set_status(Status::Review(crate::shared::Review {
+            description: "Click Send".into(),
+            reason: "sends a message".into(),
+            started: std::time::Instant::now(),
+            duration: std::time::Duration::ZERO,
+            waits: true,
+        }));
+        assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"what": "Click Send", "why": "sends a message"}));
+        assert!(answer("Click Delete", true)["error"].is_string(), "a yes to another review");
+        assert!(handle(&shared, &tx, &json!({"op": "review", "what": "Click Send"}))["error"].is_string(), "no answer in it");
+        assert!(rx.try_recv().is_err(), "nothing reached the agent");
+        assert_eq!(answer("Click Send", true)["ok"], true);
+        assert!(matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview)));
+        assert_eq!(answer("Click Send", false)["ok"], true);
+        assert!(matches!(rx.try_recv(), Ok(AgentCmd::CancelReview)));
+        assert!(request_for("skydive_review", &json!({})).is_none(), "no model can approve");
     }
 
     #[test]

@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 /// The owner has been still this long: the hands go on.
 pub const QUIET: Duration = Duration::from_millis(1200);
-/// The owner busy this long with no quiet stretch ends the task.
-pub const HOLD_CAP: Duration = Duration::from_secs(30);
+/// The owner busy this long with no quiet stretch ends the task. Half an hour: a long job waits while they work and
+/// then goes on (30 s ended it, owner's wish 2026-12-23); a stop or a message still ends the hold at once.
+pub const HOLD_CAP: Duration = Duration::from_secs(30 * 60);
 /// Our own posted input may still land this long after we posted it (watch.rs waits 120 ms for the same).
 pub const OWN_SETTLE: Duration = Duration::from_millis(150);
 /// How often the hold reads the input state.
