@@ -12,12 +12,14 @@ use super::{
 use crate::config::ModelConfig;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 pub struct OpenAiCompatible {
     cfg: ModelConfig,
     http: reqwest::blocking::Client,
+    prefix: RefCell<Option<Prefix>>,
 }
 
 impl OpenAiCompatible {
@@ -28,7 +30,7 @@ impl OpenAiCompatible {
             .pool_idle_timeout(Duration::from_secs(300))
             .tcp_nodelay(true)
             .build()?;
-        Ok(Self { cfg, http })
+        Ok(Self { cfg, http, prefix: RefCell::default() })
     }
 
     fn is_official_openai(&self) -> bool {
@@ -50,21 +52,7 @@ impl OpenAiCompatible {
                 Message::User(parts) => push_user(&mut messages, user_message(parts, any_image)),
                 Message::Assistant { text, calls } => {
                     if native {
-                        let mut msg = json!({"role": "assistant"});
-                        msg["content"] = if text.is_empty() { Value::Null } else { json!(text) };
-                        if !calls.is_empty() {
-                            msg["tool_calls"] = calls
-                                .iter()
-                                .map(|c| {
-                                    json!({"id": c.id, "type": "function", "function": {
-                                        "name": c.name, "arguments": c.args.to_string()}})
-                                })
-                                .collect();
-                        }
-                        if msg["content"].is_null() && calls.is_empty() {
-                            msg["content"] = json!("(no action)");
-                        }
-                        messages.push(msg);
+                        messages.push(native_assistant(text, calls));
                     } else {
                         let t = hermes_render_calls(text, calls);
                         messages.push(json!({"role": "assistant",
@@ -137,6 +125,45 @@ impl OpenAiCompatible {
                 .header("HTTP-Referer", "https://github.com/open-skydive/open-skydive");
         }
         rb.send()
+    }
+}
+
+fn native_assistant(text: &str, calls: &[ToolCall]) -> Value {
+    let mut msg = json!({"role": "assistant"});
+    msg["content"] = if text.is_empty() { Value::Null } else { json!(text) };
+    if !calls.is_empty() {
+        msg["tool_calls"] = calls
+            .iter()
+            .map(|c| {
+                json!({"id": c.id, "type": "function", "function": {
+                    "name": c.name, "arguments": c.args.to_string()}})
+            })
+            .collect();
+    }
+    if msg["content"].is_null() && calls.is_empty() {
+        msg["content"] = json!("(no action)");
+    }
+    msg
+}
+
+struct Prefix {
+    token: String,
+    body: Value,
+}
+
+impl Prefix {
+    fn append(&self, body: &Value) -> Option<Value> {
+        let old = self.body.as_object()?;
+        let new = body.as_object()?;
+        if old.len() != new.len() || old.iter().any(|(k, v)| k != "messages" && new.get(k) != Some(v)) {
+            return None;
+        }
+        let messages = body["messages"].as_array()?;
+        let suffix = messages.strip_prefix(self.body["messages"].as_array()?.as_slice())?;
+        if suffix.is_empty() || suffix.iter().any(|m| !matches!(m["role"].as_str(), Some("tool" | "user")) || !m["content"].is_string()) {
+            return None;
+        }
+        Some(json!({"skydive_append": self.token, "changes": suffix}))
     }
 }
 
@@ -234,7 +261,11 @@ impl ChatModel for OpenAiCompatible {
         let mut body = self.build_body(req);
         crate::turnlog::dump(&body);
         let started = Instant::now();
-        let mut resp = self.post(&body)?;
+        let delta = self.prefix.take().and_then(|p| p.append(&body));
+        let mut resp = self.post(delta.as_ref().unwrap_or(&body))?;
+        if delta.is_some() && matches!(resp.status().as_u16(), 400 | 404 | 409 | 422) {
+            resp = self.post(&body)?;
+        }
         if resp.status().is_client_error()
             && let Some(o) = body.as_object_mut()
             && o.remove("stream_options").is_some()
@@ -244,6 +275,7 @@ impl ChatModel for OpenAiCompatible {
         if !resp.status().is_success() {
             return Err(http_error(resp));
         }
+        let prefix = resp.headers().get("x-skydive-prefix").and_then(|h| h.to_str().ok()).map(str::to_owned);
         let is_sse = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -397,6 +429,13 @@ impl ChatModel for OpenAiCompatible {
                 }
             }
         }
+        if let Some(token) = prefix
+            && !aborted && turn.text.is_empty() && turn.calls.len() == 1
+            && let Some(messages) = body["messages"].as_array_mut()
+        {
+            messages.push(native_assistant(&turn.text, &turn.calls));
+            self.prefix.replace(Some(Prefix { token, body }));
+        }
         turn.aborted = aborted;
         turn.usage.total_ms = started.elapsed().as_millis() as u64;
         Ok(turn)
@@ -415,6 +454,22 @@ mod tests {
             description: "click",
             parameters: json!({"type": "object", "properties": {}}),
         }]
+    }
+
+    #[test]
+    fn only_append_to_an_exact_prefix() {
+        let body = json!({"model":"m","tools":[],"messages":[{"role":"system","content":"rules"}]});
+        let prefix = Prefix { token: "turn".into(), body: body.clone() };
+        assert!(prefix.append(&body).is_none());
+        let mut next = body;
+        let result = json!({"role":"tool","content":"clicked"});
+        next["messages"].as_array_mut().unwrap().push(result.clone());
+        assert_eq!(prefix.append(&next), Some(json!({"skydive_append":"turn","changes":[result]})));
+        next["tools"] = json!([{}]);
+        assert!(prefix.append(&next).is_none());
+        next["tools"] = json!([]);
+        next["messages"][0]["content"] = json!("edited");
+        assert!(prefix.append(&next).is_none());
     }
 
     #[test]

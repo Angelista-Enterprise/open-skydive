@@ -18,33 +18,7 @@ fn serve(before: Vec<String>, after: Vec<String>) -> (String, std::thread::JoinH
     let addr = listener.local_addr().unwrap();
     let h = std::thread::spawn(move || {
         let (mut s, _) = listener.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut req = Vec::new();
-        let mut buf = [0u8; 65536];
-        // Read headers, then the body by Content-Length.
-        loop {
-            let n = s.read(&mut buf).unwrap();
-            req.extend_from_slice(&buf[..n]);
-            if let Some(pos) = find(&req, b"\r\n\r\n") {
-                let head = String::from_utf8_lossy(&req[..pos]).to_lowercase();
-                let len = head
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length:"))
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(0);
-                while req.len() < pos + 4 + len {
-                    let n = s.read(&mut buf).unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    req.extend_from_slice(&buf[..n]);
-                }
-                break;
-            }
-            if n == 0 {
-                break;
-            }
-        }
+        let req = read_request(&mut s);
         let _ = s.write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
         );
@@ -57,9 +31,40 @@ fn serve(before: Vec<String>, after: Vec<String>) -> (String, std::thread::JoinH
             let _ = s.write_all(e.as_bytes());
         }
         let _ = s.flush();
-        String::from_utf8_lossy(&req).to_string()
+        req
     });
     (format!("http://{addr}/v1"), h)
+}
+
+fn read_request(s: &mut std::net::TcpStream) -> String {
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut req = Vec::new();
+    let mut buf = [0u8; 65536];
+    // Read headers, then the body by Content-Length.
+    loop {
+        let n = s.read(&mut buf).unwrap();
+        req.extend_from_slice(&buf[..n]);
+        if let Some(pos) = find(&req, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&req[..pos]).to_lowercase();
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while req.len() < pos + 4 + len {
+                let n = s.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&req).to_string()
 }
 
 fn find(h: &[u8], n: &[u8]) -> Option<usize> {
@@ -224,4 +229,41 @@ fn anthropic_tool_use_blocks_stream() {
     assert!(calls[0].0 + PAUSE / 2 < total);
     assert!(req.to_lowercase().contains("anthropic-version: 2023-06-01"));
     assert!(req.contains("\"input_schema\""));
+}
+
+#[test]
+fn stale_prefix_retries_full_history_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for i in 0..3 {
+            let (mut socket, _) = listener.accept().unwrap();
+            let req = read_request(&mut socket);
+            bodies.push(serde_json::from_str::<serde_json::Value>(req.split_once("\r\n\r\n").unwrap().1).unwrap());
+            if i == 1 {
+                socket.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                continue;
+            }
+            let call = json!({"index":0,"id":"c1","function":{"name":"click","arguments":"{}"}});
+            let event = data(json!({"choices":[{"delta":{"tool_calls":[call]}}]}));
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Skydive-Prefix: t1\r\nConnection: close\r\n\r\n{event}data: [DONE]\n\n").unwrap();
+        }
+        bodies
+    });
+    let model = openai::OpenAiCompatible::new(ModelConfig { base_url, ..ModelConfig::default() }).unwrap();
+    let specs = tools();
+    let ask = |messages: &[Message]| {
+        model.stream(&Request { system: "sys", messages, tools: &specs }, &mut |_| Flow::Continue).unwrap()
+    };
+    let mut messages = vec![Message::user_text("start")];
+    let turn = ask(&messages);
+    messages.push(Message::Assistant { text: turn.text, calls: turn.calls });
+    messages.push(Message::ToolResult { call_id: "c1".into(), name: "click".into(), text: "ok".into() });
+    messages.push(Message::user_text("changes"));
+    assert_eq!(ask(&messages).calls.len(), 1);
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies[1], json!({"skydive_append":"t1","changes":&bodies[2]["messages"].as_array().unwrap()[3..]}));
+    assert_eq!(bodies[0]["tools"], bodies[2]["tools"]);
+    assert_eq!(bodies[2]["messages"].as_array().unwrap().len(), 5);
 }
