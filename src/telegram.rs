@@ -351,6 +351,18 @@ fn now_unix() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// What a tap on a review's button says (`approve 17`). None when question 17 is not the one that is `waiting` now: the
+/// buttons of an older one stay in the chat for a moment.
+fn review_answer(data: &str, waiting: Option<u64>) -> Option<AgentCmd> {
+    let (say, id) = data.split_once(' ')?;
+    let id = id.parse().ok().filter(|id| Some(*id) == waiting)?;
+    match say {
+        "approve" => Some(AgentCmd::ApproveReview(id)),
+        "cancel" => Some(AgentCmd::CancelReview(id)),
+        _ => None,
+    }
+}
+
 fn handle(shared: &Shared, agent: &Sender<AgentCmd>, feed: &LiveFeed, s: &mut Session, u: &Value) {
     let paired_chat = s.paired.as_ref().map(|p| p.0);
     if let Some(cb) = u.get("callback_query") {
@@ -358,17 +370,20 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, feed: &LiveFeed, s: &mut Se
         if chat.is_none() || chat != paired_chat {
             return;
         }
-        let reviewing = matches!(shared.status(), Status::Review(_));
-        let (cmd, note) = match cb["data"].as_str() {
-            Some("approve") => (AgentCmd::ApproveReview, "Approved"),
-            Some("cancel") => (AgentCmd::CancelReview, "Cancelled"),
-            _ => return,
+        let waiting = match shared.status() {
+            Status::Review(r) => Some(r.id),
+            _ => None,
         };
-        log::info!("telegram: review {note}");
-        if reviewing {
+        let answer = cb["data"].as_str().and_then(|d| review_answer(d, waiting));
+        let note = match &answer {
+            Some(AgentCmd::ApproveReview(_)) => "Approved",
+            Some(_) => "Cancelled",
+            None => "That step isn't waiting any more",
+        };
+        log::info!("telegram: review: {note}");
+        if let Some(cmd) = answer {
             let _ = agent.send(cmd);
         }
-        let note = if reviewing { note } else { "That step isn't waiting any more" };
         let _ = s.bot.call("answerCallbackQuery", &json!({"callback_query_id": cb["id"], "text": note}));
         return;
     }
@@ -648,8 +663,8 @@ impl Reporter {
                     };
                     let caption = format!("Needs you: {}\n{}\n\n{wait}", rv.description, rv.reason);
                     let buttons = json!({"inline_keyboard": [[
-                        {"text": "✅ Approve", "callback_data": "approve"},
-                        {"text": "✋ Cancel", "callback_data": "cancel"}
+                        {"text": "✅ Approve", "callback_data": format!("approve {}", rv.id)},
+                        {"text": "✋ Cancel", "callback_data": format!("cancel {}", rv.id)}
                     ]]});
                     let sent = match screenshot(shared) {
                         Some(jpeg) => link.bot.send_photo(link.chat, jpeg, &caption, Some(&buttons)),
@@ -748,6 +763,15 @@ mod tests {
     fn bot_id_from_token() {
         assert_eq!(bot_id("123456:ABC-def"), Some(123456));
         assert_eq!(bot_id("nonsense"), None);
+    }
+
+    #[test]
+    fn a_tap_on_an_older_question_answers_nothing() {
+        assert!(matches!(review_answer("approve 17", Some(17)), Some(AgentCmd::ApproveReview(17))));
+        assert!(matches!(review_answer("cancel 17", Some(17)), Some(AgentCmd::CancelReview(17))));
+        for (data, waiting) in [("approve 16", Some(17)), ("approve 17", None), ("approve", Some(17)), ("approve x", Some(17)), ("yes 17", Some(17))] {
+            assert!(review_answer(data, waiting).is_none(), "{data} {waiting:?}");
+        }
     }
 
     #[test]

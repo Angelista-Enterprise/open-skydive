@@ -70,6 +70,7 @@ fn run(shared: Arc<Shared>, (w, h): (f32, f32)) {
         (Status::Acting("Typing \u{201c}Here's the edited photo\u{201d}".into()), (w * 0.45, h * 0.7)),
         (
             Status::Review(Review {
+                id: 0,
                 description: "Clicking".into(),
                 reason: "Send the photo to #design".into(),
                 started: Instant::now(),

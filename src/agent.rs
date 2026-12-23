@@ -26,6 +26,8 @@ mod hands;
 mod live;
 mod probe;
 mod stream;
+#[cfg(all(test, target_os = "macos"))]
+mod yes_tests;
 #[cfg(target_os = "linux")]
 mod linux_apps;
 
@@ -39,8 +41,9 @@ pub enum AgentCmd {
     Stop,
     /// Continue after a takeover.
     Resume,
-    ApproveReview,
-    CancelReview,
+    /// The user's yes and no, with the number of the question they answer (`Review::id`).
+    ApproveReview(u64),
+    CancelReview(u64),
     /// Forget the conversation.
     NewSession,
     /// A chat message: answer in text only, no screen and no computer use.
@@ -88,8 +91,12 @@ enum After {
     Interrupt,
 }
 
+#[derive(Debug, PartialEq)]
 enum ReviewOutcome {
+    /// The owner said yes to a question that waited for it.
     Approved,
+    /// It goes on, but no one said yes: the countdown ended, or `unattended = allow`.
+    Passed,
     Cancelled,
     Stopped,
     /// No OK came (`[behavior] unattended`, `owner_wait_secs`): not run, with what the model is told.
@@ -106,7 +113,7 @@ fn ask_about<A, S: PartialEq>(on: &mut A, see: impl Fn(&mut A) -> S, ask: impl F
     let before = see(on);
     let said = ask(on);
     let end = Instant::now() + BACK;
-    while matches!(said, ReviewOutcome::Approved) && see(on) != before {
+    while matches!(said, ReviewOutcome::Approved | ReviewOutcome::Passed) && see(on) != before {
         if Instant::now() > end {
             return ReviewOutcome::NoOwner(MOVED.into());
         }
@@ -179,7 +186,7 @@ pub struct Agent {
     /// A click refused because something else was at its point: the
     /// same click again goes through (the model looked and insists).
     refused_click: Option<((i32, i32), String)>,
-    /// The user gave an OK for the action now running: don't ask twice.
+    /// The user said yes to a question about the action now running: don't ask twice. Never set by a countdown.
     confirmed: bool,
     /// When the agent last typed text: a "Reply" or "Comment" click after
     /// it posts that text.
@@ -239,7 +246,7 @@ impl Kept {
     fn before(&mut self, cmd: &AgentCmd, asked: bool) {
         let same = match cmd {
             AgentCmd::Message(_) => asked,
-            AgentCmd::Resume | AgentCmd::ApproveReview | AgentCmd::CancelReview => true,
+            AgentCmd::Resume | AgentCmd::ApproveReview(_) | AgentCmd::CancelReview(_) => true,
             _ => false,
         };
         if !same {
@@ -474,63 +481,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
     let (tx, rx) = crossbeam_channel::unbounded();
     std::thread::Builder::new()
         .name("agent".into())
-        .spawn(move || {
-            let save = shared.config.read().privacy.save_transcripts;
-            let mut agent = Agent {
-                shared,
-                feed,
-                usage,
-                rx,
-                history: Vec::new(),
-                lessons: None,
-                frames: Vec::new(),
-                pending: Vec::new(),
-                last_via: None,
-                last_press: None,
-                last_clicked: None,
-                dead_spots: Vec::new(),
-                last_instant: None,
-                transcript: Transcript::new(save),
-                ctl: None,
-                brain: None,
-                eyes: None,
-                coord_space: CoordinateSpace::Image,
-                frame_size: (1, 1),
-                last_turn_at: Instant::now(),
-                last_input_at: None,
-                turn_prep: (0, 0, 0),
-                force_hermes: false,
-                replaying: false,
-                replied: false,
-                hangup: false,
-                browser: None,
-                repeats: Repeats::default(),
-                refused_click: None,
-                confirmed: false,
-                typed_at: None,
-                listed: Vec::new(),
-                want_look: false,
-                reflexes: Default::default(),
-                for_app: false,
-                unsure: false,
-                state_key: 0,
-                turn_sigs: Vec::new(),
-                nudge: None,
-                past: Vec::new(),
-                listed_in: None,
-                around: Default::default(),
-                digits_told: false,
-                live: Default::default(),
-                later: Default::default(),
-                seen: None,
-                loops: Default::default(),
-                loop_stop: false,
-                kept: Default::default(),
-                asked: false,
-                been: Vec::new(),
-            };
-            agent.main_loop();
-        })
+        .spawn(move || Agent::new(shared, feed, usage, rx).main_loop())
         .expect("spawn agent thread");
     tx
 }
@@ -560,6 +511,63 @@ fn model_key(m: &ModelConfig, hermes: bool) -> String {
 }
 
 impl Agent {
+    fn new(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>, rx: Receiver<AgentCmd>) -> Self {
+        let save = shared.config.read().privacy.save_transcripts;
+        Agent {
+            shared,
+            feed,
+            usage,
+            rx,
+            history: Vec::new(),
+            lessons: None,
+            frames: Vec::new(),
+            pending: Vec::new(),
+            last_via: None,
+            last_press: None,
+            last_clicked: None,
+            dead_spots: Vec::new(),
+            last_instant: None,
+            transcript: Transcript::new(save),
+            ctl: None,
+            brain: None,
+            eyes: None,
+            coord_space: CoordinateSpace::Image,
+            frame_size: (1, 1),
+            last_turn_at: Instant::now(),
+            last_input_at: None,
+            turn_prep: (0, 0, 0),
+            force_hermes: false,
+            replaying: false,
+            replied: false,
+            hangup: false,
+            browser: None,
+            repeats: Repeats::default(),
+            refused_click: None,
+            confirmed: false,
+            typed_at: None,
+            listed: Vec::new(),
+            want_look: false,
+            reflexes: Default::default(),
+            for_app: false,
+            unsure: false,
+            state_key: 0,
+            turn_sigs: Vec::new(),
+            nudge: None,
+            past: Vec::new(),
+            listed_in: None,
+            around: Default::default(),
+            digits_told: false,
+            live: Default::default(),
+            later: Default::default(),
+            seen: None,
+            loops: Default::default(),
+            loop_stop: false,
+            kept: Default::default(),
+            asked: false,
+            been: Vec::new(),
+        }
+    }
+
     fn main_loop(&mut self) {
         while let Some(cmd) = self.later.pop_front().or_else(|| self.rx.recv().ok()) {
             let from_app = matches!(cmd, AgentCmd::FromApp(..));
@@ -1973,26 +1981,8 @@ impl Agent {
             Err(why) => return Some((why.into(), After::Continue)),
         };
         let desc = format!("Using {}: {}", tool.server, tool.name.replace('_', " "));
-        if mcp_needs_review(&tool, &call.args) {
-            let reason = call
-                .args
-                .get("reason")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{} can change or delete data", tool.name));
-            match self.review(&desc, &reason, false) {
-                ReviewOutcome::Approved => {}
-                ReviewOutcome::Cancelled => {
-                    self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
-                    self.log("review", &format!("cancelled: {reason}"));
-                    return Some((
-                        "The user cancelled this action during review. Do not retry it unless they ask.".into(),
-                        After::Continue,
-                    ));
-                }
-                ReviewOutcome::Stopped => return Some(("stopped by the user".into(), After::Interrupt)),
-                ReviewOutcome::NoOwner(msg) => return Some((msg, After::Continue)),
-            }
+        if let Some(no) = self.review_tool(&tool, &call.args, &desc) {
+            return Some(no);
         }
         self.shared.set_status(Status::Acting(desc.clone()));
         self.shared.push_feed(FeedKind::Action, desc.clone());
@@ -2034,6 +2024,29 @@ impl Agent {
                 (format!("error: {e:#}"), After::Continue)
             }
         })
+    }
+
+    /// Waits for the owner's OK before another program's tool that sends, deletes or changes something. Some: it is not
+    /// run, with what the model is told.
+    fn review_tool(&mut self, tool: &mcp::McpTool, args: &serde_json::Value, desc: &str) -> Option<(String, After)> {
+        if !mcp_needs_review(tool, args) {
+            return None;
+        }
+        let reason = args
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{} can change or delete data", tool.name));
+        match self.review(desc, &reason, true) {
+            ReviewOutcome::Approved | ReviewOutcome::Passed => None,
+            ReviewOutcome::Cancelled => {
+                self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
+                self.log("review", &format!("cancelled: {reason}"));
+                Some(("The user cancelled this action during review. Do not retry it unless they ask.".into(), After::Continue))
+            }
+            ReviewOutcome::Stopped => Some(("stopped by the user".into(), After::Interrupt)),
+            ReviewOutcome::NoOwner(msg) => Some((msg, After::Continue)),
+        }
     }
 
     /// Run one tool call, and log how long it took (`timings.jsonl`).
@@ -2131,8 +2144,8 @@ impl Agent {
         }
         log::info!("guard: {reason}: waiting for an OK");
         match self.review_here(what, reason, true) {
-            ReviewOutcome::Approved => {
-                self.confirmed = true;
+            said @ (ReviewOutcome::Approved | ReviewOutcome::Passed) => {
+                self.confirmed = said == ReviewOutcome::Approved;
                 self.kept.placed_in = None;
                 self.shared.set_status(Status::Acting(what.to_string()));
                 Ok(None)
@@ -2271,8 +2284,8 @@ impl Agent {
             let here = matches!(planned.action, Action::Click { .. } | Action::Type { .. } | Action::Key { .. } | Action::Drag { .. });
             let said = if here { self.review_here(&desc, &reason, waits) } else { self.review(&desc, &reason, waits) };
             match said {
-                ReviewOutcome::Approved => {
-                    self.confirmed = true;
+                ReviewOutcome::Approved | ReviewOutcome::Passed => {
+                    self.confirmed = said == ReviewOutcome::Approved;
                     self.kept.placed_in = None;
                 }
                 ReviewOutcome::Cancelled => {
@@ -3059,7 +3072,7 @@ impl Agent {
                     self.shared.request_stop()
                 }
                 AgentCmd::Resume => self.shared.takeover.store(false, Ordering::SeqCst),
-                AgentCmd::ApproveReview | AgentCmd::CancelReview | AgentCmd::Live(_) => {}
+                AgentCmd::ApproveReview(_) | AgentCmd::CancelReview(_) | AgentCmd::Live(_) => {}
                 // Another app's task never joins the user's (the bridge refuses while one runs; this covers a race).
                 other @ (AgentCmd::FromApp(..) | AgentCmd::Probe(..)) => self.defer(other),
             }
@@ -3123,7 +3136,7 @@ impl Agent {
         };
         if unattended == Unattended::Allow {
             self.log("review", &format!("run, unattended = allow: {reason}"));
-            return if self.shared.stop_requested() { ReviewOutcome::Stopped } else { ReviewOutcome::Approved };
+            return if self.shared.stop_requested() { ReviewOutcome::Stopped } else { ReviewOutcome::Passed };
         }
         let deny = waits && unattended == Unattended::Deny;
         if deny {
@@ -3132,6 +3145,7 @@ impl Agent {
             return ReviewOutcome::NoOwner(no_owner(None));
         }
         let review = Review {
+            id: crate::shared::next_review(),
             description: desc.to_string(),
             reason: reason.to_string(),
             started: Instant::now(),
@@ -3147,7 +3161,7 @@ impl Agent {
             // A task from the phone waits for an answer there: the phone
             // may not be looked at within the countdown.
             if !waits && review.remaining().is_zero() && !(secs > 0.0 && (crate::telegram::hold_reviews() || crate::phone::hold_reviews())) {
-                return ReviewOutcome::Approved;
+                return ReviewOutcome::Passed;
             }
             // Past the countdown, an OK that is waited for (here or on the phone) has a time limit.
             if review.started.elapsed().as_secs_f32() >= limit.max(secs) {
@@ -3156,8 +3170,12 @@ impl Agent {
                 return ReviewOutcome::NoOwner(no_owner(Some(limit)));
             }
             match self.rx.recv_timeout(Duration::from_millis(30)) {
-                Ok(AgentCmd::ApproveReview) => return ReviewOutcome::Approved,
-                Ok(AgentCmd::CancelReview) => return ReviewOutcome::Cancelled,
+                // “Continue” on a countdown is a yes to what it says, not to a sending found after it.
+                Ok(AgentCmd::ApproveReview(id)) if id == review.id => return if waits { ReviewOutcome::Approved } else { ReviewOutcome::Passed },
+                Ok(AgentCmd::CancelReview(id)) if id == review.id => return ReviewOutcome::Cancelled,
+                Ok(late @ (AgentCmd::ApproveReview(_) | AgentCmd::CancelReview(_))) => {
+                    log::info!("review {}: {late:?} answers an earlier question, no effect", review.id);
+                }
                 Ok(AgentCmd::Message(t)) | Ok(AgentCmd::Chat(t)) => {
                     // New direction during review cancels the action.
                     self.pending.push(t);
@@ -3427,10 +3445,10 @@ fn extension_specs(active_skills: &[skills::Skill]) -> Vec<ToolSpec> {
     specs
 }
 
-/// Whether an MCP call pauses for the user's review: when the model marks
-/// it sensitive, or when a tool the server calls destructive has a name
-/// that says so. (Some servers, Playwright's for one, flag every non-read
-/// tool as destructive, including navigating and clicking.)
+/// Whether an MCP call waits for the user's OK: when the model marks it
+/// sensitive, or when the tool's name says that it sends or deletes. What the
+/// server declares (`destructiveHint`) does not count: some leave it out, and
+/// Playwright's says it of every click.
 fn mcp_needs_review(tool: &mcp::McpTool, args: &serde_json::Value) -> bool {
     const RISKY: &[&str] = &[
         "delete", "remove", "trash", "erase", "drop", "destroy", "purge", "wipe", "overwrite", "write", "send",
@@ -3441,11 +3459,19 @@ fn mcp_needs_review(tool: &mcp::McpTool, args: &serde_json::Value) -> bool {
         Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true"),
         _ => false,
     };
-    let name = tool.name.to_ascii_lowercase();
+    // `sendMessage` as `send_Message`.
+    let mut name = String::new();
+    for c in tool.name.chars() {
+        if c.is_ascii_uppercase() && name.ends_with(|p: char| p.is_ascii_lowercase()) {
+            name.push('_');
+        }
+        name.push(c);
+    }
     let risky_name = name
+        .to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|w| RISKY.iter().any(|r| w == *r || (w.starts_with(r) && w.len() <= r.len() + 2)));
-    flagged || (tool.destructive && risky_name)
+    flagged || risky_name
 }
 
 /// The call's arguments without the review fields we added to the schema. Err: it is not run, with what the model is
@@ -3824,7 +3850,7 @@ mod stuck_tests {
         let answer = AgentCmd::Message("the one from puzzlebox-studio".into());
         assert_eq!(after(&answer, true), all());
         assert_eq!(after(&answer, false), (None, false), "a new ask after `done`");
-        assert_eq!(after(&AgentCmd::CancelReview, false), all(), "a late answer to a review starts nothing");
+        assert_eq!(after(&AgentCmd::CancelReview(1), false), all(), "a late answer to a review starts nothing");
         for new in [AgentCmd::NewSession, AgentCmd::Stop, AgentCmd::FromApp("open Notes".into(), None)] {
             assert_eq!(after(&new, true), (None, false), "{new:?}");
         }
@@ -3889,35 +3915,35 @@ mod extension_tests {
     use super::*;
     use serde_json::json;
 
-    fn tool(name: &str, destructive: bool) -> mcp::McpTool {
+    fn tool(name: &str) -> mcp::McpTool {
         mcp::McpTool {
             server: "s".into(),
             name: name.into(),
             exposed: "s__t",
             description: String::new(),
             schema: json!({"type": "object", "properties": {"url": {"type": "string"}}}),
-            destructive,
         }
     }
 
     #[test]
     fn mcp_review_policy() {
-        // Playwright-style: every action is "destructive"; clicks aren't reviewed.
-        assert!(!mcp_needs_review(&tool("browser_click", true), &json!({})));
-        assert!(!mcp_needs_review(&tool("browser_navigate", true), &json!({"url": "x"})));
-        assert!(!mcp_needs_review(&tool("delete_file", false), &json!({})));
-        assert!(mcp_needs_review(&tool("delete_file", true), &json!({})));
-        assert!(mcp_needs_review(&tool("send_message", true), &json!({})));
-        assert!(mcp_needs_review(&tool("browser_click", true), &json!({"sensitive": true})));
-        assert!(mcp_needs_review(&tool("anything", false), &json!({"sensitive": "true"})));
-        assert!(!mcp_needs_review(&tool("browser_select_dropdown", true), &json!({})));
+        // By name, whatever the server declares.
+        assert!(!mcp_needs_review(&tool("browser_click"), &json!({})));
+        assert!(!mcp_needs_review(&tool("browser_navigate"), &json!({"url": "x"})));
+        assert!(mcp_needs_review(&tool("delete_file"), &json!({})));
+        for name in ["send_message", "sendMessage", "DELETE_FILE", "calendar-deleteEvent"] {
+            assert!(mcp_needs_review(&tool(name), &json!({})), "{name}");
+        }
+        assert!(mcp_needs_review(&tool("browser_click"), &json!({"sensitive": true})));
+        assert!(mcp_needs_review(&tool("anything"), &json!({"sensitive": "true"})));
+        assert!(!mcp_needs_review(&tool("browser_select_dropdown"), &json!({})));
     }
 
     #[test]
     fn mcp_args_drop_review_fields() {
-        let a = mcp_args(&tool("x", false), &json!({"url": "u", "sensitive": true, "reason": "r"}));
+        let a = mcp_args(&tool("x"), &json!({"url": "u", "sensitive": true, "reason": "r"}));
         assert_eq!(a, Ok(json!({"url": "u"})));
-        let mut t = tool("x", false);
+        let mut t = tool("x");
         t.schema = json!({"properties": {"reason": {"type": "string"}}});
         assert_eq!(mcp_args(&t, &json!({"reason": "keep"})), Ok(json!({"reason": "keep"})));
     }
@@ -3925,7 +3951,7 @@ mod extension_tests {
     #[test]
     fn a_tool_of_another_program_never_gets_the_placeholder_of_an_exact_text() {
         for args in [json!({"text": "EXACT_TEXT"}), json!({"to": "Mira Bakker", "blocks": [{"body": "Hi, EXACT_TEXT"}]})] {
-            let r = mcp_args(&tool("send_message", true), &args);
+            let r = mcp_args(&tool("send_message"), &args);
             assert!(r.as_ref().is_err_and(|why| why.contains("type_text")), "{r:?}");
         }
     }

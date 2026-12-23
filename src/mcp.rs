@@ -205,7 +205,6 @@ pub struct McpTool {
     pub exposed: &'static str,
     pub description: String,
     pub schema: Value,
-    pub destructive: bool,
 }
 
 struct Entry {
@@ -489,8 +488,6 @@ fn connect(cfg: &McpServerConfig) -> Result<(Client, Vec<McpTool>)> {
             if schema.get("properties").is_none() {
                 schema["properties"] = json!({});
             }
-            let ann = t.get("annotations").cloned().unwrap_or_default();
-            let read_only = ann.get("readOnlyHint").and_then(Value::as_bool).unwrap_or(false);
             tools.push(McpTool {
                 server: cfg.name.clone(),
                 name: name.to_string(),
@@ -504,7 +501,6 @@ fn connect(cfg: &McpServerConfig) -> Result<(Client, Vec<McpTool>)> {
                     .take(1000)
                     .collect(),
                 schema,
-                destructive: !read_only && ann.get("destructiveHint").and_then(Value::as_bool).unwrap_or(false),
             });
         }
         cursor = page.get("nextCursor").and_then(Value::as_str).map(str::to_string);

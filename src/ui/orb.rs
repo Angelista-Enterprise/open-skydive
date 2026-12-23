@@ -456,10 +456,10 @@ impl App {
             ui.label(RichText::new(r.hint()).size(12.0).color(pal.muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if pill(ui, pal, r.go(), true).clicked() {
-                    self.send(AgentCmd::ApproveReview);
+                    self.send(AgentCmd::ApproveReview(r.id));
                 }
                 if pill(ui, pal, "Cancel", false).clicked() {
-                    self.send(AgentCmd::CancelReview);
+                    self.send(AgentCmd::CancelReview(r.id));
                 }
             });
         });
@@ -555,6 +555,7 @@ mod tests {
         let (l, _) = pill_state(&Status::Idle, false, true, false, false, false);
         assert_eq!(l, "Speaking");
         let review = Status::Review(Review {
+            id: 1,
             description: "Clicking".into(),
             reason: "Send".into(),
             started: Instant::now(),
@@ -563,6 +564,7 @@ mod tests {
         });
         assert_eq!(pill_state(&review, false, false, true, false, false).0, "Review · 3s");
         let ok = Status::Review(Review {
+            id: 2,
             description: "Clicking".into(),
             reason: "Post".into(),
             started: Instant::now(),

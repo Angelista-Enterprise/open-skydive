@@ -387,8 +387,8 @@ $("form").addEventListener("submit", e => {
   navigator.vibrate?.(8);
 });
 $("text").addEventListener("input", e => $("composer").classList.toggle("typing", e.target.value.trim() !== ""));
-$("approve").onclick = () => send({ t: "approve" });
-$("cancel").onclick = () => send({ t: "cancel" });
+$("approve").onclick = () => send({ t: "approve", id: state.review?.id });
+$("cancel").onclick = () => send({ t: "cancel", id: state.review?.id });
 $("stop").onclick = () => send({ t: "stop" });
 
 // ---- Audio: made and resumed inside a tap (iOS only starts audio from a gesture) ----

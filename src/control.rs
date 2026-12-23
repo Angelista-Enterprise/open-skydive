@@ -781,7 +781,7 @@ pub fn button_from(name: &str) -> Button {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -809,14 +809,14 @@ mod tests {
     const GNOMON: &str = "dev.sundial-rust.gnomon";
 
     /// A controller that sends nothing: it writes down what it would send.
-    fn fake(app_at: fn(i32, i32) -> Option<String>, apps_with_keys: fn() -> Vec<String>) -> Controller {
+    pub(crate) fn fake(app_at: fn(i32, i32) -> Option<String>, apps_with_keys: fn() -> Vec<String>) -> Controller {
         let mut cfg = crate::config::Config::default();
         cfg.behavior.mouse_speed = MouseSpeed::Instant;
         let backend = Backend::Fake((700, 500), Vec::new());
         Controller { backend, shared: Shared::new(cfg), screen: std::cell::Cell::new(None), app_at, apps_with_keys }
     }
 
-    fn sent(c: &Controller) -> &[String] {
+    pub(crate) fn sent(c: &Controller) -> &[String] {
         match &c.backend {
             Backend::Fake(_, sent) => sent,
             _ => &[],

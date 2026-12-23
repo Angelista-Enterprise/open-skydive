@@ -4,7 +4,7 @@
 use crate::config::Config;
 use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,8 +34,16 @@ impl Status {
     }
 }
 
+/// The number of a new question to the owner: a yes carries it, so that a late one never answers the next question.
+pub fn next_review() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Review {
+    /// From [`next_review`].
+    pub id: u64,
     pub description: String,
     pub reason: String,
     pub started: Instant,
@@ -229,6 +237,8 @@ pub struct Shared {
     /// The window the task that runs, or the last one, works in: its number, when macOS gives one, and the bundle id of
     /// its app.
     pub window: Mutex<Option<(Option<u32>, String)>>,
+    /// The number of the last question another app was told of (`status` on the bridge).
+    pub review_told: AtomicU64,
 }
 
 /// At most this many waiting notes: the oldest go first (a long idle stretch must not fill a turn).
@@ -267,6 +277,7 @@ impl Shared {
             notes: Mutex::new(Default::default()),
             placed: Mutex::new(None),
             window: Mutex::new(None),
+            review_told: AtomicU64::new(0),
         })
     }
 

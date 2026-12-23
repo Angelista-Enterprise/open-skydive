@@ -732,7 +732,7 @@ fn state(shared: &Shared) -> Value {
             .collect()
     };
     let review = match shared.status() {
-        Status::Review(r) => json!({"what": r.description, "why": r.reason}),
+        Status::Review(r) => json!({"id": r.id, "what": r.description, "why": r.reason}),
         _ => Value::Null,
     };
     json!({
@@ -770,10 +770,12 @@ fn command(v: &Value, shared: &Shared, agent: &Sender<AgentCmd>, feed: &LiveFeed
             shared.request_stop();
             let _ = agent.send(AgentCmd::Stop);
         }
-        "approve" | "cancel" if matches!(shared.status(), Status::Review(_)) => {
-            let approve = v["t"] == "approve";
-            log::info!("phone: review {}", if approve { "approved" } else { "cancelled" });
-            let _ = agent.send(if approve { AgentCmd::ApproveReview } else { AgentCmd::CancelReview });
+        // The page sends the number of the question it showed: a tap that comes late is not for the next one.
+        t @ ("approve" | "cancel") => {
+            let approve = t == "approve";
+            let Some(id) = v["id"].as_u64() else { return Some("Reload this page, then answer again.".into()) };
+            log::info!("phone: review {id} {}", if approve { "approved" } else { "cancelled" });
+            let _ = agent.send(if approve { AgentCmd::ApproveReview(id) } else { AgentCmd::CancelReview(id) });
         }
         // Tapped the orb while the model talked: cut it off and listen.
         "interrupt" if PHONE_CALL.load(SeqCst) => {
@@ -1030,6 +1032,12 @@ mod tests {
             _ => panic!("expected the task"),
         }
         assert!(hold_reviews(), "a task from the phone waits for it at a review");
+        // The answer to a question carries its number; one with none is not passed on.
+        for say in [r#"{"t":"approve"}"#, r#"{"t":"approve","id":41}"#, r#"{"t":"cancel","id":42}"#] {
+            ws.send(Message::text(say)).unwrap();
+        }
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentCmd::ApproveReview(41)));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentCmd::CancelReview(42)));
         // A call: the agent is asked to start one, and microphone audio
         // (binary 02 + PCM16) is taken while it's on.
         ws.send(Message::text(r#"{"t":"call","on":true}"#)).unwrap();

@@ -168,9 +168,12 @@ pub fn handle(shared: &Shared, agent: &Sender<AgentCmd>, text: &str) -> bool {
         return false;
     }
     let status = shared.status();
-    let reviewing = matches!(status, Status::Review(_));
+    let review = match &status {
+        Status::Review(r) => Some(r.id),
+        _ => None,
+    };
     let paused = matches!(status, Status::Paused);
-    let Some(intent) = classify(text, reviewing, paused) else { return false };
+    let Some(intent) = classify(text, review.is_some(), paused) else { return false };
     log::info!("command {intent:?} from {text:?}");
     crate::speech::stop();
     match intent {
@@ -192,10 +195,10 @@ pub fn handle(shared: &Shared, agent: &Sender<AgentCmd>, text: &str) -> bool {
             let _ = agent.send(AgentCmd::Resume);
         }
         Intent::Yes => {
-            let _ = agent.send(AgentCmd::ApproveReview);
+            let _ = agent.send(AgentCmd::ApproveReview(review.unwrap_or_default()));
         }
         Intent::No => {
-            let _ = agent.send(AgentCmd::CancelReview);
+            let _ = agent.send(AgentCmd::CancelReview(review.unwrap_or_default()));
         }
     }
     shared.push_feed(FeedKind::User, text.trim().to_string());

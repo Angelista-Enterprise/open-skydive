@@ -891,6 +891,35 @@ pub fn full_screen() -> bool {
     false
 }
 
+/// A made-up screen for a test of the whole agent: the lookups answer from it, and nothing reads or changes the real one.
+#[cfg(all(test, target_os = "macos"))]
+pub mod made_up {
+    use super::Element;
+    use std::cell::RefCell;
+
+    #[derive(Clone, Default)]
+    pub struct Screen {
+        /// The app in front: its name, its bundle id, and its window's number and title.
+        pub app: &'static str,
+        pub bundle: &'static str,
+        pub window: u32,
+        pub title: String,
+        pub focus: Option<(Element, Option<String>, bool)>,
+        /// What is under every point.
+        pub under: Option<Element>,
+    }
+
+    thread_local!(static SCREEN: RefCell<Option<Screen>> = const { RefCell::new(None) });
+
+    pub fn show(s: Screen) {
+        SCREEN.set(Some(s));
+    }
+
+    pub fn screen() -> Option<Screen> {
+        SCREEN.with_borrow(Clone::clone)
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use super::{Element, actionable, label_score, target_words};
@@ -1359,12 +1388,20 @@ mod mac {
     }
 
     pub fn trusted() -> bool {
+        #[cfg(test)]
+        if super::made_up::screen().is_some() {
+            return true;
+        }
         unsafe { AXIsProcessTrusted() }
     }
 
     /// The element with keyboard focus: itself, its text, and whether it
     /// is a password field.
     pub fn focused() -> Option<(Element, Option<String>, bool)> {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return s.focus;
+        }
         let app = focused_app()?;
         let mut pid = 0;
         if unsafe { AXUIElementGetPid(app.0, &mut pid) } == 0 && pid > 0 && wake(pid) {
@@ -1383,6 +1420,10 @@ mod mac {
     }
 
     fn raw_at(x: f64, y: f64) -> Option<Owned> {
+        #[cfg(test)]
+        if super::made_up::screen().is_some() {
+            return None;
+        }
         let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
         unsafe { AXUIElementSetMessagingTimeout(sys.0, 0.25) };
         let mut out: CFTypeRef = std::ptr::null();
@@ -1518,6 +1559,10 @@ mod mac {
     /// front app, and a window can let clicks through. Open Skydive's own bar gives way to a click
     /// (`Agent::clear_way`), so what is under it counts.
     pub fn app_at(x: i32, y: i32) -> Option<String> {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return Some(s.bundle.into());
+        }
         #[link(name = "AppKit", kind = "framework")]
         unsafe extern "C" {
             fn NSApplicationLoad() -> bool;
@@ -1550,6 +1595,10 @@ mod mac {
     /// The bundle ids of the app that gets the keys. A panel can have them while another app is in front, so every
     /// source counts.
     pub fn apps_with_keys() -> Vec<String> {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return vec![s.bundle.into()];
+        }
         // SAFETY: creates an owned system-wide element.
         let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
         // SAFETY: `sys` is a live owned element.
@@ -1649,6 +1698,10 @@ mod mac {
     /// The clickable thing at (x, y) in screen points: the button, link or
     /// field containing the deepest element there, or that element.
     pub fn element_at(x: f64, y: f64) -> Option<Element> {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return s.under;
+        }
         let h = hit(x, y)?;
         let deepest = element(h.0);
         let mut cur = retained(h.0);
@@ -1792,6 +1845,10 @@ mod mac {
     /// the front app's: what was in front (VS Code) is not always what is
     /// being clicked (Chrome beside it).
     pub fn screen_key(at: Option<(f64, f64)>) -> Option<String> {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return Some(format!("{} | {}", s.app, s.title));
+        }
         if let Some(w) = at.and_then(|p| window_at(Some(p))) {
             let app = attr(w.0, "AXParent");
             let name = app.and_then(|a| attr_string(a.0, "AXTitle")).unwrap_or_default();
@@ -1814,6 +1871,10 @@ mod mac {
 
     /// The window `screen_key` names: its number, when macOS gives one, and the bundle id of its app.
     pub fn window_in_front() -> Option<(Option<u32>, String)> {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return Some((Some(s.window), s.bundle.into()));
+        }
         let app = focused_app()?;
         let win = attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"));
         Some((win.and_then(|w| window_id(w.0)), crate::apps::bundle_of(pid_of(app.0)?)?))
@@ -1873,6 +1934,10 @@ mod mac {
     /// Never Open Skydive itself: with its own bar in front the list read `Open Skydive Bar` with 0 controls (bench
     /// 2026-12-21). Then the app behind it, as the user sees it.
     fn focused_app() -> Option<Owned> {
+        #[cfg(test)]
+        if super::made_up::screen().is_some() {
+            return None;
+        }
         let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
         unsafe { AXUIElementSetMessagingTimeout(sys.0, 0.25) };
         let app = attr(sys.0, "AXFocusedApplication").or_else(|| {

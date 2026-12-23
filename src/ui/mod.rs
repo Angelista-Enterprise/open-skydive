@@ -300,7 +300,7 @@ impl App {
 
     fn send(&self, cmd: AgentCmd) {
         #[cfg(target_os = "linux")]
-        if matches!(cmd, AgentCmd::ApproveReview | AgentCmd::CancelReview) {
+        if matches!(cmd, AgentCmd::ApproveReview(_) | AgentCmd::CancelReview(_)) {
             // The bar took keyboard focus when the user clicked it (Hyprland
             // focuses the window under the mouse); hand it back first and send
             // the command only once focus is back, so the agent's first keys
@@ -1049,10 +1049,10 @@ impl App {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if pill(ui, pal, r.go(), true).clicked() {
-                            self.send(AgentCmd::ApproveReview);
+                            self.send(AgentCmd::ApproveReview(r.id));
                         }
                         if pill(ui, pal, "Cancel", false).clicked() {
-                            self.send(AgentCmd::CancelReview);
+                            self.send(AgentCmd::CancelReview(r.id));
                         }
                     });
                 });

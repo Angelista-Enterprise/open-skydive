@@ -72,6 +72,10 @@ pub fn same_app(front: &str, wanted: &str) -> bool {
 #[cfg(target_os = "macos")]
 pub fn front() -> Option<String> {
     use objc2_app_kit::NSWorkspace;
+    #[cfg(test)]
+    if let Some(s) = crate::ax::made_up::screen() {
+        return Some(s.app.into());
+    }
     let ws = NSWorkspace::sharedWorkspace();
     ws.frontmostApplication()?.localizedName().map(|n| n.to_string())
 }

@@ -5,7 +5,8 @@
 //! * `Confirm`: it sends, posts, pays or deletes something for good. Open
 //!   Skydive waits for your OK (or, with `confirm_sends` off, counts down).
 //! * `Review`: Open Skydive pauses for a few seconds with a visible countdown so
-//!   you can cancel (admin commands, typing into password fields).
+//!   you can cancel (admin commands, typing into password fields). That no one
+//!   cancelled is not a yes to anything else.
 //! * `Allow`: runs immediately.
 
 use crate::control::pressed;
@@ -65,20 +66,23 @@ const BLOCKED_TEXT: &[(&str, &str)] = &[
     ("| sh", "pipes into a shell"),
 ];
 
-const REVIEW_TEXT: &[(&str, &str)] = &[
-    ("rm -rf", "Permanently delete files"),
+/// Text that deletes for good: it always waits for a yes.
+const DELETE_TEXT: &[(&str, &str)] = &[
     ("rm -r", "Permanently delete files"),
-    ("sudo ", "Run a command as administrator"),
-    ("git push --force", "Force-push over remote history"),
-    ("git push -f", "Force-push over remote history"),
     ("drop table", "Delete a database table"),
     ("drop database", "Delete a database"),
     ("truncate table", "Delete all rows in a table"),
+];
+
+const REVIEW_TEXT: &[(&str, &str)] = &[
+    ("sudo ", "Run a command as administrator"),
+    ("git push --force", "Force-push over remote history"),
+    ("git push -f", "Force-push over remote history"),
     ("shutdown", "Shut down the computer"),
 ];
 
-/// Shortcuts that permanently delete or empty the trash.
-const REVIEW_KEYS: &[(&str, &str)] = &[
+/// Shortcuts that permanently delete or empty the trash: they always wait for a yes.
+const DELETE_KEYS: &[(&str, &str)] = &[
     ("cmd+shift+backspace", "Empty the Trash"),
     ("cmd+shift+delete", "Empty the Trash"),
     ("cmd+alt+backspace", "Delete permanently"),
@@ -345,19 +349,22 @@ pub fn check(p: &Planned) -> Verdict {
                     return Verdict::Block(format!("Blocked: typing this {why}."));
                 }
             }
-            for (pat, why) in REVIEW_TEXT {
-                if lower.contains(pat) {
-                    return Verdict::Review((*why).to_string());
-                }
+            let says = |list: &[(&str, &str)]| list.iter().find(|(pat, _)| lower.contains(pat)).map(|(_, why)| why.to_string());
+            if let Some(why) = says(DELETE_TEXT) {
+                return Verdict::Confirm(why);
+            }
+            // The model's own flag is the stronger one: it waits, below.
+            if let Some(why) = says(REVIEW_TEXT).filter(|_| !p.sensitive) {
+                return Verdict::Review(why);
             }
         }
         Action::Key { combo } => {
             if let Err(e) = crate::control::parse_combo(combo) {
                 return Verdict::Block(format!("error: {e:#}"));
             }
-            for (pat, why) in REVIEW_KEYS {
+            for (pat, why) in DELETE_KEYS {
                 if pressed(pat) == pressed(combo) {
-                    return Verdict::Review((*why).to_string());
+                    return Verdict::Confirm((*why).to_string());
                 }
             }
         }
@@ -426,21 +433,24 @@ mod tests {
     #[test]
     fn does_not_block_subpaths() {
         let v = check(&planned(Action::Type { text: "rm -rf /tmp/build".into() }, false));
-        assert!(matches!(v, Verdict::Review(_)), "{v:?}");
+        assert!(matches!(v, Verdict::Confirm(_)), "{v:?}");
         let v = check(&planned(Action::Type { text: "ls | shuf".into() }, false));
         assert_eq!(v, Verdict::Allow);
     }
 
     #[test]
-    fn reviews_deletes_and_sensitive_actions() {
-        assert!(matches!(
-            check(&planned(Action::Type { text: "rm -rf build".into() }, false)),
-            Verdict::Review(_)
-        ));
-        assert!(matches!(
-            check(&planned(Action::Key { combo: "Shift+Cmd+Backspace".into() }, false)),
-            Verdict::Review(_)
-        ));
+    fn a_delete_waits_for_a_yes_and_a_flag_is_never_weaker_than_a_countdown() {
+        let typed = |text: &str, flagged| check(&planned(Action::Type { text: text.into() }, flagged));
+        for t in ["rm -rf build", "rm -r build", "sudo rm -r build", "DROP TABLE parcels;", "sudo drop database parcels", "truncate table parcels"] {
+            assert!(matches!(typed(t, false), Verdict::Confirm(_)), "{t}");
+        }
+        for k in ["Shift+Cmd+Backspace", "cmd+shift+delete", "cmd+option+backspace", "shift+delete"] {
+            assert!(matches!(check(&planned(Action::Key { combo: k.into() }, false)), Verdict::Confirm(_)), "{k}");
+        }
+        for t in ["The server shutdown is at 18:00\n", "sudo ls", "git push --force"] {
+            assert!(matches!(typed(t, false), Verdict::Review(_)), "{t}");
+            assert!(matches!(typed(t, true), Verdict::Confirm(_)), "{t}: the model says that it sends");
+        }
         // The model flagged it as sending or deleting: that waits for an OK.
         assert!(matches!(
             check(&planned(Action::Click { at: Some((1.0, 1.0)), button: "left".into(), clicks: 1, target: None, hold: None }, true)),
@@ -693,7 +703,7 @@ mod tests {
             assert!(send_key(combo, "AXTextArea", "Message Body", None).is_some(), "{combo:?} in a mail");
         }
         let key = |combo: &str| check(&planned(Action::Key { combo: combo.into() }, false));
-        assert!(matches!(key("win-shift-backspace"), Verdict::Review(_)));
+        assert!(matches!(key("win-shift-backspace"), Verdict::Confirm(_)));
         for combo in ["kp_enter", "hyper+enter", "enter+a", ""] {
             assert!(matches!(key(combo), Verdict::Block(_)), "{combo:?} cannot be read");
         }
