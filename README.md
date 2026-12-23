@@ -93,6 +93,7 @@ Things to try:
 | Stop | The stop button, **Esc Esc**, or **⌘⇧Space** |
 | Start with a task | `cargo run --release -- --task "Open Safari and find the weather in Lisbon"` |
 | Use a small floating orb | Set `compact = true` under `[behavior]` |
+| Keep it out of an app and its website | Name it in `never_apps` under `[behavior]` (`["WhatsApp"]` by default; `[]` for none) |
 
 <table>
 <tr>

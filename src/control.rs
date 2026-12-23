@@ -164,23 +164,24 @@ impl Controller {
         Ok(())
     }
 
-    /// Whether the hands may act at (x, y): never on Docklane or Gnomon (`guard::kept_out`).
-    fn free_at(&self, x: i32, y: i32) -> Result<()> {
-        if (self.app_at)(x, y).is_some_and(|b| guard::kept_out(&b)) {
-            log::warn!("control: ({x}, {y}) is on an app the hands keep out of");
-            bail!(guard::KEPT_OUT);
+    /// Whether the hands may act at (x, y): never on Docklane, Gnomon or an app of the owner's list (`guard::refusal`).
+    pub fn free_at(&self, x: i32, y: i32) -> Result<()> {
+        self.free((self.app_at)(x, y))
+    }
+
+    fn free(&self, apps: impl IntoIterator<Item = String>) -> Result<()> {
+        let never = &self.shared.config.read().behavior.never_apps;
+        if let Some(why) = apps.into_iter().find_map(|b| guard::refusal(&b, never)) {
+            log::warn!("control: stopped at an app the hands keep out of");
+            bail!("{why}");
         }
         Ok(())
     }
 
     /// `check`, and that the keys do not go to such an app.
-    fn check_keys(&self) -> Result<()> {
+    pub fn check_keys(&self) -> Result<()> {
         self.check()?;
-        if (self.apps_with_keys)().iter().any(|b| guard::kept_out(b)) {
-            log::warn!("control: an app the hands keep out of has the keyboard");
-            bail!(guard::KEPT_OUT);
-        }
-        Ok(())
+        self.free((self.apps_with_keys)())
     }
 
     /// Moves to (x, y) to press or scroll there: whose window it is counts when the pointer is there.
@@ -851,6 +852,17 @@ pub(crate) mod tests {
             act(&mut c, 400).unwrap_or_else(|e| panic!("{name} on the owner's work: {e}"));
             assert!(name.contains("hover") || !sent(&c).is_empty(), "{name} on the owner's work does its work");
         }
+    }
+
+    #[test]
+    fn nothing_goes_to_an_app_of_the_owner_s_list() {
+        const APP: &str = "net.whatsapp.WhatsApp";
+        let mut c = fake(|x, _| (x < 100).then(|| APP.into()), || vec![APP.into()]);
+        let all = |c: &mut Controller| [c.click(50, 300, Button::Left, 1), c.scroll(50, 300, 0, 3), c.type_text("hello"), c.key_combo("cmd+n")];
+        assert!(all(&mut c).iter().all(|r| r.as_ref().is_err_and(|e| e.to_string().contains("never lets you touch WhatsApp"))));
+        assert!(sent(&c).is_empty(), "{:?}", sent(&c));
+        c.shared.config.write().behavior.never_apps.clear();
+        assert!(all(&mut c).iter().all(Result::is_ok), "the owner emptied the list");
     }
 
     #[test]

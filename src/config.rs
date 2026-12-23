@@ -410,6 +410,9 @@ pub struct BehaviorConfig {
     /// The longest wait for the owner's OK (seconds). Without one a task waited for ever and blocked the bench
     /// (2026-12-21). A minute: time to see the notice and answer from across the room, and a model's turn is not lost.
     pub owner_wait_secs: f32,
+    /// Apps the hands never open, click or type in, nor their web pages, whatever the task says and whoever approves it.
+    /// Each by its name, or by its bundle id. An empty list lifts it.
+    pub never_apps: Vec<String>,
 }
 
 /// `[behavior] unattended`: what an action waiting for the owner's OK does.
@@ -444,6 +447,7 @@ impl Default for BehaviorConfig {
             probe: false,
             unattended: Unattended::Ask,
             owner_wait_secs: 60.0,
+            never_apps: vec!["WhatsApp".into()],
         }
     }
 }

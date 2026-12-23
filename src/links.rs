@@ -182,15 +182,33 @@ const CALLS: &[&str] = &[
     "gotomeeting.com/join/",
 ];
 
-/// Whether `url` joins a call, also through a link that only sends on to it (`google.com/url?q=…`).
+/// Whether `url` joins a call.
 pub fn joins_call(url: &str) -> bool {
+    let room = |place: &str| CALLS.iter().any(|c| format!(".{place}").split_once(&format!(".{c}")).is_some_and(|(_, room)| !room.is_empty()));
+    places(url).iter().any(|p| room(p))
+}
+
+/// Where `url` goes, then where it only sends on to (`google.com/url?q=…`), without scheme and query.
+fn places(url: &str) -> Vec<String> {
     let (place, query) = url.trim().split_once('?').unwrap_or((url.trim(), ""));
-    let place = format!(".{}", place.split_once("://").map_or(place, |(_, rest)| rest).to_lowercase());
-    let room = |c: &&str| place.split_once(&format!(".{c}")).is_some_and(|(_, room)| !room.is_empty());
-    let sends_on = |(k, v): (&str, &str)| {
-        ["q", "url", "u"].contains(&k) && joins_call(&percent_encoding::percent_decode_str(v).decode_utf8_lossy())
+    let mut all = vec![place.split_once("://").map_or(place, |(_, rest)| rest).to_lowercase()];
+    for (k, v) in query.split('&').filter_map(|p| p.split_once('=')) {
+        if ["q", "url", "u"].contains(&k) {
+            all.extend(places(&percent_encoding::percent_decode_str(v).decode_utf8_lossy()));
+        }
+    }
+    all
+}
+
+/// The web sites `url` goes to, its own first. A word that is searched for (`?q=chess`) is none.
+pub fn sites(url: &str) -> Vec<String> {
+    let site = |p: &String| {
+        let host = p.split(['/', '#', ':']).next().unwrap_or("").trim_end_matches('.');
+        let named = host.contains('.') && host.bytes().all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c));
+        // WhatsApp's own short address.
+        named.then(|| if host == "wa.me" { "whatsapp.com".into() } else { host.to_string() })
     };
-    CALLS.iter().any(room) || query.split('&').filter_map(|p| p.split_once('=')).any(sends_on)
+    places(url).iter().filter_map(site).collect()
 }
 
 #[cfg(test)]
@@ -223,6 +241,20 @@ mod tests {
             "https://mail.google.com/mail/?view=cm&body=https%3A%2F%2Fmeet.google.com%2Fabc",
         ] {
             assert!(!joins_call(u), "{u}");
+        }
+    }
+
+    #[test]
+    fn a_link_names_the_sites_it_goes_to() {
+        for (url, all) in [
+            ("https://Web.WhatsApp.com:443/send?phone=1", &["web.whatsapp.com"][..]),
+            ("wa.me./1", &["whatsapp.com"]),
+            ("https://www.google.com/url?sa=D&q=https%3A%2F%2Fwa.me%2F1", &["www.google.com", "whatsapp.com"]),
+            ("https://www.google.com/search?q=chess", &["www.google.com"]),
+            ("mailto:mira@example.com", &[]),
+            ("hello there.", &[]),
+        ] {
+            assert_eq!(sites(url), all, "{url}");
         }
     }
 

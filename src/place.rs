@@ -290,7 +290,8 @@ impl TextBox for Focused<'_> {
     }
 
     fn insert(&mut self, text: &str) -> bool {
-        ax::insert(text)
+        // Refused: the paste after this says why.
+        self.ctl.check_keys().is_ok() && ax::insert(text)
     }
 
     fn lends(&self) -> bool {

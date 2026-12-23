@@ -702,7 +702,9 @@ impl Agent {
         }
         let started = Instant::now();
         self.shared.push_feed(FeedKind::User, text.trim().to_string());
+        let refused = self.refused(&guard::as_action(&cmd));
         let done = match &cmd {
+            _ if refused.is_some() => Err(anyhow::anyhow!(refused.unwrap_or_default())),
             crate::instant::Cmd::Scroll(lines) => {
                 // At the pointer, unless it is over our own window.
                 let (x, y) = self.ctl.as_ref().map(|c| c.cursor()).unwrap_or((0, 0));
@@ -756,6 +758,22 @@ impl Agent {
         self.shared.stop.store(false, Ordering::SeqCst);
         self.shared.repaint();
         true
+    }
+
+    /// Why the hands keep out of what `action` touches (`guard::keep_out`), whoever asks for it.
+    fn refused(&self, action: &Action) -> Option<String> {
+        let at = |x, y| {
+            let (x, y) = self.to_screen(x, y);
+            let app = ax::app_at(x, y)?;
+            Some(if crate::apps::front_bundle().as_ref() == Some(&app) { format!("{app} {}", front_names()) } else { app })
+        };
+        let keys = || ax::apps_with_keys().into_iter().chain([front_names()]).collect();
+        let open = match action {
+            Action::OpenApp { name } => Some(Action::OpenApp { name: app_meant(&self.kept.windows, &crate::apps::installed(), name) }),
+            _ => None,
+        };
+        let never = self.shared.config.read().behavior.never_apps.clone();
+        guard::keep_out(open.as_ref().unwrap_or(action), &never, at, keys)
     }
 
     fn reset(&mut self) {
@@ -1600,6 +1618,18 @@ fn with_frames(history: &[Message], frames: Vec<Part>) -> Vec<Message> {
     messages
 }
 
+/// What is in front as the owner's `never_apps` can name it: the app, and the site of the web page in it.
+fn front_names() -> String {
+    let site = ax::page_address().and_then(|u| crate::links::sites(&u).into_iter().next());
+    format!("{} {}", crate::apps::front().unwrap_or_default(), site.unwrap_or_default())
+}
+
+/// The app an `open_app` name means: that of a shown window (`w12`), else the one of this Mac that it fits.
+fn app_meant(shown: &[docklane::Window], installed: &[String], name: &str) -> String {
+    let window = docklane::named(shown, name).map(|w| w.app.clone());
+    window.or_else(|| crate::apps::pick_app(installed, name)).unwrap_or_else(|| name.to_string())
+}
+
 /// Which browser a page opens in. The one in front wins unless the user
 /// named another: the model otherwise picks one itself (it switched a user
 /// from Chrome to Brave mid-task, copying the example in the tool spec).
@@ -2287,16 +2317,12 @@ impl Agent {
         .unwrap_or_else(|| planned.action.describe());
 
         self.confirmed = false;
-        let app_at = |x, y| {
-            let (x, y) = self.to_screen(x, y);
-            ax::app_at(x, y)
-        };
         // By the list the kind of control is known too.
         let risky = |t: &str| {
             let named = || self.listed.iter().filter(|e| by_id.is_some() && e.label == t);
             if named().next().is_none() { guard::risky_click(t) } else { named().any(|e| guard::risky_on(&e.role, ax::state_of(t).0)) }
         };
-        let verdict = match guard::keep_out(&planned.action, app_at, ax::apps_with_keys).unwrap_or_else(|| guard::check_by(&planned, risky)) {
+        let verdict = match self.refused(&planned.action).map_or_else(|| guard::check_by(&planned, risky), Verdict::Block) {
             Verdict::Allow => match self.field_verdict(&planned) {
                 // A click into a text box named like a post button ("Comment") posts nothing, it sets the caret: it
                 // waited for an OK no one gave, and the agent hung (probe on the mini, 2026-12-21).
@@ -2619,6 +2645,7 @@ impl Agent {
                     if let Some(e) = known.filter(|_| !again)
                         && self.shared.config.read().behavior.background_clicks
                     {
+                        self.ctl_mut()?.free_at(sx, sy)?;
                         let t = Instant::now();
                         match ax::press(e) {
                             Ok(()) => {
@@ -2733,9 +2760,7 @@ impl Agent {
                     }
                     self.focus_for_keys()?;
                 }
-                if self.shared.stop_requested() {
-                    return Err(Interrupted.into());
-                }
+                self.ctl_mut()?.check_keys()?;
                 if let Some(now) = ax::set_when(text) {
                     self.note_typed();
                     return ok(&format!("ok; the field now holds \u{201c}{now}\u{201d}"));

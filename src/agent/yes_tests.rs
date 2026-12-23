@@ -18,7 +18,7 @@ fn slack() -> Screen {
         window: 12,
         title: "Mira Bakker".into(),
         focus: boxed("AXTextArea", "Message to Mira Bakker", ""),
-        under: None,
+        ..Screen::default()
     }
 }
 
@@ -141,7 +141,7 @@ fn waits(on: &Screen, tool: &ToolCall) -> bool {
 
 #[test]
 fn a_key_that_sends_or_deletes_waits_for_a_yes_where_no_box_can_be_read() {
-    let on = |app, bundle, focus| Screen { app, bundle, window: 7, title: "BOX-484".into(), focus, under: None };
+    let on = |app, bundle, focus| Screen { app, bundle, window: 7, title: "BOX-484".into(), focus, ..Screen::default() };
     let key = |k: &str| call("key", json!({"combo": k}));
     let typed = |t: &str| call("type_text", json!({"text": t}));
     let safari = |focus| on("Safari", "com.apple.Safari", focus);
@@ -156,6 +156,37 @@ fn a_key_that_sends_or_deletes_waits_for_a_yes_where_no_box_can_be_read() {
     assert!(waits(&on("Berichten", "com.apple.MobileSMS", boxed("AXTextField", "", "hi")), &key("enter")));
     assert!(waits(&on("Mail", "com.apple.mail", boxed("AXTextField", "Subject", "")), &key("cmd+shift+d")));
     assert!(waits(&on("Finder", "com.apple.finder", None), &key("cmd+backspace")));
+}
+
+#[test]
+fn the_hands_do_nothing_in_an_app_or_page_of_the_owner_s_list() {
+    let field = || boxed("AXTextField", "Name", "");
+    let app = Screen { app: "WhatsApp", bundle: "net.whatsapp.WhatsApp", focus: field(), ..Screen::default() };
+    let page = |page| Screen { app: "Safari", bundle: "com.apple.Safari", focus: field(), page: Some(page), ..Screen::default() };
+    let steps = [call("type_text", json!({"text": "BOX-484"})), call("key", json!({"combo": "tab"})), call("click", json!({"x": 500, "y": 500}))];
+    for on in [app, page("https://web.whatsapp.com/")] {
+        for step in &steps {
+            let (mut a, tx) = agent(on.clone());
+            let ((said, _), asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(step));
+            assert!(said.starts_with("refused: the user never lets you touch WhatsApp") && asked.is_empty(), "{step:?}: {said}");
+            assert!(hands(&a).is_empty(), "{step:?}: {:?}", hands(&a));
+            a.shared.config.write().behavior.never_apps.clear();
+            a.execute_inner(step);
+            assert!(!hands(&a).is_empty(), "{step:?}: the owner emptied the list");
+        }
+        // A command that needs no model.
+        let (mut a, _tx) = agent(on.clone());
+        assert!(a.instant("type hello", true) && hands(&a).is_empty(), "{:?}", hands(&a));
+        let last = a.shared.ui.lock().feed.back().map(|f| (f.kind, f.text.clone())).unwrap();
+        assert!(last.0 == FeedKind::Error && last.1.contains("refused: "), "{last:?}");
+    }
+    let (mut a, _tx) = agent(page("https://en.wikipedia.org/wiki/WhatsApp?q=web.whatsapp.com"));
+    a.execute_inner(&steps[0]);
+    assert!(!hands(&a).is_empty(), "a page about it");
+
+    let shown: Vec<docklane::Window> = serde_json::from_value(json!([{"id": 12, "pid": 7, "app": "WhatsApp", "title": "", "focused": false}])).unwrap();
+    let installed = ["Notes".to_string(), "WhatsApp Business".to_string()];
+    assert_eq!(["w12", "business", "Slack"].map(|n| app_meant(&shown, &installed, n)), ["WhatsApp", "WhatsApp Business", "Slack"]);
 }
 
 #[test]

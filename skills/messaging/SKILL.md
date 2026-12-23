@@ -1,21 +1,19 @@
 ---
 name: messaging
-description: Read and send chat messages in Slack, WhatsApp (web or app), Messages (iMessage/SMS), Telegram, Discord or Teams, always confirming the exact recipient or channel before sending.
+description: Read and send chat messages in Slack, Messages (iMessage/SMS), Telegram, Discord or Teams, always confirming the exact recipient or channel before sending.
 ---
 
 # Messaging
 
 ## Open the right place
-- Prefer the desktop app when installed (`open_app "Slack"`, `"WhatsApp"`,
-  `"Messages"`, `"Telegram"`, `"Discord"`, `"Microsoft Teams"`), else the web
-  version (`web.whatsapp.com`, `app.slack.com`, `web.telegram.org`).
+- Prefer the desktop app when installed (`open_app "Slack"`, `"Messages"`,
+  `"Telegram"`, `"Discord"`, `"Microsoft Teams"`), else the web version
+  (`app.slack.com`, `web.telegram.org`).
 - If a login or QR code appears, `ask_user` to sign in.
 
 ## Find the conversation
 - Slack: `cmd+k` (quick switcher), type the person or channel name, check the
   highlighted row (workspace, #channel vs. DM, full name), `enter`.
-- WhatsApp: click the search box at the top of the chat list (or `cmd+f` in
-  the app), type the name, click the right chat.
 - Messages: `cmd+n` for a new message and type the name in To:, or click the
   conversation in the sidebar. Search with `cmd+f`.
 - Discord: `cmd+k`. Teams: `cmd+e` search. Telegram: `cmd+f` / search box.
@@ -30,7 +28,7 @@ description: Read and send chat messages in Slack, WhatsApp (web or app), Messag
 
 ## Writing
 - Click into the message box at the bottom and `type_text`.
-- New lines: in Slack, WhatsApp and Teams `enter` sends — use `shift+enter`
+- New lines: in Slack and Teams `enter` sends — use `shift+enter`
   for a line break. In Messages `enter` sends too; use `option+enter` for a
   new line. So type multi-line messages line by line with the right key.
 - Match the user's tone; keep it short. Don't add emoji or sign-offs they
@@ -39,7 +37,7 @@ description: Read and send chat messages in Slack, WhatsApp (web or app), Messag
 ## Sending
 - The key or click that sends is sensitive: set `"sensitive": true` with a
   reason naming the recipient and gist ("Send 'running 10 min late' to Priya
-  on WhatsApp").
+  on Slack").
 - If the user only asked to draft, leave the text in the box and say so.
 
 ## Reading and catching up

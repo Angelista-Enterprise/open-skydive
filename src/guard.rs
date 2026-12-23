@@ -33,20 +33,55 @@ pub fn kept_out(bundle: &str) -> bool {
     KEEP_OUT.iter().any(|(_, id)| bundle.starts_with(id))
 }
 
-/// Refuses such an action before anything else, so that the user is not asked about it. `at`: the app under a point.
+/// Why the hands do nothing in `place`: an app by its bundle id, and what is in front also by its name and its page's
+/// site. `never`: `[behavior] never_apps`.
+pub fn refusal(place: &str, never: &[String]) -> Option<String> {
+    if kept_out(place) { Some(KEPT_OUT.into()) } else { listed(place, never) }
+}
+
+/// The line for the model when `what`, an app or a site, is on the owner's list: a name there is a word of its name, its
+/// bundle id or its address, or how one begins (“Slack”: com.tinyspeck.slackmacgap).
+fn listed(what: &str, never: &[String]) -> Option<String> {
+    let flat = |s: &str| format!(" {}", words(s).join(" "));
+    let what = flat(what);
+    let name = never.iter().find(|n| !words(n).is_empty() && what.contains(&flat(n)))?;
+    Some(format!(
+        "refused: the user never lets you touch {name}, not the app and not its website. Do not try another way. Do the rest of the task, and tell the user that this part is theirs to do."
+    ))
+}
+
+/// Refuses such an action before anything else, so that the user is not asked about it: why. `at`: the app under a point.
 /// `keys`: the apps that may have the keyboard. `Controller` looks again as it acts.
-pub fn keep_out(action: &Action, at: impl Fn(f64, f64) -> Option<String>, keys: impl Fn() -> Vec<String>) -> Option<Verdict> {
-    let there = |x: &f64, y: &f64| at(*x, *y).is_some_and(|b| kept_out(&b));
-    let hit = match action {
+pub fn keep_out(action: &Action, never: &[String], at: impl Fn(f64, f64) -> Option<String>, keys: impl Fn() -> Vec<String>) -> Option<String> {
+    let there = |x: &f64, y: &f64| refusal(&at(*x, *y)?, never);
+    let in_keys = || keys().iter().find_map(|b| refusal(b, never));
+    let site = |url: &str| crate::links::sites(url).iter().find_map(|s| listed(s, never));
+    match action {
         Action::Click { at: Some((x, y)), .. } | Action::Move { at: Some((x, y)), .. } | Action::Scroll { x, y, .. } => there(x, y),
-        Action::Drag { x1, y1, x2, y2 } => there(x1, y1) || there(x2, y2),
-        Action::Key { combo } if crate::control::answers_gnomon(combo) => true,
+        Action::Drag { x1, y1, x2, y2 } => there(x1, y1).or_else(|| there(x2, y2)),
+        Action::Key { combo } if crate::control::answers_gnomon(combo) => Some(KEPT_OUT.into()),
+        // An address typed in a browser.
+        Action::Type { text } => in_keys().or_else(|| site(text).filter(|_| keys().iter().any(|b| crate::apps::is_browser(b)))),
         // By name only: it is looked for in the window that has the keyboard.
-        Action::Click { .. } | Action::Move { .. } | Action::Type { .. } | Action::Key { .. } => keys().iter().any(|b| kept_out(b)),
-        Action::QuitApp { name } => KEEP_OUT.iter().any(|(n, _)| crate::apps::same_app(n, name)),
-        _ => false,
-    };
-    hit.then(|| Verdict::Block(KEPT_OUT.into()))
+        Action::Click { .. } | Action::Move { .. } | Action::Key { .. } => in_keys(),
+        Action::QuitApp { name } if KEEP_OUT.iter().any(|(n, _)| crate::apps::same_app(n, name)) => Some(KEPT_OUT.into()),
+        Action::QuitApp { name } | Action::OpenApp { name } => listed(name, never),
+        Action::OpenUrl { url, app } => site(url).or_else(|| listed(app.as_deref()?, never)),
+        _ => None,
+    }
+}
+
+/// What an instant command does, for [`keep_out`]. A click or a scroll at the pointer counts as one in the front window.
+pub fn as_action(cmd: &Cmd) -> Action {
+    match cmd {
+        Cmd::Open(name) => Action::OpenApp { name: name.clone() },
+        Cmd::Link(url) => Action::OpenUrl { url: url.clone(), app: None },
+        Cmd::LinkIn(url, app) => Action::OpenUrl { url: url.clone(), app: Some(app.clone()) },
+        Cmd::Type(text) => Action::Type { text: text.clone() },
+        Cmd::Press(combo) => Action::Key { combo: combo.clone() },
+        Cmd::Key(combo) => Action::Key { combo: combo.to_string() },
+        Cmd::Click { .. } | Cmd::Scroll(_) => Action::Move { at: None, target: None },
+    }
 }
 
 const BLOCKED_TEXT: &[(&str, &str)] = &[
@@ -516,7 +551,7 @@ mod tests {
         // Docklane is left of 100, the keyboard is in Gnomon.
         let at = |x: f64, _: f64| (x < 100.0).then(|| "io.github.mertdurukan.docklane".to_string());
         let gnomon = || vec!["dev.sundial-rust.gnomon".to_string()];
-        let refused = |a: &Action, keys: &dyn Fn() -> Vec<String>| keep_out(a, at, keys) == Some(Verdict::Block(KEPT_OUT.into()));
+        let refused = |a: &Action, keys: &dyn Fn() -> Vec<String>| keep_out(a, &[], at, keys).as_deref() == Some(KEPT_OUT);
         let point = |at, target: &str| Action::Click { at, button: "left".into(), clicks: 1, target: Some(target.into()), hold: None };
         let key = |combo: &str| Action::Key { combo: combo.into() };
         let quit = |name: &str| Action::QuitApp { name: name.into() };
@@ -531,6 +566,61 @@ mod tests {
         assert!(refused(&key("option+space"), &Vec::new) && refused(&quit("gnomon"), &Vec::new) && !refused(&quit("Notes"), &Vec::new));
         assert!(!refused(&point(Some((500.0, 1.0)), "Send"), &gnomon), "a click goes where it points, whoever has the keyboard");
         assert!(!refused(&Action::OpenApp { name: "Docklane".into() }, &gnomon), "to bring a window to the front stays free");
+    }
+
+    #[test]
+    fn an_app_on_the_owner_s_list_is_never_touched() {
+        let never = crate::config::Config::default().behavior.never_apps;
+        assert_eq!(never, ["WhatsApp"]);
+        // WhatsApp is left of 100.
+        let at = |x: f64, _: f64| Some(if x < 100.0 { "net.whatsapp.WhatsApp" } else { "com.apple.Notes" }.to_string());
+        let refused = |a: &Action, never: &[String], front: &str| {
+            let why = keep_out(a, never, at, || vec![front.to_string()]);
+            assert!(why.as_ref().is_none_or(|w| w.starts_with("refused: ") && w.contains("WhatsApp")), "{why:?}");
+            why.is_some()
+        };
+        let name = |n: &str| n.to_string();
+        let click = |x: f64| Action::Click { at: Some((x, 1.0)), button: "left".into(), clicks: 1, target: None, hold: None };
+        let open = |url: &str| as_action(&Cmd::Link(url.into()));
+        let typed = |text: &str| Action::Type { text: text.into() };
+        let (app, notes, chrome) = ("net.whatsapp.WhatsApp", "com.apple.Notes", "com.google.Chrome");
+        for (a, front) in [
+            (click(50.0), notes),
+            (Action::Scroll { x: 5.0, y: 5.0, dx: 0, dy: 1 }, notes),
+            (Action::Drag { x1: 500.0, y1: 1.0, x2: 50.0, y2: 1.0 }, notes),
+            (typed("hello"), app),
+            (Action::Key { combo: "cmd+n".into() }, app),
+            (as_action(&Cmd::Click { button: "left", count: 1 }), app),
+            (as_action(&Cmd::Scroll(8)), "Google Chrome web.whatsapp.com"),
+            (as_action(&Cmd::Open(name("WhatsApp"))), notes),
+            (Action::OpenApp { name: name("\u{200e}WhatsApp") }, notes),
+            (Action::OpenApp { name: name("/Applications/WhatsApp.app") }, notes),
+            (Action::QuitApp { name: name("whatsapp") }, notes),
+            (as_action(&Cmd::LinkIn(name("https://example.com"), name("WhatsApp"))), notes),
+            (open("https://web.whatsapp.com"), notes),
+            (open("WEB.WhatsApp.com:443/send?phone=1"), notes),
+            (open("https://wa.me/31600000000?text=hi"), notes),
+            (open("https://www.google.com/url?sa=D&q=https%3A%2F%2Fwa.me%2F31600000000"), notes),
+            (typed("web.whatsapp.com\n"), chrome),
+        ] {
+            assert!(refused(&a, &never, front), "{a:?} with {front} in front");
+            assert!(!refused(&a, &[], front), "{a:?}: the owner emptied the list");
+        }
+        for (a, front) in [
+            (click(500.0), app),
+            (typed("hello"), notes),
+            (typed("web.whatsapp.com"), notes),
+            (typed("is web.whatsapp.com safe?"), chrome),
+            (Action::OpenApp { name: name("Slack") }, app),
+            (open("https://en.wikipedia.org/wiki/WhatsApp"), app),
+            (open("https://www.google.com/search?q=whatsapp+vs.+signal"), app),
+            (open("mailto:mira@example.com?body=https://wa.me/1"), app),
+        ] {
+            assert!(!refused(&a, &never, front), "{a:?} with {front} in front");
+        }
+        let named = |n: &str, place: &str| refusal(place, &[n.to_string()]).is_some();
+        assert!(named("Slack", "com.tinyspeck.slackmacgap") && named("com.apple.MobileSMS", "com.apple.MobileSMS"));
+        assert!(!named("", "com.apple.Notes") && !named("Line", "com.puzzlebox-studio.outline"));
     }
 
     #[test]

@@ -662,7 +662,7 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 #[cfg(target_os = "macos")]
 pub use mac::{
     app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focus_in_page, focused, full_screen, insert,
-    labelled_near, named_on_screen, on_top, press, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list,
+    labelled_near, named_on_screen, on_top, page_address, press, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list,
     window_title,
 };
 #[cfg(not(target_os = "macos"))]
@@ -883,6 +883,10 @@ pub fn web_area() -> Option<(f64, f64, f64, f64)> {
     None
 }
 #[cfg(not(target_os = "macos"))]
+pub fn page_address() -> Option<String> {
+    None
+}
+#[cfg(not(target_os = "macos"))]
 pub fn can_press(_: &Element) -> bool {
     true
 }
@@ -907,6 +911,8 @@ pub mod made_up {
         pub focus: Option<(Element, Option<String>, bool)>,
         /// What is under every point.
         pub under: Option<Element>,
+        /// The address of the web page in front.
+        pub page: Option<&'static str>,
     }
 
     thread_local!(static SCREEN: RefCell<Option<Screen>> = const { RefCell::new(None) });
@@ -990,6 +996,8 @@ mod mac {
         fn CFArrayGetCount(a: CFTypeRef) -> isize;
         fn CFArrayGetValueAtIndex(a: CFTypeRef, i: isize) -> CFTypeRef;
         fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+        fn CFURLGetTypeID() -> usize;
+        fn CFURLGetString(u: CFTypeRef) -> CFTypeRef;
     }
 
     /// An owned Core Foundation reference, released on drop.
@@ -1894,6 +1902,22 @@ mod mac {
     /// The frame of the web page in the front window (its AXWebArea), in
     /// screen points: where a browser's viewport is.
     pub fn web_area() -> Option<(f64, f64, f64, f64)> {
+        frame(web_page()?.0).filter(|f| f.2 > 50.0 && f.3 > 50.0)
+    }
+
+    /// The address of the page in the front window of a browser.
+    pub fn page_address() -> Option<String> {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return s.page.map(String::from);
+        }
+        attr_string(focused_app()?.0, "AXTitle").filter(|n| crate::apps::is_browser(n))?;
+        let url = attr(web_page()?.0, "AXURL")?;
+        // SAFETY: reads the type of a live reference before reading it as a URL; its string lives as long as `url`.
+        unsafe { if CFGetTypeID(url.0) == CFURLGetTypeID() { string_of(CFURLGetString(url.0)) } else { string_of(url.0) } }
+    }
+
+    fn web_page() -> Option<Owned> {
         let win = front_window()?;
         let deadline = Instant::now() + Duration::from_millis(250);
         // Breadth first: the page sits a few levels down, under the toolbar.
@@ -1905,7 +1929,7 @@ mod mac {
                 return None;
             }
             if attr_string(e.0, "AXRole").as_deref() == Some("AXWebArea") {
-                return frame(e.0).filter(|f| f.2 > 50.0 && f.3 > 50.0);
+                return Some(e);
             }
             queue.extend(children(e.0));
         }
