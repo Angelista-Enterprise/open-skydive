@@ -919,8 +919,8 @@ pub mod made_up {
         pub unread: bool,
         /// The button that Return presses in its dialog.
         pub default: &'static str,
-        /// Whether a press through Accessibility works.
-        pub presses: bool,
+        /// What a press through Accessibility gives. None: nothing is found to press.
+        pub presses: Option<Result<(), &'static str>>,
         /// Another window, not the one in front, that is under every point.
         pub beside: Option<Box<Screen>>,
         /// A text box without the keyboard.
@@ -1593,8 +1593,8 @@ mod mac {
             return Err("not a button or link");
         }
         #[cfg(test)]
-        if super::made_up::screen().is_some_and(|s| s.presses) {
-            return Ok(());
+        if let Some(done) = super::made_up::screen().and_then(|s| s.presses) {
+            return done;
         }
         let (cx, cy) = super::spot(target);
         let h = hit(cx, cy).ok_or("nothing there")?;

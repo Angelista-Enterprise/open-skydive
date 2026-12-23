@@ -454,23 +454,40 @@ fn a_yes_is_for_what_was_there_and_for_nothing_else() {
 
 #[test]
 fn what_the_owner_said_yes_to_goes_out_once() {
-    let run = |label: &str, tool: ToolCall| {
+    let gives = |presses, label: &str, tool: ToolCall| {
         let on = el("AXButton", label);
-        let (mut a, tx) = agent(Screen { app: "Shop", bundle: "com.example.shop", under: on.clone(), presses: true, ..Screen::default() });
+        let (mut a, tx) = agent(Screen { app: "Shop", bundle: "com.example.shop", under: on.clone(), presses: Some(presses), ..Screen::default() });
         a.listed = on.into_iter().collect();
         a.seen = Some(crate::answer::Seen { list: a.read_list().0, around: crate::textmode::Around::read(ax::screen_key(None)) });
         let ((said, _), _) = with_owner(&mut a, &tx, Some(true), |a| a.act(&tool, false));
         assert!(said.starts_with(crate::answer::NO_EFFECT), "{said}");
         (did(&a), said.contains(hands::ONCE), a.want_look)
     };
+    let run = |label: &str, tool| gives(Ok(()), label, tool);
     let one = |label: &str| call("click", json!({"id": 1, "target": label}));
     // Pressed through Accessibility, and the screen shows nothing yet.
     assert_eq!(run("Pay \u{20ac}12", one("Pay \u{20ac}12")), (vec![], true, true));
     assert_eq!(run("Next", one("Next")), (vec!["click (520, 495)".to_string()], false, false), "an ordinary one is clicked after it");
+    let flagged = call("click", json!({"id": 1, "target": "Next", "sensitive": true, "reason": "Pay for the box"}));
+    assert_eq!(run("Next", flagged), (vec![], true, true), "only the model knew that it pays");
+    // The app took the press and gave an error: it can have paid.
+    assert_eq!(gives(Err(ax::REFUSED), "Pay", one("Pay")).0, [""; 0]);
+    assert_eq!(gives(Err(ax::REFUSED), "Next", one("Next")).0, ["click (520, 495)"]);
     // A double click presses twice.
     let twice = |label: &str| call("click", json!({"id": 1, "target": label, "clicks": 2}));
     assert_eq!(run("Pay", twice("Pay")).0, ["click (520, 495)"]);
     assert_eq!(run("BOX-484", twice("BOX-484")).0, ["click (520, 495) again"]);
+}
+
+#[test]
+fn a_drop_on_the_trash_waits_for_a_yes() {
+    let on = |name: &str| Screen { app: "Dock", bundle: "com.apple.dock", under: el("AXDockItem", name), ..Screen::default() };
+    let step = call("drag", json!({"x1": 100, "y1": 100, "x2": 500, "y2": 500}));
+    for (name, yes, questions, moves) in [("Trash", false, 1, 0), ("Trash", true, 1, 2), ("Downloads", false, 0, 2)] {
+        let (mut a, tx) = agent(on(name));
+        let (_, asked) = with_owner(&mut a, &tx, Some(yes), |a| a.execute_inner(&step));
+        assert_eq!((asked.len(), hands(&a).len()), (questions, moves), "{name}: {asked:?} {:?}", hands(&a));
+    }
 }
 
 #[test]
@@ -488,8 +505,15 @@ fn a_command_that_deletes_asks_once_before_return_runs_it() {
         let (mut a, tx) = agent(on(&format!("% {}", t.trim())));
         let (_, asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&typed(t)));
         assert_eq!((asked.len(), did(&a)), (1, vec!["Return Click".to_string()]), "{t}");
-        // Once: the same line later is another delete.
-        assert_eq!(with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&key("enter"))).1.len(), 1, "{t}");
+        // Typed first, with a yes, and then Return: that line and no other, and once.
+        let (mut a, tx) = agent(on("% "));
+        let mut asks = |line: &str, step: &ToolCall| {
+            show(on(line));
+            with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(step)).1.len()
+        };
+        let line = format!("% {}", t.trim());
+        assert_eq!([asks("% ", &typed(t.trim())), asks(&line, &key("enter")), asks(&line, &key("enter"))], [1, 0, 1], "{t}");
+        assert_eq!([asks("% ", &typed(t.trim())), asks(&format!("% rm lid; {}", t.trim()), &key("enter"))], [1, 1], "{t}");
     }
 }
 

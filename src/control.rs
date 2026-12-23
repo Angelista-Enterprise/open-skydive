@@ -1088,6 +1088,28 @@ pub(crate) mod tests {
         assert_eq!(sent(&c), ["Press (400, 300)", "Release (400, 300)"]);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_drop_on_something_else_than_was_judged_goes_back_to_its_start() {
+        use ax::made_up::{show, Screen};
+        thread_local!(static LOOKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        fn on(name: &str) -> Screen {
+            Screen { app: "Dock", under: Some(ax::Element { role: "AXDockItem".into(), label: name.into(), ..Default::default() }), ..Screen::default() }
+        }
+        // The Dock moves while the pointer is on its way.
+        let look = |_: i32, _: i32| {
+            LOOKS.set(LOOKS.get() + 1);
+            if LOOKS.get() == 4 {
+                show(on("Trash"));
+            }
+            None
+        };
+        show(on("Downloads"));
+        let mut c = fake(look, Vec::new);
+        assert!(c.drag((400, 300), (600, 300)).unwrap_err().is::<Ask>());
+        assert_eq!(sent(&c), ["Press (400, 300)", "Release (400, 300)"]);
+    }
+
     #[test]
     fn no_text_or_key_goes_to_docklane_or_gnomon() {
         let nowhere = |_: i32, _: i32| None;
