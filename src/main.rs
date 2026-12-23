@@ -352,7 +352,8 @@ fn main() -> anyhow::Result<()> {
     telegram::start(shared.clone(), agent.clone(), feed.clone());
     phone::start(shared.clone(), agent.clone(), feed.clone());
     if let Some(t) = task {
-        let _ = agent.send(agent::AgentCmd::Message(t));
+        // Any program can start us with a task: judged as another app's.
+        let _ = agent.send(agent::AgentCmd::FromApp(t, None));
     }
     if listen {
         // Start listening (a live call, if set up) as soon as the bar opens.

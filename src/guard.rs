@@ -9,6 +9,7 @@
 //! * `Allow`: runs immediately.
 
 use crate::control::pressed;
+use crate::instant::Cmd;
 use crate::tools::{Action, Planned};
 use enigo::Key;
 
@@ -251,7 +252,7 @@ pub fn only_fills(text: &str, focus: Option<(&str, &str, bool)>, app: Option<&st
 /// Why pressing `combo` with this element focused sends, posts or deletes
 /// something, so it needs an OK first. None for an ordinary key.
 ///
-/// - Return in a message box (or any text box in a chat app) sends it.
+/// - Return in a message box (or any text box in a chat app, also one that cannot be read) sends it.
 /// - Cmd+Return or Ctrl+Return in any text box sends it in most apps
 ///   (Gmail, LinkedIn, X, Slack's edit box), except search and address bars.
 /// - Return or Space on a focused button presses it, so a button named
@@ -267,8 +268,11 @@ pub fn send_key(combo: &str, role: &str, label: &str, app: Option<&str>) -> Opti
         return None;
     }
     match held.as_slice() {
-        [] if return_sends(role, label, app) => Some(format!("Press Return to send what is in {place}")),
-        [first @ (Key::Meta | Key::Control), ..] if text_entry(role) && role != "AXSearchField" && !words(label).iter().any(|x| LOOKUP_FIELD_WORDS.contains(&x.as_str())) => {
+        [] if message_box(Some((role, label)), app) => Some(format!("Press Return to send what is in {place}")),
+        [first @ (Key::Meta | Key::Control), ..]
+            if message_box(Some((role, label)), app)
+                || text_entry(role) && role != "AXSearchField" && !words(label).iter().any(|x| LOOKUP_FIELD_WORDS.contains(&x.as_str())) =>
+        {
             Some(format!("Press {} to send what is in {place}", if *first == Key::Meta { "\u{2318}Return" } else { "Ctrl+Return" }))
         }
         _ => None,
@@ -313,6 +317,23 @@ pub fn harmless_click(target: &str) -> bool {
 pub fn harmless_key(combo: &str) -> bool {
     let n = pressed(combo);
     n.is_some() && HARMLESS_KEYS.iter().any(|k| pressed(k) == n)
+}
+
+/// Whether a command that another app gives as its task runs at once, with no model: only when nothing it does can send,
+/// press or delete. `focus`: as in [`only_fills`]. `under`: the role and name of what the pointer is on.
+pub fn runs_at_once(cmd: &Cmd, focus: Option<(&str, &str, bool)>, under: Option<(&str, &str)>, app: Option<&str>) -> bool {
+    let (action, harmless) = match cmd {
+        Cmd::Press(k) => (Action::Key { combo: k.clone() }, harmless_key(k)),
+        Cmd::Type(t) => {
+            let box_takes = focus.is_some_and(|(role, label, secure)| text_entry(role) && sensitive_field(label, secure).is_none());
+            (Action::Type { text: t.clone() }, only_fills(t, focus, app) || box_takes && !t.contains(char::is_control))
+        }
+        Cmd::Link(u) | Cmd::LinkIn(u, _) => (Action::OpenUrl { url: u.clone(), app: None }, true),
+        Cmd::Click { .. } => return under.is_some_and(|(role, name)| text_entry(role) || harmless_click(name)),
+        // The keys of `instant` itself: tabs, zoom, undo, back.
+        Cmd::Key(_) | Cmd::Scroll(_) | Cmd::Open(_) => return true,
+    };
+    harmless && check(&Planned { action, sensitive: false, reason: None }) == Verdict::Allow
 }
 
 pub fn check(p: &Planned) -> Verdict {
@@ -587,6 +608,43 @@ mod tests {
         assert!(send_key("return", "AXTextArea", field_name(&boxed("AXTextArea", "hi".into()), Some("hi")), Some("Messages")).is_some());
         // A button is named as listed.
         assert_eq!(field_name(&boxed("AXButton", "Send".into()), None), "Send");
+    }
+
+    #[test]
+    fn another_apps_command_runs_at_once_only_when_it_can_send_nothing() {
+        let field = |role, label| Some((role, label, false));
+        let parse = |t: &str| crate::instant::parse(t, Some("Safari"), None).unwrap_or_else(|| panic!("{t} is no command"));
+        let runs = |t: &str, focus, under, app| runs_at_once(&parse(t), focus, under, Some(app));
+        // Whatever has the focus, a readable box or not: what a key does there is not known for sure.
+        for t in ["press enter", "hit the return key", "press cmd enter", "press space", "press delete", "press cmd shift d", "press e", "press option space"] {
+            for focus in [None, field("AXTextArea", "Message Mira Bakker"), field("AXButton", "Send"), field("AXTextField", "")] {
+                assert!(!runs(t, focus, None, "Slack"), "{t}: {focus:?}");
+            }
+        }
+        for on in [None, Some(("AXButton", "Send")), Some(("AXButton", "Versturen")), Some(("AXButton", "")), Some(("AXButton", "OK")), Some(("AXImage", ""))] {
+            assert!(!["click", "double click", "click here"].iter().any(|t| runs(t, None, on, "Slack")), "{on:?}");
+        }
+        // With no box in focus a letter is a shortcut and a space presses a button.
+        for focus in [None, field("AXWebArea", "Inbox"), field("AXButton", "Send"), field("AXTextField", "Card number"), Some(("AXTextField", "", true))] {
+            assert!(!runs("type hello Mira", focus, None, "Safari"), "{focus:?}");
+        }
+        assert!(!runs("type hi\rMira", field("AXTextArea", "Message"), None, "Slack") && !runs("type rm -rf ~", field("AXTextArea", ""), None, "Terminal"));
+        assert!(!runs("open meet.google.com/abc-defg-hij", None, None, "Safari"));
+
+        for t in ["press escape", "press tab", "press cmd v", "scroll down", "next tab", "undo", "go back", "open slack", "open github.com"] {
+            assert!(runs(t, None, None, "Safari"), "{t}");
+        }
+        assert!(runs("click", None, Some(("AXTextArea", "Message")), "Slack") && runs("click", None, Some(("AXButton", "Cancel")), "Slack"));
+        assert!(runs("type hello Mira", field("AXTextArea", "Message"), None, "Slack") && runs("type 12*7=", None, None, "Calculator"));
+    }
+
+    #[test]
+    fn return_in_a_chat_app_with_no_box_to_read_waits_for_an_ok() {
+        for role in ["", "AXGroup", "AXWebArea"] {
+            assert!(["enter", "cmd+enter"].iter().all(|k| send_key(k, role, "", Some("Slack")).is_some()), "{role}");
+            assert_eq!(send_key("space", role, "", Some("Slack")), None, "{role}: a text with a space in it");
+            assert_eq!(send_key("enter", role, "", Some("Calculator")), None, "{role}");
+        }
     }
 
     #[test]

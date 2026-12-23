@@ -191,6 +191,8 @@ pub struct Agent {
     reflexes: crate::sentinel::Reflexes,
     /// The task came from another app (Gnomon): that app speaks the outcome, so the reply is not read aloud here too.
     for_app: bool,
+    /// That task is a bare key, click or text, and the guard could not tell that it sends nothing.
+    unsure: bool,
     /// The stuck guard: what the screen was at the start of this turn, and each earlier turn of the task as
     /// (that screen, the actions it ran). The same pair again means the actions change nothing.
     state_key: u64,
@@ -510,6 +512,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 want_look: false,
                 reflexes: Default::default(),
                 for_app: false,
+                unsure: false,
                 state_key: 0,
                 turn_sigs: Vec::new(),
                 nudge: None,
@@ -560,7 +563,7 @@ impl Agent {
     fn main_loop(&mut self) {
         while let Some(cmd) = self.later.pop_front().or_else(|| self.rx.recv().ok()) {
             let from_app = matches!(cmd, AgentCmd::FromApp(..));
-            self.for_app = from_app;
+            (self.for_app, self.unsure) = (from_app, false);
             self.kept.before(&cmd, self.asked);
             match cmd {
                 AgentCmd::Message(t) if self.instant(&t, false) => {}
@@ -628,15 +631,28 @@ impl Agent {
         };
         let last = self.last_instant.as_ref().map(|(at, c)| (*at, c));
         let Some(mut cmd) = crate::instant::parse(text, front.as_deref(), last) else { return false };
-        // Another app's call to join is for the model: its `open_url` asks the owner first.
-        if from_app && matches!(&cmd, crate::instant::Cmd::Link(u) | crate::instant::Cmd::LinkIn(u, _) if crate::links::joins_call(u)) {
-            return false;
-        }
         // The pointer is read through it, so it must exist before the check below.
         if self.ctl.is_none() {
             match Controller::new(self.shared.clone()) {
                 Ok(c) => self.ctl = Some(c),
                 Err(_) => return false,
+            }
+        }
+        // Another app's command is judged first. One that is not surely harmless is for the model, whose steps then wait
+        // for the owner's OK.
+        if from_app {
+            let at = matches!(cmd, crate::instant::Cmd::Type(_)).then(ax::focused).flatten();
+            let focus = at.as_ref().map(|(f, held, secure)| (f.role.as_str(), ax::field_name(f, held.as_deref()), *secure));
+            let (x, y) = self.ctl.as_ref().map(|c| c.cursor()).unwrap_or((0, 0));
+            let under = matches!(cmd, crate::instant::Cmd::Click { .. }).then(|| ax::element_at(x as f64, y as f64)).flatten();
+            let named = under.as_ref().map(|e| (e.role.as_str(), ax::state_of(e.label.trim()).0));
+            if !guard::runs_at_once(&cmd, focus, named, front.as_deref()) {
+                log::info!("instant: {text:?} from another app goes to the model");
+                if let Some(e) = &under {
+                    self.shared.note(&format!("another app asked for a click with the pointer on {}", e.describe()));
+                }
+                self.unsure = true;
+                return false;
             }
         }
         // At the pointer: not when it's on our own window (the user just
@@ -646,6 +662,7 @@ impl Agent {
             let p = egui::pos2(x as f32, y as f32);
             let ui = self.shared.ui.lock();
             if ui.chat_rect.is_some_and(|r| r.contains(p)) || ui.bar_rect.is_some_and(|r| r.expand(4.0).contains(p)) {
+                self.unsure = from_app;
                 return false;
             }
         }
@@ -2153,10 +2170,11 @@ impl Agent {
         if !matches!(pressed(combo), Some((_, enigo::Key::Return | enigo::Key::Space))) {
             return None;
         }
-        let (field, held, _) = ax::focused()?;
+        let at = ax::focused();
+        let (role, name) = at.as_ref().map_or(("", ""), |(f, held, _)| (f.role.as_str(), ax::field_name(f, held.as_deref())));
         let app = crate::apps::front();
-        let why = guard::send_key(combo, &field.role, ax::field_name(&field, held.as_deref()), app.as_deref())?;
-        log::info!("guard: {combo} in {} ({}) sends: confirm first", field.describe(), app.unwrap_or_default());
+        let why = guard::send_key(combo, role, name, app.as_deref())?;
+        log::info!("guard: {combo} in {role} “{name}” ({}) sends: confirm first", app.unwrap_or_default());
         Some(why)
     }
 
@@ -2213,7 +2231,7 @@ impl Agent {
             Ok(p) => p,
         };
         // It goes in so that nothing is sent, whatever the model flagged.
-        planned.sensitive &= !placing;
+        planned.sensitive = !placing && flagged(&planned, self.unsure);
         if planned.sensitive && self.flag_unfounded(call, &planned, by_id.is_some()) {
             log::info!("guard: {} is harmless: the sensitive flag is dropped", planned.action.describe());
             planned.sensitive = false;
@@ -3161,6 +3179,13 @@ impl Agent {
     }
 }
 
+/// Whether the guard takes a step as one that may send, pay, delete or share: the model says so, or it carries out another
+/// app's bare command (`Agent::unsure`).
+fn flagged(planned: &tools::Planned, unsure: bool) -> bool {
+    use Action::{Click, Drag, Key, Reflex, Type};
+    planned.sensitive || unsure && matches!(planned.action, Key { .. } | Click { .. } | Type { .. } | Drag { .. } | Reflex(_))
+}
+
 /// Added to the instructions in guide mode.
 const GUIDE_PROMPT: &str = "\n\nGUIDE MODE is on: the user does every step themselves. Plan the \
 next step and call the tool for it as usual (click with x, y and target, type_text, key…): it \
@@ -3805,6 +3830,17 @@ mod stuck_tests {
         }
         let next = AgentCmd::FromApp("put it in".into(), Some(place::Exact("the lid".into())));
         assert_eq!(after(&next, true), (Some("the lid".into()), false));
+    }
+
+    #[test]
+    fn each_step_of_another_apps_bare_command_waits_for_an_ok() {
+        let step = |action| tools::Planned { action, sensitive: false, reason: None };
+        let click = Action::Click { at: Some((1.0, 1.0)), button: "left".into(), clicks: 1, target: Some("arrow".into()), hold: None };
+        let drag = Action::Drag { x1: 1.0, y1: 1.0, x2: 9.0, y2: 9.0 };
+        for a in [Action::Key { combo: "enter".into() }, click, Action::Type { text: "e".into() }, drag] {
+            assert!(flagged(&step(a.clone()), true) && !flagged(&step(a.clone()), false), "{a:?}");
+        }
+        assert!(!flagged(&step(Action::OpenApp { name: "Slack".into() }), true));
     }
 
     #[test]
