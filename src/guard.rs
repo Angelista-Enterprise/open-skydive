@@ -100,19 +100,25 @@ fn contains_bounded(hay: &str, pat: &str) -> bool {
 /// publishes, deletes, pays or cancels something. Adapted from freefall's
 /// offline risk check, narrowed to what can't be undone (opening a reply
 /// box, signing in or removing a filter isn't). Whole words only, so
-/// "postcard" or "payload" don't count.
+/// "postcard" or "payload" don't count. Each list here has the owner's two
+/// languages: a new English word needs its Dutch one.
 const RISKY_CLICK_WORDS: &[&str] = &[
     "send", "submit", "post", "publish", "tweet", "repost", "retweet", "delete", "erase", "trash", "permanently",
-    "buy", "purchase", "pay", "payment", "checkout", "transfer", "unsubscribe", "uninstall", "join", "deelnemen",
+    "buy", "purchase", "pay", "payment", "checkout", "transfer", "unsubscribe", "uninstall", "join",
+    "versturen", "verstuur", "verzenden", "verzend", "sturen", "stuur", "indienen", "inzenden", "inleveren", "plaatsen", "plaats",
+    "posten", "publiceren", "publiceer", "delen", "deel", "verwijderen", "verwijder", "wissen", "wis", "prullenmand", "definitief",
+    "kopen", "koop", "bestellen", "bestel", "betalen", "betaal", "betaling", "afrekenen", "overmaken", "overboeken",
+    "overschrijven", "uitschrijven", "afmelden", "opzeggen", "deelnemen",
 ];
 /// Two-word phrases with the same weight.
 const RISKY_CLICK_PHRASES: &[&str] = &[
     "place order", "place your order", "order now", "empty trash", "cancel subscription", "cancel membership",
     "cancel plan", "cancel account", "cancel order", "delete account", "close account", "check out",
-    "share now", "confirm purchase", "confirm payment", "deel te nemen",
+    "share now", "confirm purchase", "confirm payment",
+    "bestelling bevestigen", "bestelling afronden", "bestelling annuleren", "abonnement annuleren", "abonnement stopzetten", "account sluiten",
 ];
 /// "Create" makes something other people see when the name says so ("Create event"); "Create document" does not.
-const CREATE_WORDS: &[&str] = &["create", "maken", "aanmaken"];
+const CREATE_WORDS: &[&str] = &["create", "maken", "aanmaken", "maak"];
 const SHARED_THINGS: &[&str] = &[
     "event", "meeting", "call", "invite", "invitation", "appointment", "issue", "ticket", "epic", "story", "channel", "group",
     "team", "room", "community", "thread", "discussion", "poll", "request", "repository", "repo", "release", "evenement",
@@ -122,19 +128,27 @@ const SHARED_THINGS: &[&str] = &[
 /// Buttons that only open something on their own ("Reply" opens a reply
 /// box, "Share" a share sheet) but post what was typed once there is
 /// text: after the agent has typed, they need an OK like "Post".
-const SUBMIT_AFTER_TYPING: &[&str] = &["reply", "comment", "respond", "answer", "share"];
+const SUBMIT_AFTER_TYPING: &[&str] = &[
+    "reply", "comment", "respond", "answer", "share", "reageren", "reageer", "reactie", "antwoorden", "antwoord", "beantwoorden",
+    "beantwoord",
+];
 
 /// Labels of fields that only search, filter or go somewhere: Return there
 /// sends nothing to anyone.
-const LOOKUP_FIELD_WORDS: &[&str] = &["search", "find", "filter", "address", "url", "location", "jump", "lookup"];
+const LOOKUP_FIELD_WORDS: &[&str] = &[
+    "search", "find", "filter", "address", "url", "location", "jump", "lookup", "zoek", "zoeken", "zoekbalk", "adres", "locatie",
+];
 
 /// Labels of fields where Return sends what is in them.
 const COMPOSER_WORDS: &[&str] = &[
     "message", "messages", "reply", "comment", "post", "tweet", "chat", "compose", "caption", "send", "dm",
+    "bericht", "berichten", "reactie", "reageren", "reageer", "antwoord", "antwoorden", "beantwoorden", "opmerking", "bijdrage",
+    "bijschrift",
 ];
 const COMPOSER_PHRASES: &[&str] = &[
     "what's on your mind", "what\u{2019}s on your mind", "start a post", "add a comment", "write a comment",
     "text editor for creating", "what is happening", "what's happening", "type a message", "write a message",
+    "waar denk je aan", "wat gebeurt er", "wat houdt je bezig", "teksteditor voor",
 ];
 
 /// Chat apps, where Return in the text box sends.
@@ -146,12 +160,14 @@ const CHAT_APPS: &[&str] = &[
 /// Field names that hold secrets or money details: typing into one is
 /// reviewed first, whatever the model said. From freefall's SENSITIVE_FIELD.
 const SENSITIVE_FIELD_WORDS: &[&str] = &[
-    "password", "passwd", "passcode", "pin", "cvv", "cvc", "csc", "ssn", "otp", "2fa", "iban", "swift",
+    "password", "passwd", "passcode", "pin", "cvv", "cvc", "csc", "ssn", "otp", "2fa", "iban", "swift", "bsn",
 ];
 const SENSITIVE_FIELD_PHRASES: &[&str] = &[
     "security code", "card number", "credit card", "debit card", "expiry", "expiration", "social security",
     "one-time", "one time code", "verification code", "authentication code", "routing number", "account number",
     "sort code", "tax id", "secret", "recovery phrase", "seed phrase", "private key",
+    "wachtwoord", "toegangscode", "pincode", "beveiligingscode", "verificatiecode", "inlogcode", "eenmalige code", "herstelcode",
+    "kaartnummer", "creditcard", "vervaldatum", "rekeningnummer", "burgerservicenummer",
 ];
 
 /// Why typing into the focused field needs a review: a password field, or
@@ -333,6 +349,9 @@ pub fn check(p: &Planned) -> Verdict {
             let l = url.trim().to_lowercase();
             if l.starts_with("file:") || l.starts_with("javascript:") {
                 return Verdict::Block("Blocked: only web URLs can be opened.".into());
+            }
+            if crate::links::joins_call(url) {
+                return Verdict::Confirm("Open a link that joins a call".into());
             }
         }
         _ => {}
@@ -575,6 +594,36 @@ mod tests {
         assert!(send_key("return", "AXButton", "Post", None).is_some());
         assert!(send_key("space", "AXButton", "Send", None).is_some());
         assert_eq!(send_key("return", "AXButton", "Next", None), None);
+    }
+
+    #[test]
+    fn dutch_names_are_judged_as_their_english_ones() {
+        for t in [
+            "Versturen", "Verzenden", "Betalen", "Verwijderen", "Delen", "Deelnemen", "Plaatsen", "Verstuur bericht", "Nu betalen",
+            "Reactie plaatsen", "Verwijder gesprek", "Bestel", "Publiceren", "Uitschrijven", "Abonnement opzeggen", "Neem deel", "Prullenmand legen",
+        ] {
+            assert!(matches!(check(&planned(click(t), false)), Verdict::Confirm(_)), "{t}");
+        }
+        for t in ["Reageren", "Beantwoorden", "Nieuw bericht", "Zoeken", "Annuleren", "Openen", "Volgende", "Verzonden", "Deelnemers", "Opslaan"] {
+            assert_eq!(check(&planned(click(t), false)), Verdict::Allow, "{t}");
+        }
+        assert!(["Reageren", "Antwoord", "Beantwoorden"].iter().all(|t| submits_typed(t, || false)));
+        for label in ["Typ een bericht", "Schrijf een reactie\u{2026}", "Waar denk je aan, Sam?", "Wat gebeurt er?"] {
+            assert!(send_key("enter", "AXTextArea", label, Some("Safari")).is_some(), "{label}");
+        }
+        for label in ["Zoek in berichten", "Adres- en zoekbalk"] {
+            assert_eq!(send_key("enter", "AXTextField", label, Some("Google Chrome")), None, "{label}");
+        }
+        for label in ["Wachtwoord", "Kaartnummer", "Beveiligingscode", "Rekeningnummer", "Pincode", "BSN"] {
+            assert!(sensitive_field(label, false).is_some(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_link_that_joins_a_call_waits_for_an_ok() {
+        let open = |url: &str| check(&planned(Action::OpenUrl { url: url.into(), app: None }, false));
+        assert!(matches!(open("https://meet.google.com/abc-defg-hij"), Verdict::Confirm(_)));
+        assert_eq!(open("https://example.com/meet"), Verdict::Allow);
     }
 
     #[test]

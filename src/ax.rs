@@ -661,8 +661,8 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, insert, labelled_near,
-    named_on_screen, on_top, press, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list,
+    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focus_in_page, focused, full_screen, insert,
+    labelled_near, named_on_screen, on_top, press, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list,
     window_title,
 };
 #[cfg(not(target_os = "macos"))]
@@ -840,6 +840,10 @@ pub fn uncover(_: &Element) -> Result<(), String> {
 }
 #[cfg(not(target_os = "macos"))]
 pub fn insert(_: &str) -> bool {
+    false
+}
+#[cfg(not(target_os = "macos"))]
+pub fn focus_in_page() -> bool {
     false
 }
 #[cfg(not(target_os = "macos"))]
@@ -1620,6 +1624,11 @@ mod mac {
             std::thread::sleep(Duration::from_millis(50));
             read("AXValue") != was
         }) || was.is_none()
+    }
+
+    /// Whether the focus is inside a web page.
+    pub fn focus_in_page() -> bool {
+        focused_app().and_then(|a| attr(a.0, "AXFocusedUIElement")).is_some_and(|f| in_page(f.0))
     }
 
     /// Whether `e` is inside a web page.

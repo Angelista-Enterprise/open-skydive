@@ -174,9 +174,57 @@ pub fn web_link(name: &str) -> Option<String> {
     link_error(&link).is_none().then_some(link)
 }
 
+/// Addresses of a call: with a room after it, opening one joins it or stands at its door.
+const CALLS: &[&str] = &[
+    "meet.google.com/", "zoom.us/j/", "zoom.us/my/", "zoom.us/s/", "zoom.us/w/", "zoom.us/wc/", "teams.microsoft.com/l/meetup-join/",
+    "teams.microsoft.com/meet/", "teams.microsoft.com/dl/launcher/", "teams.live.com/meet/", "webex.com/meet/", "webex.com/join/",
+    "webex.com/wbxmjs/", "whereby.com/", "meet.jit.si/", "facetime.apple.com/join", "slack.com/huddle/", "meet.goto.com/",
+    "gotomeeting.com/join/",
+];
+
+/// Whether `url` joins a call, also through a link that only sends on to it (`google.com/url?q=…`).
+pub fn joins_call(url: &str) -> bool {
+    let (place, query) = url.trim().split_once('?').unwrap_or((url.trim(), ""));
+    let place = format!(".{}", place.split_once("://").map_or(place, |(_, rest)| rest).to_lowercase());
+    let room = |c: &&str| place.split_once(&format!(".{c}")).is_some_and(|(_, room)| !room.is_empty());
+    let sends_on = |(k, v): (&str, &str)| {
+        ["q", "url", "u"].contains(&k) && joins_call(&percent_encoding::percent_decode_str(v).decode_utf8_lossy())
+    };
+    CALLS.iter().any(room) || query.split('&').filter_map(|p| p.split_once('=')).any(sends_on)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_to_a_call_is_known_and_a_link_that_names_one_is_not() {
+        for u in [
+            "https://meet.google.com/abc-defg-hij",
+            "Meet.google.com/abc-defg-hij?authuser=0",
+            "https://us02web.zoom.us/j/123?pwd=x",
+            "https://app.zoom.us/wc/join/123",
+            "https://teams.microsoft.com/l/meetup-join/19%3ameeting",
+            "https://teams.live.com/meet/94",
+            "https://puzzlebox-studio.webex.com/meet/mira",
+            "https://whereby.com/puzzlebox-studio",
+            "https://facetime.apple.com/join#v=1",
+            "https://www.google.com/url?sa=D&q=https%3A%2F%2Fmeet.google.com%2Fabc",
+            "https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fzoom.us%2Fj%2F123&data=05",
+        ] {
+            assert!(joins_call(u), "{u}");
+        }
+        for u in [
+            "https://meet.google.com/",
+            "https://zoom.us/pricing",
+            "https://teams.microsoft.com/v2/",
+            "https://example.com/meet/notes",
+            "mailto:mira@example.com?body=https://meet.google.com/abc",
+            "https://mail.google.com/mail/?view=cm&body=https%3A%2F%2Fmeet.google.com%2Fabc",
+        ] {
+            assert!(!joins_call(u), "{u}");
+        }
+    }
 
     #[test]
     fn opens_only_web_and_mail_links() {

@@ -171,6 +171,12 @@ pub fn draft(text: &str) -> (&str, bool) {
     (draft, draft.len() < text.len())
 }
 
+/// Whether the line breaks of the model's own `text` go in as text. `chat`: Return sends in this box. `page`: it is in a
+/// web page, where Return can send too and nothing says so; a line break at the end alone is a Return the model wants.
+pub fn soft(text: &str, chat: bool, page: bool) -> bool {
+    chat && text.contains('\n') || page && draft(text).0.contains('\n')
+}
+
 /// Types a [`draft`] into a message box: its line breaks go in as text, never as Return. False: the box does not hold
 /// it as it was written, and then it is not sent.
 pub fn message(b: &mut impl TextBox, draft: &str, send: bool) -> Result<bool> {
@@ -409,6 +415,15 @@ mod tests {
         // Half of it in the box: not sent.
         let (there, did) = run("Hi Mira,\nBOX-484 is done\n", Fake { app: |t| t.replace("done", ""), ..fake(false, true) });
         assert!(!there && did.len() == 1, "{did:?}");
+    }
+
+    #[test]
+    fn a_text_of_more_lines_in_a_web_page_has_no_return_in_it() {
+        let (two, one) = ("Hi Mira,\nBOX-484 is done", "puzzlebox-studio\n");
+        assert!(soft(two, false, true) && soft(two, true, false));
+        assert!(soft(one, true, false), "in a message box it is a send, asked about");
+        assert!(!soft(one, false, true), "a search in a page");
+        assert!(!soft(two, false, false), "a document of this Mac");
     }
 
     #[test]

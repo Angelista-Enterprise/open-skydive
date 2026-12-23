@@ -587,6 +587,10 @@ impl Agent {
         };
         let last = self.last_instant.as_ref().map(|(at, c)| (*at, c));
         let Some(mut cmd) = crate::instant::parse(text, front.as_deref(), last) else { return false };
+        // Another app's call to join is for the model: its `open_url` asks the owner first.
+        if from_app && matches!(&cmd, crate::instant::Cmd::Link(u) | crate::instant::Cmd::LinkIn(u, _) if crate::links::joins_call(u)) {
+            return false;
+        }
         // The pointer is read through it, so it must exist before the check below.
         if self.ctl.is_none() {
             match Controller::new(self.shared.clone()) {
@@ -2543,15 +2547,26 @@ impl Agent {
             Action::Type { text } => {
                 self.focus_for_keys()?;
                 // In a message box Return sends: only a line break at the end of the text is meant as one.
-                let chat = text.contains('\n') && {
-                    let at = ax::focused();
+                let (chat, page) = if text.contains('\n') {
+                    let (at, app) = (ax::focused(), crate::apps::front());
                     let focus = at.as_ref().map(|(f, held, _)| (f.role.as_str(), ax::field_name(f, held.as_deref())));
-                    guard::message_box(focus, crate::apps::front().as_deref())
+                    let unread = at.is_none() && app.as_deref().is_some_and(crate::apps::is_browser);
+                    (guard::message_box(focus, app.as_deref()), unread || ax::focus_in_page())
+                } else {
+                    (false, false)
                 };
-                let (draft, send) = place::draft(text);
-                if chat && send && self.confirm_sends() {
+                let (draft, end) = place::draft(text);
+                let send = chat && end;
+                let why = if send && self.confirm_sends() {
                     log::info!("guard: a line break at the end of a message sends it: confirm first");
-                    let why = format!("Type and send \u{201c}{}\u{201d}", crate::tools::ellipsize(text.trim(), 60));
+                    Some(format!("Type and send \u{201c}{}\u{201d}", crate::tools::ellipsize(text.trim(), 60)))
+                } else if text.contains([' ', '\n']) {
+                    // Typed while a button has the focus, a space presses it.
+                    self.send_key_reason("space")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
                     if let Some(msg) = self.confirm_here(&action.describe(), &why)? {
                         return ok(&msg);
                     }
@@ -2565,7 +2580,7 @@ impl Agent {
                     return ok(&format!("ok; the field now holds \u{201c}{now}\u{201d}"));
                 }
                 self.typed_at = Some(Instant::now());
-                if chat {
+                if place::soft(text, chat, page) {
                     let there = place::message(&mut place::Focused(self.ctl_mut()?), draft, send)?;
                     return ok(&match (send, there) {
                         (true, true) => "ok; typed it and pressed Return".into(),
