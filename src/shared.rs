@@ -224,6 +224,8 @@ pub struct Shared {
     /// What happened on this Mac since the last model turn, one short line each, as another app (Sundial) told
     /// it over the bridge (`note`): the next turn reads them, so the model already knows what the user was doing.
     pub notes: Mutex<std::collections::VecDeque<(std::time::Instant, String)>>,
+    /// Whether the exact text of the last task from another app is in its box, read back; None when it had none.
+    pub placed: Mutex<Option<bool>>,
 }
 
 /// At most this many waiting notes: the oldest go first (a long idle stretch must not fill a turn).
@@ -260,6 +262,7 @@ impl Shared {
             egui_ctx: Mutex::new(None),
             demo: AtomicBool::new(false),
             notes: Mutex::new(Default::default()),
+            placed: Mutex::new(None),
         })
     }
 

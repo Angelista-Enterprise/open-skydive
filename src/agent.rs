@@ -11,7 +11,7 @@ use crate::config::{Config, CoordinateSpace, ModelConfig, ToolProtocol};
 use crate::control::{button_from, Controller, Interrupted};
 use crate::guard::{self, Verdict};
 use crate::llm::{self, ChatModel, Flow, Message, Part, Request, StreamEvent, ToolCall, ToolSpec, Turn};
-use crate::{ax, mcp, skills};
+use crate::{ax, mcp, place, skills};
 use crate::shared::{Annotation, Caption, FeedKind, Mark, Review, Ripple, Shared, Status};
 use crate::tools::{self, Action, AnnotateKind};
 use crate::transcript::Transcript;
@@ -34,8 +34,8 @@ pub enum AgentCmd {
     /// Text from the user (typed, or a transcribed voice phrase).
     Message(String),
     /// A task from another app (MCP): always goes to the model, whose steps
-    /// pass the guard; never run as an instant command.
-    FromApp(String),
+    /// pass the guard; never run as an instant command. With a text to put in a box as it is (`crate::place`).
+    FromApp(String, Option<String>),
     Stop,
     /// Continue after a takeover.
     Resume,
@@ -195,6 +195,9 @@ pub struct Agent {
     /// The loop guard for acting calls, and whether it ended the task.
     loops: crate::answer::Loops,
     loop_stop: bool,
+    /// The task's exact text, and the box it was put in (none any more once the owner let something be sent).
+    exact: Option<String>,
+    placed_in: Option<ax::Element>,
 }
 
 /// Quick follow-ups of one kind (`Message`, or `Chat` in chat) waiting in `rx`. The first other command goes to
@@ -470,6 +473,8 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 seen: None,
                 loops: Default::default(),
                 loop_stop: false,
+                exact: None,
+                placed_in: None,
             };
             agent.main_loop();
         })
@@ -504,13 +509,18 @@ fn model_key(m: &ModelConfig, hermes: bool) -> String {
 impl Agent {
     fn main_loop(&mut self) {
         while let Some(cmd) = self.later.pop_front().or_else(|| self.rx.recv().ok()) {
-            let from_app = matches!(cmd, AgentCmd::FromApp(_));
+            let from_app = matches!(cmd, AgentCmd::FromApp(..));
             self.for_app = from_app;
+            self.placed_in = None;
+            self.exact = match &cmd {
+                AgentCmd::FromApp(_, exact) => exact.clone(),
+                _ => None,
+            };
             match cmd {
                 AgentCmd::Message(t) if self.instant(&t, false) => {}
                 // A task from another app gets the same shortcut, and its result in the feed.
-                AgentCmd::FromApp(t) if self.instant(&t, true) => {}
-                AgentCmd::Message(t) | AgentCmd::FromApp(t) => {
+                AgentCmd::FromApp(t, None) if self.instant(&t, true) => {}
+                AgentCmd::Message(t) | AgentCmd::FromApp(t, _) => {
                     self.repeats.user_asked(&t);
                     self.pending.push(t);
                     // Let quick follow-up phrases arrive in the same turn.
@@ -871,6 +881,7 @@ impl Agent {
         }
 
         let outcome = self.turns(&cfg, started);
+        self.recheck_placed();
         let ended = match &outcome {
             Err(_) => "failed",
             Ok(()) if self.shared.stop_requested() => "stopped by the user",
@@ -2038,6 +2049,7 @@ impl Agent {
         match self.review(what, reason, true) {
             ReviewOutcome::Approved => {
                 self.confirmed = true;
+                self.placed_in = None;
                 self.shared.set_status(Status::Acting(what.to_string()));
                 Ok(None)
             }
@@ -2130,6 +2142,12 @@ impl Agent {
                 return (format!("error: {e:#}"), After::Continue);
             }
         };
+        let placing = match self.exact.as_deref().map(|t| place::resolve(&mut planned.action, t)) {
+            Some(Err(why)) => return (why.into(), After::Continue),
+            p => matches!(p, Some(Ok(true))),
+        };
+        // It goes in so that nothing is sent, whatever the model flagged.
+        planned.sensitive &= !placing;
         if planned.sensitive && self.flag_unfounded(call, &planned, by_id.is_some()) {
             log::info!("guard: {} is harmless: the sensitive flag is dropped", planned.action.describe());
             planned.sensitive = false;
@@ -2159,7 +2177,10 @@ impl Agent {
         };
         if let Some(reason) = reason {
             match self.review(&desc, &reason, waits) {
-                ReviewOutcome::Approved => self.confirmed = true,
+                ReviewOutcome::Approved => {
+                    self.confirmed = true;
+                    self.placed_in = None;
+                }
                 ReviewOutcome::Cancelled => {
                     self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
                     self.log("review", &format!("cancelled: {reason}"));
@@ -2220,7 +2241,7 @@ impl Agent {
             self.log("action", &format!("{desc} {}", call.args));
         }
 
-        let result = self.perform(&planned.action);
+        let result = if placing { self.place_exact() } else { self.perform(&planned.action) };
         if result.is_err() {
             self.repeats.forget_intent(&planned.action);
             if let Some(key) = &repeat_key {
@@ -2252,6 +2273,39 @@ impl Agent {
                 self.shared.push_feed(FeedKind::Error, format!("{desc} failed: {e:#}"));
                 (format!("error: {e:#}"), After::Continue)
             }
+        }
+    }
+
+    /// Puts the task's exact text in the focused box and reads it back: only this makes `placed` true.
+    fn place_exact(&mut self) -> Result<(String, After)> {
+        let text = self.exact.clone().unwrap_or_default();
+        self.focus_for_keys()?;
+        if self.shared.stop_requested() {
+            return Err(Interrupted.into());
+        }
+        if ax::focused().is_some_and(|(f, ..)| !ax::takes_text(&f.role)) {
+            return Ok((place::NO_BOX.into(), After::Continue));
+        }
+        let before = self.shared.placed.lock().replace(false) == Some(true);
+        self.typed_at = Some(Instant::now());
+        let there = place::put_once(&mut place::Focused(self.ctl_mut()?), &text, before)?;
+        *self.shared.placed.lock() = Some(there);
+        let at = ax::focused();
+        let read = at.as_ref().is_some_and(|(_, held, secure)| held.is_some() && !secure);
+        log::info!("exact text: {} letters, placed {there}, readable {read}", text.chars().count());
+        self.placed_in = at.filter(|_| there).map(|(f, ..)| f);
+        Ok((place::said(there, read).into(), After::Continue))
+    }
+
+    /// At the end of a task: a text that the model cleared or wrote over after it was put in is not placed. A box that
+    /// cannot be read, or the focus on another one, says nothing about it.
+    fn recheck_placed(&self) {
+        if let (Some(text), Some(at)) = (&self.exact, &self.placed_in)
+            && let Some((now, Some(held), _)) = ax::focused()
+            && place::gone(at, &now, &held, text)
+        {
+            log::info!("exact text: no longer in its box");
+            *self.shared.placed.lock() = Some(false);
         }
     }
 
@@ -2798,6 +2852,8 @@ impl Agent {
         if text.is_empty() {
             return;
         }
+        // The placeholder is between the model and the hands.
+        let text = &if self.exact.is_some() { text.replace(place::PLACEHOLDER, "the text") } else { text.to_string() };
         self.replied = true;
         self.shared.push_feed(FeedKind::Assistant, text);
         if log {
@@ -2853,7 +2909,7 @@ impl Agent {
 
     /// A command this point does not handle runs after the task (a task from another app gets its own run then).
     fn defer(&mut self, cmd: AgentCmd) {
-        if let AgentCmd::FromApp(t) = &cmd {
+        if let AgentCmd::FromApp(t, _) = &cmd {
             self.shared.push_feed(FeedKind::System, format!("Another app's task waits until this one ends: {t}"));
         }
         log::info!("agent: {cmd:?} deferred until the task ends");
@@ -2870,7 +2926,7 @@ impl Agent {
                 AgentCmd::Resume => self.shared.takeover.store(false, Ordering::SeqCst),
                 AgentCmd::ApproveReview | AgentCmd::CancelReview | AgentCmd::Live(_) => {}
                 // Another app's task never joins the user's (the bridge refuses while one runs; this covers a race).
-                other @ (AgentCmd::FromApp(_) | AgentCmd::Probe(..)) => self.defer(other),
+                other @ (AgentCmd::FromApp(..) | AgentCmd::Probe(..)) => self.defer(other),
             }
         }
     }
@@ -3589,12 +3645,12 @@ mod stuck_tests {
     #[test]
     fn a_command_after_follow_ups_is_kept_in_order() {
         let (tx, rx) = crossbeam_channel::unbounded();
-        for c in [AgentCmd::Message("and fast".into()), AgentCmd::FromApp("open notes".into()), AgentCmd::Message("later".into()), AgentCmd::Stop] {
+        for c in [AgentCmd::Message("and fast".into()), AgentCmd::FromApp("open notes".into(), None), AgentCmd::Message("later".into()), AgentCmd::Stop] {
             tx.send(c).unwrap();
         }
         let mut later = std::collections::VecDeque::new();
         assert_eq!(follow_ups(&rx, &mut later, false), vec!["and fast".to_string()]);
-        assert!(matches!(later.pop_front(), Some(AgentCmd::FromApp(t)) if t == "open notes"));
+        assert!(matches!(later.pop_front(), Some(AgentCmd::FromApp(t, None)) if t == "open notes"));
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::Message(t)) if t == "later"), "the rest stays in the channel");
         assert!(follow_ups(&rx, &mut later, true).is_empty());
         assert!(matches!(later.pop_front(), Some(AgentCmd::Stop)), "a message is not a chat follow-up");

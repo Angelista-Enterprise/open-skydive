@@ -132,6 +132,16 @@ const NOTE: &str = "The asking app's note, from its memory, which can be old and
 its file paths and app names say where things are, but a number, total or new name in it is a guess: do the user's words \
 above and take every value from the screen: ";
 
+/// The text a task puts in a box as it is (`exact`), None when it has none. A NUL would cut it, and a key code in it
+/// could do more than write.
+fn exact_of(req: &Value) -> Result<Option<&str>, &'static str> {
+    let Some(v) = req.get("exact").filter(|v| !v.is_null()) else { return Ok(None) };
+    let fits = |t: &&str| {
+        !t.trim().is_empty() && t.chars().count() <= crate::place::MAX && !t.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    };
+    v.as_str().filter(fits).map(Some).ok_or("exact is a text of 1 to 4000 letters, with no control characters")
+}
+
 fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
     if !shared.config.read().behavior.allow_other_apps {
         return json!({"error": "Open Skydive doesn't take requests from other apps. Turn on \"Let other apps use Open Skydive\" in its Settings."});
@@ -141,7 +151,12 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
     match op {
         "run_task" => {
             let text = req.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            let text = pick(text, req.get("said").and_then(Value::as_str).unwrap_or("").trim());
+            let said = req.get("said").and_then(Value::as_str).unwrap_or("").trim();
+            let exact = match exact_of(req) {
+                Ok(e) => e,
+                Err(why) => return json!({"error": why}),
+            };
+            let text = exact.map_or_else(|| pick(text, said), |e| crate::place::ask(text, said, e));
             if text.is_empty() {
                 return json!({"error": "give the task as text"});
             }
@@ -156,8 +171,13 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             *last = Some((std::time::Instant::now(), done));
             drop(last);
             shared.push_feed(crate::shared::FeedKind::System, format!("From another app: {text}"));
-            let _ = agent.send(AgentCmd::FromApp(text));
-            json!({"ok": true, "note": "started; poll skydive_status", "done": done})
+            *shared.placed.lock() = exact.map(|_| false);
+            let _ = agent.send(AgentCmd::FromApp(text, exact.map(str::to_string)));
+            let mut reply = json!({"ok": true, "note": "started; poll skydive_status", "done": done});
+            if exact.is_some() {
+                reply["exact"] = json!(true);
+            }
+            reply
         }
         // One line of what just happened on this Mac (a window came in front, a file was saved), from an app
         // that watches it. Nothing runs: the next model turn reads it.
@@ -181,13 +201,17 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 Status::Review(r) => json!({"what": r.description, "why": r.reason}),
                 _ => Value::Null,
             };
-            json!({
+            let mut reply = json!({
                 "status": format!("{status:?}"),
                 "review": review,
                 "working": shared.running.load(std::sync::atomic::Ordering::SeqCst),
                 "done": APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst),
                 "feed": feed
-            })
+            });
+            if let Some(placed) = *shared.placed.lock() {
+                reply["placed"] = json!(placed);
+            }
+            reply
         }
         // The user's answer to the review on screen, given in the asking app. It names the review it answers
         // (`what`, from `status`): a late yes never approves another step. Not an MCP tool: a model can't call it.
@@ -359,9 +383,17 @@ pub fn mcp_reply(msg: &Value, ask: &mut dyn FnMut(&Value) -> Value) -> Option<Va
 mod tests {
     use super::*;
 
+    /// Tests that start a task share `LAST_TASK` and the done count: one at a time, each after the last one's task ended.
+    static TASKS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    fn ended() {
+        APP_TASKS_DONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     #[test]
     fn one_agent_acts_at_a_time() {
         use std::sync::atomic::Ordering::SeqCst;
+        let _one = TASKS.lock();
+        ended();
         let mut cfg = crate::config::Config::default();
         cfg.behavior.allow_other_apps = true;
         let shared = crate::shared::Shared::new(cfg);
@@ -379,12 +411,49 @@ mod tests {
 
         shared.running.store(false, SeqCst);
         assert_eq!(handle(&shared, &tx, &task)["ok"], true);
-        assert!(matches!(rx.try_recv(), Ok(AgentCmd::FromApp(t)) if t == "open LinkedIn"));
+        assert!(matches!(rx.try_recv(), Ok(AgentCmd::FromApp(t, None)) if t == "open LinkedIn"));
         // Handed over but not picked up yet: a second one waits.
         assert!(handle(&shared, &tx, &task)["error"].is_string());
         // Stop always goes through.
         shared.live.store(true, SeqCst);
         assert_eq!(handle(&shared, &tx, &json!({"op": "stop"}))["ok"], true);
+    }
+
+    #[test]
+    fn an_exact_text_is_taken_apart_from_the_task_and_its_end_is_told() {
+        let mut cfg = crate::config::Config::default();
+        cfg.behavior.allow_other_apps = true;
+        let shared = crate::shared::Shared::new(cfg);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let _one = TASKS.lock();
+        let run = |req: Value| {
+            ended();
+            handle(&shared, &tx, &req)
+        };
+        let status = || handle(&shared, &tx, &json!({"op": "status"}));
+        let text = "Hi Mira,\n\n\"BOX-484\" is done:\n- the lid\n- the \\ hinge\n";
+        assert!(status().get("placed").is_none());
+        // Said like an instant command: with a text to put in it is still a task.
+        let r = run(json!({"op": "run_task", "text": "draft it for Mira Bakker", "said": "open Slack", "exact": text}));
+        assert_eq!((&r["ok"], &r["exact"]), (&json!(true), &json!(true)), "{r}");
+        let Ok(AgentCmd::FromApp(task, Some(exact))) = rx.try_recv() else { panic!("no task with its text") };
+        assert_eq!(exact, text);
+        assert!(task.starts_with("open Slack\n(draft it for Mira Bakker)\n") && !task.contains("hinge"), "{task}");
+        assert_eq!(status()["placed"], false, "not before it is read back");
+        *shared.placed.lock() = Some(true);
+        assert_eq!(status()["placed"], true);
+        assert_eq!(handle(&shared, &tx, &json!({"op": "wait", "after": 0}))["placed"], true);
+
+        for bad in [json!(""), json!(" \n"), json!(7), json!(["a"]), json!("a\u{0}b"), json!("\u{1b}[A"), json!("x".repeat(4001))] {
+            let r = run(json!({"op": "run_task", "text": "draft it", "exact": bad}));
+            assert!(r["error"].is_string() && r.get("exact").is_none(), "{bad}: {r}");
+        }
+        assert!(rx.try_recv().is_err(), "a bad text starts nothing");
+        assert!(run(json!({"op": "run_task", "text": "draft it", "exact": "\u{e9}".repeat(4000)}))["exact"] == true);
+
+        let r = run(json!({"op": "run_task", "text": "open LinkedIn"}));
+        assert!(r["ok"] == true && r.get("exact").is_none(), "{r}");
+        assert!(status().get("placed").is_none(), "the next task has no text");
     }
 
     #[test]

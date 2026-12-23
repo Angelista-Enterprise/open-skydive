@@ -930,6 +930,8 @@ mod mac {
         fn CFArrayGetTypeID() -> usize;
         fn CFStringCreateWithCString(alloc: CFTypeRef, s: *const c_char, enc: u32) -> CFTypeRef;
         fn CFStringGetCString(s: CFTypeRef, buf: *mut c_char, len: isize, enc: u32) -> bool;
+        fn CFStringGetLength(s: CFTypeRef) -> isize;
+        fn CFStringGetMaximumSizeForEncoding(len: isize, enc: u32) -> isize;
         fn CFArrayGetCount(a: CFTypeRef) -> isize;
         fn CFArrayGetValueAtIndex(a: CFTypeRef, i: isize) -> CFTypeRef;
     }
@@ -957,7 +959,10 @@ mod mac {
         if r.is_null() || unsafe { CFGetTypeID(r) != CFStringGetTypeID() } {
             return None;
         }
-        let mut buf = vec![0 as c_char; 2048];
+        // As long as the text: with a fixed 2 KB a box with a longer text read as empty.
+        // SAFETY: `r` is a live CFString (checked above).
+        let size = unsafe { CFStringGetMaximumSizeForEncoding(CFStringGetLength(r), UTF8) } + 1;
+        let mut buf = vec![0 as c_char; size.max(1) as usize];
         if !unsafe { CFStringGetCString(r, buf.as_mut_ptr(), buf.len() as isize, UTF8) } {
             return None;
         }
@@ -1806,6 +1811,16 @@ mod mac {
             stack.extend(children(e.0));
         }
         out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn a_long_text_is_read_whole() {
+            let long = "BOX-484 \u{e9}\u{1f4e6}\n".repeat(400);
+            assert_eq!(super::string_of(super::cfstr(&long).0), Some(long));
+            assert_eq!(super::string_of(super::cfstr("").0).as_deref(), Some(""));
+        }
     }
 }
 

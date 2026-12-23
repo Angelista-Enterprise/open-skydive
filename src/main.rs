@@ -29,6 +29,7 @@ mod llm;
 mod mcp;
 mod page;
 mod phone;
+mod place;
 mod macsound;
 mod vdisplay;
 mod realtime;
