@@ -661,8 +661,9 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    board_labels, can_press, controls_near, element_at, focused, full_screen, insert, labelled_near, named_on_screen, on_top,
-    press, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list, window_title,
+    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, insert, labelled_near,
+    named_on_screen, on_top, press, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list,
+    window_title,
 };
 #[cfg(not(target_os = "macos"))]
 pub fn window_list() -> (Vec<Element>, bool) {
@@ -866,6 +867,14 @@ pub fn window_title(_: i32, _: u32) -> Option<String> {
     None
 }
 #[cfg(not(target_os = "macos"))]
+pub fn app_at(_: i32, _: i32) -> Option<String> {
+    None
+}
+#[cfg(not(target_os = "macos"))]
+pub fn apps_with_keys() -> Vec<String> {
+    Vec::new()
+}
+#[cfg(not(target_os = "macos"))]
 pub fn web_area() -> Option<(f64, f64, f64, f64)> {
     None
 }
@@ -919,6 +928,9 @@ mod mac {
         fn AXValueGetValue(v: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
         /// Not in Apple's headers; every window manager for the Mac uses it.
         fn _AXUIElementGetWindow(e: CFTypeRef, id: *mut u32) -> i32;
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayPixelsHigh(display: u32) -> usize;
+        fn CGWindowListCopyWindowInfo(option: u32, window: u32) -> CFTypeRef;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -944,6 +956,7 @@ mod mac {
         fn CFStringGetMaximumSizeForEncoding(len: isize, enc: u32) -> isize;
         fn CFArrayGetCount(a: CFTypeRef) -> isize;
         fn CFArrayGetValueAtIndex(a: CFTypeRef, i: isize) -> CFTypeRef;
+        fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
     }
 
     /// An owned Core Foundation reference, released on drop.
@@ -1128,7 +1141,7 @@ mod mac {
     /// part under the last click, so `5 March 2027` typed there is lost). What it holds then. None: not such a field,
     /// or no date in `text`.
     pub fn set_when(text: &str) -> Option<String> {
-        let f = attr(focused_app()?.0, "AXFocusedUIElement")?;
+        let f = attr(focused_app()?.0, "AXFocusedUIElement").filter(|f| !kept_out(f))?;
         let (now, date) = date_field(f.0)?;
         let at = super::when(text, now, date, day_first())?.and_local_timezone(chrono::Local).earliest()?;
         let key = cfstr("AXValue");
@@ -1408,6 +1421,9 @@ mod mac {
         }
         let (cx, cy) = super::spot(target);
         let h = hit(cx, cy).ok_or("nothing there")?;
+        if kept_out(&h) {
+            return Err(crate::guard::KEPT_OUT);
+        }
         let mut cur = retained(h.0);
         for _ in 0..5 {
             let role = role_of(cur.0);
@@ -1479,6 +1495,71 @@ mod mac {
         (unsafe { AXUIElementGetPid(e, &mut pid) } == 0 && pid > 0).then_some(pid)
     }
 
+    /// The process that owns window `id`.
+    fn owner(id: u32) -> Option<i32> {
+        /// kCGWindowListOptionIncludingWindow
+        const ONLY_IT: u32 = 8;
+        let key = cfstr("kCGWindowOwnerPID");
+        // SAFETY: the list is owned here and outlives the dictionary and the number read from it.
+        unsafe {
+            let list = Owned(CGWindowListCopyWindowInfo(ONLY_IT, id));
+            if list.0.is_null() || CFArrayGetCount(list.0) == 0 {
+                return None;
+            }
+            int_of(CFDictionaryGetValue(CFArrayGetValueAtIndex(list.0, 0), key.0)).map(|p| p as i32)
+        }
+    }
+
+    /// The bundle id of the app that takes a click at (x, y), as the window server decides it: a panel can lie over the
+    /// front app, and a window can let clicks through. Open Skydive's own bar gives way to a click
+    /// (`Agent::clear_way`), so what is under it counts.
+    pub fn app_at(x: i32, y: i32) -> Option<String> {
+        #[link(name = "AppKit", kind = "framework")]
+        unsafe extern "C" {
+            fn NSApplicationLoad() -> bool;
+        }
+        // SAFETY: plain calls without pointers.
+        let high = unsafe { CGDisplayPixelsHigh(CGMainDisplayID()) } as f64;
+        // AppKit counts from the bottom; the middle of the pixel.
+        let p = objc2_foundation::NSPoint::new(x as f64 + 0.5, high - y as f64 - 0.5);
+        // SAFETY: a class method that takes a point and a number and returns a number.
+        let under = |w: isize| -> isize { unsafe { objc2::msg_send![objc2::class!(NSWindow), windowNumberAtPoint: p, belowWindowWithWindowNumber: w] } };
+        let mut win = under(0);
+        if win == 0 {
+            // A process with no window of its own (a bench run) gets no answer before AppKit is loaded.
+            // SAFETY: a plain call; it does nothing the second time.
+            unsafe { NSApplicationLoad() };
+            win = under(0);
+        }
+        // More windows than Open Skydive has.
+        for _ in 0..32 {
+            let pid = u32::try_from(win).ok().filter(|w| *w > 0).and_then(owner)?;
+            if pid != std::process::id() as i32 {
+                // The menu bar is the system's own window: there the icon under the point says whose it is.
+                return crate::apps::bundle_of(pid).or_else(|| crate::apps::bundle_of(pid_of(raw_at(x as f64, y as f64)?.0)?));
+            }
+            win = under(win);
+        }
+        None
+    }
+
+    /// The bundle ids of the app that gets the keys. A panel can have them while another app is in front, so every
+    /// source counts.
+    pub fn apps_with_keys() -> Vec<String> {
+        // SAFETY: creates an owned system-wide element.
+        let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
+        // SAFETY: `sys` is a live owned element.
+        unsafe { AXUIElementSetMessagingTimeout(sys.0, 0.25) };
+        let has = |name: &str| attr(sys.0, name).and_then(|e| pid_of(e.0));
+        let pids = [has("AXFocusedUIElement"), has("AXFocusedApplication"), crate::apps::front_pid()];
+        pids.into_iter().flatten().filter_map(crate::apps::bundle_of).collect()
+    }
+
+    /// Whether `e` belongs to an app the hands keep out of.
+    fn kept_out(e: &Owned) -> bool {
+        pid_of(e.0).and_then(crate::apps::bundle_of).is_some_and(|b| crate::guard::kept_out(&b))
+    }
+
     /// Makes `target`, a control of the front window, something a click can reach. A window of another app that lies
     /// over the front app's window is put behind it (the front app can have the keys while its window is behind); one
     /// that stays (a system prompt) leaves the parts it does not cover ([`super::spot`]). Err: what covers it, empty
@@ -1520,7 +1601,7 @@ mod mac {
     /// nothing: then the keys type it.
     pub fn insert(text: &str) -> bool {
         let Some(f) = focused_app().and_then(|a| attr(a.0, "AXFocusedUIElement")) else { return false };
-        if role_of(f.0) != "AXTextArea" || !settable(f.0, "AXSelectedText") || in_page(f.0) {
+        if kept_out(&f) || role_of(f.0) != "AXTextArea" || !settable(f.0, "AXSelectedText") || in_page(f.0) {
             return false;
         }
         let read = |n: &str| attr(f.0, n).and_then(|v| string_of(v.0));

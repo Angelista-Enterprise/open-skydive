@@ -6,6 +6,7 @@
 
 use crate::config::MouseSpeed;
 use crate::shared::Shared;
+use crate::{ax, guard};
 use anyhow::{anyhow, bail, Result};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use std::sync::atomic::Ordering;
@@ -21,6 +22,9 @@ const HOLD_LEAD: Duration = Duration::from_millis(30);
 const DRAG_STEPS: u32 = 30;
 const DRAG_TICK: Duration = Duration::from_millis(12);
 const DROP_PAUSE: Duration = Duration::from_millis(250);
+/// Gnomon's sheet takes the mouse only once the pointer is over its card: time for that before the last look at whose
+/// window it is.
+const ARRIVED: Duration = Duration::from_millis(40);
 
 pub struct Controller {
     backend: Backend,
@@ -28,6 +32,9 @@ pub struct Controller {
     /// Screen size and when it was read: asked for on every action, so
     /// cached (displays rarely change mid-task).
     screen: std::cell::Cell<Option<((i32, i32), Instant)>>,
+    /// The app under a point, and the apps that may have the keyboard (`ax`, or a test's own).
+    app_at: fn(i32, i32) -> Option<String>,
+    apps_with_keys: fn() -> Vec<String>,
 }
 
 /// The input backend: enigo everywhere, plus a uinput virtual device on Linux
@@ -39,6 +46,9 @@ enum Backend {
     Enigo(Enigo),
     #[cfg(target_os = "linux")]
     Uinput(std::sync::Arc<std::sync::Mutex<linux::Uinput>>),
+    /// Where the pointer is, and what was sent.
+    #[cfg(test)]
+    Fake((i32, i32), Vec<String>),
 }
 
 /// Raised when the user stops or takes over mid-action.
@@ -77,6 +87,8 @@ impl Controller {
             backend,
             shared,
             screen: std::cell::Cell::new(None),
+            app_at: ax::app_at,
+            apps_with_keys: ax::apps_with_keys,
         })
     }
 
@@ -128,6 +140,8 @@ impl Controller {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .screen_size(),
+            #[cfg(test)]
+            Backend::Fake(..) => (1440, 900),
         };
         self.screen.set(Some((size, Instant::now())));
         size
@@ -138,6 +152,8 @@ impl Controller {
             Backend::Enigo(enigo) => enigo.location().unwrap_or((0, 0)),
             #[cfg(target_os = "linux")]
             Backend::Uinput(u) => u.lock().unwrap_or_else(|e| e.into_inner()).cursor(),
+            #[cfg(test)]
+            Backend::Fake(at, _) => *at,
         }
     }
 
@@ -146,6 +162,35 @@ impl Controller {
             return Err(Interrupted.into());
         }
         Ok(())
+    }
+
+    /// Whether the hands may act at (x, y): never on Docklane or Gnomon (`guard::kept_out`).
+    fn free_at(&self, x: i32, y: i32) -> Result<()> {
+        if (self.app_at)(x, y).is_some_and(|b| guard::kept_out(&b)) {
+            log::warn!("control: ({x}, {y}) is on an app the hands keep out of");
+            bail!(guard::KEPT_OUT);
+        }
+        Ok(())
+    }
+
+    /// `check`, and that the keys do not go to such an app.
+    fn check_keys(&self) -> Result<()> {
+        self.check()?;
+        if (self.apps_with_keys)().iter().any(|b| guard::kept_out(b)) {
+            log::warn!("control: an app the hands keep out of has the keyboard");
+            bail!(guard::KEPT_OUT);
+        }
+        Ok(())
+    }
+
+    /// Moves to (x, y) to press or scroll there: whose window it is counts when the pointer is there.
+    fn arrive(&mut self, x: i32, y: i32) -> Result<(i32, i32)> {
+        self.move_to(x, y)?;
+        std::thread::sleep(ARRIVED);
+        self.check()?;
+        let (x, y) = self.clamp(x, y);
+        self.free_at(x, y)?;
+        Ok((x, y))
     }
 
     fn speed(&self) -> MouseSpeed {
@@ -172,6 +217,11 @@ impl Controller {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .move_to(x, y),
+            #[cfg(test)]
+            Backend::Fake(at, _) => {
+                *at = (x, y);
+                Ok(())
+            }
         }
     }
 
@@ -192,6 +242,11 @@ impl Controller {
                     }
                 }
             }
+            #[cfg(test)]
+            Backend::Fake(at, sent) => {
+                sent.push(format!("{direction:?} {at:?}"));
+                Ok(())
+            }
         }
     }
 
@@ -209,6 +264,11 @@ impl Controller {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .click(x, y, button, count),
+            #[cfg(test)]
+            Backend::Fake(_, sent) => {
+                sent.push(format!("click {:?}", (x, y)));
+                Ok(())
+            }
         }
     }
 
@@ -232,6 +292,11 @@ impl Controller {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .scroll(dx, dy),
+            #[cfg(test)]
+            Backend::Fake(_, sent) => {
+                sent.push(format!("scroll {:?}", (dx, dy)));
+                Ok(())
+            }
         }
     }
 
@@ -252,6 +317,11 @@ impl Controller {
                     }
                 }
             }
+            #[cfg(test)]
+            Backend::Fake(_, sent) => {
+                sent.push(format!("{key:?} {direction:?}"));
+                Ok(())
+            }
         }
     }
 
@@ -263,12 +333,18 @@ impl Controller {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .text(text),
+            #[cfg(test)]
+            Backend::Fake(_, sent) => {
+                sent.push(text.into());
+                Ok(())
+            }
         }
     }
 
     pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
         self.check()?;
         let (x, y) = self.clamp(x, y);
+        self.free_at(x, y)?;
         let _busy = BusyGuard::new(&self.shared);
         let (sx, sy) = self.cursor();
         let dist = (((x - sx) as f32).powi(2) + ((y - sy) as f32).powi(2)).sqrt();
@@ -307,9 +383,7 @@ impl Controller {
     /// A click with a key kept pressed (cmd adds a row to a selection, shift extends it), or a plain one.
     pub fn click_holding(&mut self, x: i32, y: i32, button: Button, count: u32, hold: Option<&str>) -> Result<()> {
         let Some(key) = hold.map(name_to_key).transpose()? else { return self.click(x, y, button, count) };
-        self.move_to(x, y)?;
-        self.check()?;
-        let (x, y) = self.clamp(x, y);
+        let (x, y) = self.arrive(x, y)?;
         let _busy = BusyGuard::new(&self.shared);
         Self::raw_key(&mut self.backend, key, Direction::Press)?;
         // The click takes the held keys from the window server: let the key arrive first.
@@ -321,9 +395,7 @@ impl Controller {
     }
 
     pub fn click(&mut self, x: i32, y: i32, button: Button, count: u32) -> Result<()> {
-        self.move_to(x, y)?;
-        self.check()?;
-        let (x, y) = self.clamp(x, y);
+        let (x, y) = self.arrive(x, y)?;
         let _busy = BusyGuard::new(&self.shared);
         // Events that carry their own position and click count: a plain
         // button press goes where the OS thinks the cursor is (it can lag
@@ -340,6 +412,7 @@ impl Controller {
     pub fn click_at(&mut self, x: i32, y: i32, button: Button, count: u32) -> Result<()> {
         self.check()?;
         let (x, y) = self.clamp(x, y);
+        self.free_at(x, y)?;
         let _busy = BusyGuard::new(&self.shared);
         self.shared.set_agent_pos(x, y);
         Self::raw_click(&mut self.backend, x, y, button, count.clamp(1, 3))
@@ -349,14 +422,16 @@ impl Controller {
     pub fn move_instant(&mut self, x: i32, y: i32) -> Result<()> {
         self.check()?;
         let (x, y) = self.clamp(x, y);
+        self.free_at(x, y)?;
         let _busy = BusyGuard::new(&self.shared);
         self.shared.set_agent_pos(x, y);
         Self::raw_move(&mut self.backend, x, y)
     }
 
     pub fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
-        self.move_to(from.0, from.1)?;
-        self.check()?;
+        let to = self.clamp(to.0, to.1);
+        self.free_at(to.0, to.1)?;
+        let from = self.arrive(from.0, from.1)?;
         {
             let _busy = BusyGuard::new(&self.shared);
             Self::raw_button(&mut self.backend, Button::Left, Direction::Press)?;
@@ -365,15 +440,20 @@ impl Controller {
         let r = self.drag_path(from, to);
         // The target shows that it takes the drop before the button is let go.
         std::thread::sleep(DROP_PAUSE);
+        let (x, y) = self.cursor();
+        let free = self.free_at(x, y);
         let _busy = BusyGuard::new(&self.shared);
+        // The button must come up somewhere: not there, so where the drag began.
+        if free.is_err() {
+            let _ = Self::raw_move(&mut self.backend, from.0, from.1);
+        }
         Self::raw_button(&mut self.backend, Button::Left, Direction::Release)?;
-        r
+        r.and(free)
     }
 
     /// The pointer from `from` to `to` in small steps whatever the mouse speed is: an app starts a drag only after
     /// several drag events, and one jump gives it one.
     fn drag_path(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
-        let to = self.clamp(to.0, to.1);
         for i in 1..=DRAG_STEPS {
             self.check()?;
             let t = ease_in_out(i as f32 / DRAG_STEPS as f32);
@@ -388,8 +468,7 @@ impl Controller {
     }
 
     pub fn scroll(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
-        self.move_to(x, y)?;
-        self.check()?;
+        self.arrive(x, y)?;
         let _busy = BusyGuard::new(&self.shared);
         Self::raw_scroll(&mut self.backend, dx, dy)
     }
@@ -407,7 +486,7 @@ impl Controller {
             MouseSpeed::Fast | MouseSpeed::Instant => 200,
         };
         for piece in chars.chunks(chunk) {
-            self.check()?;
+            self.check_keys()?;
             let s: String = piece.iter().collect();
             let _busy = BusyGuard::new(&self.shared);
             // Newlines go through as Return so they work in every app.
@@ -429,7 +508,10 @@ impl Controller {
 
     /// Press a key combination such as `cmd+shift+t`, `enter`, `ctrl+c`.
     pub fn key_combo(&mut self, combo: &str) -> Result<()> {
-        self.check()?;
+        self.check_keys()?;
+        if answers_gnomon(combo) {
+            bail!(guard::KEPT_OUT);
+        }
         let keys = layout_free(parse_combo(combo)?);
         let _busy = BusyGuard::new(&self.shared);
         if cfg!(target_os = "macos")
@@ -564,6 +646,11 @@ pub fn parse_combo(combo: &str) -> Result<Vec<Key>> {
     parts.iter().map(|p| name_to_key(p)).collect()
 }
 
+/// Option+Space: Gnomon takes it in every app, and while its question waits this key says yes.
+pub fn answers_gnomon(combo: &str) -> bool {
+    parse_combo(combo).is_ok_and(|k| k.last() == Some(&Key::Space) && k.contains(&Key::Alt))
+}
+
 /// enigo turns `Key::Unicode` into a key code by asking the keyboard layout
 /// (TSMGetInputSourceProperty), which macOS only allows on the main thread:
 /// from the agent thread it aborts the app. Use fixed ANSI key codes instead,
@@ -694,6 +781,92 @@ mod tests {
         assert_eq!(ansi_keycode('é'), None);
         assert_eq!(parse_combo("cmd+plus").unwrap(), vec![Key::Meta, Key::Unicode('+')]);
         assert!(parse_combo("cmd+nonsense").is_err());
+    }
+
+    const DOCKLANE: &str = "io.github.mertdurukan.docklane";
+    const GNOMON: &str = "dev.sundial-rust.gnomon";
+
+    /// A controller that sends nothing: it writes down what it would send.
+    fn fake(app_at: fn(i32, i32) -> Option<String>, apps_with_keys: fn() -> Vec<String>) -> Controller {
+        let mut cfg = crate::config::Config::default();
+        cfg.behavior.mouse_speed = MouseSpeed::Instant;
+        let backend = Backend::Fake((700, 500), Vec::new());
+        Controller { backend, shared: Shared::new(cfg), screen: std::cell::Cell::new(None), app_at, apps_with_keys }
+    }
+
+    fn sent(c: &Controller) -> &[String] {
+        match &c.backend {
+            Backend::Fake(_, sent) => sent,
+            _ => &[],
+        }
+    }
+
+    /// Docklane is on the left 100 points, Gnomon's card on the right 100, the owner's work between them.
+    fn left_and_right(x: i32, _: i32) -> Option<String> {
+        Some(if x < 100 { DOCKLANE } else if x >= 1340 { GNOMON } else { "com.example.puzzlebox-studio" }.into())
+    }
+
+    #[test]
+    fn no_click_drag_or_scroll_lands_on_docklane_or_gnomon() {
+        type Act = fn(&mut Controller, i32) -> Result<()>;
+        let acts: [(&str, Act); 8] = [
+            ("click", |c, x| c.click(x, 300, Button::Left, 1)),
+            ("click with a key", |c, x| c.click_holding(x, 300, Button::Left, 1, Some("cmd"))),
+            ("reflex click", |c, x| c.click_at(x, 300, Button::Left, 2)),
+            ("drag from", |c, x| c.drag((x, 300), (600, 300))),
+            ("drag to", |c, x| c.drag((600, 300), (x, 300))),
+            ("scroll", |c, x| c.scroll(x, 300, 0, 3)),
+            ("hover", |c, x| c.move_to(x, 300)),
+            ("reflex hover", |c, x| c.move_instant(x, 300)),
+        ];
+        for (name, act) in acts {
+            for x in [50, 1400] {
+                let mut c = fake(left_and_right, Vec::new);
+                assert_eq!(act(&mut c, x).map_err(|e| e.to_string()), Err(guard::KEPT_OUT.into()), "{name} at {x}");
+                assert!(sent(&c).is_empty(), "{name} at {x} sent {:?}", sent(&c));
+            }
+            let mut c = fake(left_and_right, Vec::new);
+            act(&mut c, 400).unwrap_or_else(|e| panic!("{name} on the owner's work: {e}"));
+            assert!(name.contains("hover") || !sent(&c).is_empty(), "{name} on the owner's work does its work");
+        }
+    }
+
+    #[test]
+    fn a_window_that_comes_under_the_pointer_later_gets_no_click_and_no_drop() {
+        thread_local!(static LOOKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        fn at(n: u32) -> bool {
+            LOOKS.set(LOOKS.get() + 1);
+            LOOKS.get() > n
+        }
+        // Free when the pointer sets off, Gnomon's when it is there.
+        let mut c = fake(|_, _| at(1).then(|| GNOMON.into()), Vec::new);
+        assert!(c.click(400, 300, Button::Left, 1).is_err());
+        assert!(sent(&c).is_empty());
+        // A tile comes up at the end of a drag: both ends and the start were free before.
+        LOOKS.set(0);
+        let mut c = fake(|_, _| at(3).then(|| DOCKLANE.into()), Vec::new);
+        assert!(c.drag((400, 300), (600, 300)).is_err());
+        assert_eq!(sent(&c), ["Press (400, 300)", "Release (400, 300)"]);
+    }
+
+    #[test]
+    fn no_text_or_key_goes_to_docklane_or_gnomon() {
+        let nowhere = |_: i32, _: i32| None;
+        // Gnomon's sheet has the keyboard while another app is in front.
+        for keys in [(|| vec![GNOMON.into(), "com.apple.TextEdit".into()]) as fn() -> Vec<String>, || vec![DOCKLANE.into()]] {
+            let mut c = fake(nowhere, keys);
+            assert!(c.type_text("yes").is_err() && c.key_combo("enter").is_err() && c.key_combo("cmd+v").is_err());
+            assert!(sent(&c).is_empty(), "{:?}", sent(&c));
+        }
+        let mut c = fake(nowhere, || vec!["com.apple.TextEdit".into()]);
+        c.type_text("ok").unwrap();
+        c.key_combo("cmd+space").unwrap();
+        let free = sent(&c).len();
+        // Gnomon hears this one in every app.
+        for combo in ["option+space", "alt-space", "Opt + Space", "alt+alt+space"] {
+            assert!(c.key_combo(combo).is_err(), "{combo}");
+        }
+        assert!(free > 0 && sent(&c).len() == free);
     }
 
     #[test]

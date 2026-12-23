@@ -18,6 +18,33 @@ pub enum Verdict {
     Block(String),
 }
 
+/// The apps where the user answers Gnomon's questions, by name and bundle id: the hands do nothing there, whatever the
+/// task says and whoever approves it. If they could, Gnomon could say yes to its own question.
+const KEEP_OUT: &[(&str, &str)] = &[("Docklane", "io.github.mertdurukan.docklane"), ("Gnomon", "dev.sundial-rust.gnomon")];
+
+/// What the model reads then.
+pub const KEPT_OUT: &str = "refused: that would land in Docklane or Gnomon, where only the user clicks and types. Click into the window of your task instead.";
+
+pub fn kept_out(bundle: &str) -> bool {
+    KEEP_OUT.iter().any(|(_, id)| bundle.starts_with(id))
+}
+
+/// Refuses such an action before anything else, so that the user is not asked about it. `at`: the app under a point.
+/// `keys`: the apps that may have the keyboard. `Controller` looks again as it acts.
+pub fn keep_out(action: &Action, at: impl Fn(f64, f64) -> Option<String>, keys: impl Fn() -> Vec<String>) -> Option<Verdict> {
+    let there = |x: &f64, y: &f64| at(*x, *y).is_some_and(|b| kept_out(&b));
+    let hit = match action {
+        Action::Click { at: Some((x, y)), .. } | Action::Move { at: Some((x, y)), .. } | Action::Scroll { x, y, .. } => there(x, y),
+        Action::Drag { x1, y1, x2, y2 } => there(x1, y1) || there(x2, y2),
+        Action::Key { combo } if crate::control::answers_gnomon(combo) => true,
+        // By name only: it is looked for in the window that has the keyboard.
+        Action::Click { .. } | Action::Move { .. } | Action::Type { .. } | Action::Key { .. } => keys().iter().any(|b| kept_out(b)),
+        Action::QuitApp { name } => KEEP_OUT.iter().any(|(n, _)| crate::apps::same_app(n, name)),
+        _ => false,
+    };
+    hit.then(|| Verdict::Block(KEPT_OUT.into()))
+}
+
 const BLOCKED_TEXT: &[(&str, &str)] = &[
     ("rm -rf /", "deletes the whole disk"),
     ("rm -rf ~", "deletes your home folder"),
@@ -396,6 +423,28 @@ mod tests {
 
     fn click(target: &str) -> Action {
         Action::Click { at: Some((1.0, 1.0)), button: "left".into(), clicks: 1, target: Some(target.into()), hold: None }
+    }
+
+    #[test]
+    fn docklane_and_gnomon_are_refused_without_a_question() {
+        // Docklane is left of 100, the keyboard is in Gnomon.
+        let at = |x: f64, _: f64| (x < 100.0).then(|| "io.github.mertdurukan.docklane".to_string());
+        let gnomon = || vec!["dev.sundial-rust.gnomon".to_string()];
+        let refused = |a: &Action, keys: &dyn Fn() -> Vec<String>| keep_out(a, at, keys) == Some(Verdict::Block(KEPT_OUT.into()));
+        let point = |at, target: &str| Action::Click { at, button: "left".into(), clicks: 1, target: Some(target.into()), hold: None };
+        let key = |combo: &str| Action::Key { combo: combo.into() };
+        let quit = |name: &str| Action::QuitApp { name: name.into() };
+        // A click on "Send" waits for an OK anywhere else.
+        for a in [point(Some((50.0, 1.0)), "Send"), Action::Drag { x1: 500.0, y1: 1.0, x2: 50.0, y2: 1.0 }, Action::Scroll { x: 5.0, y: 5.0, dx: 0, dy: 1 }] {
+            assert!(refused(&a, &Vec::new), "{a:?}");
+        }
+        for a in [point(None, "Yes"), Action::Type { text: "yes".into() }, key("enter")] {
+            assert!(refused(&a, &gnomon), "{a:?}");
+            assert!(!refused(&a, &Vec::new), "{a:?} in the owner's work");
+        }
+        assert!(refused(&key("option+space"), &Vec::new) && refused(&quit("gnomon"), &Vec::new) && !refused(&quit("Notes"), &Vec::new));
+        assert!(!refused(&point(Some((500.0, 1.0)), "Send"), &gnomon), "a click goes where it points, whoever has the keyboard");
+        assert!(!refused(&Action::OpenApp { name: "Docklane".into() }, &gnomon), "to bring a window to the front stays free");
     }
 
     #[test]

@@ -2158,7 +2158,11 @@ impl Agent {
         .unwrap_or_else(|| planned.action.describe());
 
         self.confirmed = false;
-        let verdict = match guard::check(&planned) {
+        let app_at = |x, y| {
+            let (x, y) = self.to_screen(x, y);
+            ax::app_at(x, y)
+        };
+        let verdict = match guard::keep_out(&planned.action, app_at, ax::apps_with_keys).unwrap_or_else(|| guard::check(&planned)) {
             Verdict::Allow => match self.field_verdict(&planned) {
                 // A click into a text box named like a post button ("Comment") posts nothing, it sets the caret: it
                 // waited for an OK no one gave, and the agent hung (probe on the mini, 2026-12-21).
