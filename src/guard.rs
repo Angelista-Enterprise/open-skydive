@@ -224,6 +224,29 @@ pub fn risky_click(target: &str) -> bool {
     RISKY_CLICK_PHRASES.iter().any(|p| joined.contains(&format!(" {p} ")))
 }
 
+/// Buttons that only open, look up or leave something, in the owner's two languages.
+const HARMLESS_CLICKS: &[&str] = &[
+    "new", "open", "cancel", "close", "back", "search", "find", "nieuw", "annuleren", "annuleer", "sluiten", "sluit",
+    "terug", "zoek", "zoeken",
+];
+/// Keys that open, select, copy, save or move: none sends, submits or deletes for good.
+const HARMLESS_KEYS: &[&str] = &[
+    "cmd+n", "cmd+t", "cmd+o", "cmd+s", "cmd+a", "cmd+c", "cmd+x", "cmd+v", "cmd+z", "cmd+f", "cmd+l", "tab", "shift+tab",
+    "escape", "esc", "up", "down", "left", "right", "home", "end", "pageup", "pagedown",
+];
+
+/// A button whose whole name is harmless, or that makes something new and empty ("New Document"): the model's flag on
+/// it is dropped. A name that also sends, posts, shares, deletes or pays ("New Post") keeps it.
+pub fn harmless_click(target: &str) -> bool {
+    let t = target.trim().to_lowercase();
+    HARMLESS_CLICKS.contains(&t.as_str())
+        || (t.starts_with("new ") && !risky_click(&t) && !submits_typed(&t) && !t.contains("share"))
+}
+
+pub fn harmless_key(combo: &str) -> bool {
+    HARMLESS_KEYS.contains(&normalise_combo(combo).as_str())
+}
+
 pub(crate) fn normalise_combo(c: &str) -> String {
     let mut parts: Vec<String> = c
         .to_lowercase()
@@ -348,6 +371,26 @@ mod tests {
         for t in ["Send", "Post", "Delete conversation", "Buy now", "Place order", "Proceed to checkout", "Pay $12.99", "Move to Trash", "Unsubscribe", "Cancel subscription", "Submit application", "Repost", "Share now"] {
             assert!(risky_click(t), "{t}");
             assert!(matches!(check(&planned(click(t), false)), Verdict::Confirm(_)), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_flag_on_a_harmless_step_is_dropped_and_on_a_send_or_delete_it_is_not() {
+        for t in ["New Document", "New", "new tab", "Cancel", "Annuleren", " Close "] {
+            assert!(harmless_click(t), "{t}");
+        }
+        for t in [
+            "New Post", "New payment", "New shared link", "New comment", "Send", "Versturen", "Newsletter", "Renew", "",
+            "Cancel subscription", "Close account", "Open and send",
+        ] {
+            assert!(!harmless_click(t), "{t}");
+        }
+        for k in ["cmd+n", "Command+A", "Tab", "shift+tab"] {
+            assert!(harmless_key(k), "{k}");
+        }
+        // Return sends, a letter is a mail shortcut, Cmd+Shift+D sends a mail.
+        for k in ["return", "cmd+return", "space", "e", "#", "cmd+shift+d", "delete", "cmd+backspace", "cmd+q"] {
+            assert!(!harmless_key(k), "{k}");
         }
     }
 

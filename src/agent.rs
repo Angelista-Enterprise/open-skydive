@@ -1963,12 +1963,17 @@ impl Agent {
         r
     }
 
-    /// Whether what the model flagged only puts the caret in a text box or fills one in: a 35B flagged 14 harmless
+    /// Whether what the model flagged only puts the caret in a text box, fills one in or is harmless by its name: a 35B flagged 14 harmless
     /// steps of 70, and each waited 3 s (bench 2026-12-23). `by_list`: the click went by the list, so its name is
     /// what it hits.
     fn flag_unfounded(&self, call: &ToolCall, planned: &tools::Planned, by_list: bool) -> bool {
         match &planned.action {
-            Action::Click { button, .. } => by_list && button == "left" && crate::textmode::only_text_box(call, &self.listed),
+            Action::Click { button, target, .. } => {
+                by_list
+                    && button == "left"
+                    && (crate::textmode::only_text_box(call, &self.listed) || target.as_deref().is_some_and(guard::harmless_click))
+            }
+            Action::Key { combo } => guard::harmless_key(combo),
             Action::Type { text } => {
                 let at = ax::focused();
                 let focus = at.as_ref().map(|(f, held, secure)| (f.role.as_str(), ax::field_name(f, held.as_deref()), *secure));
@@ -2126,7 +2131,7 @@ impl Agent {
             }
         };
         if planned.sensitive && self.flag_unfounded(call, &planned, by_id.is_some()) {
-            log::info!("guard: {} only fills in a box: the sensitive flag is dropped", planned.action.describe());
+            log::info!("guard: {} is harmless: the sensitive flag is dropped", planned.action.describe());
             planned.sensitive = false;
         }
         let desc = planned.action.describe();
