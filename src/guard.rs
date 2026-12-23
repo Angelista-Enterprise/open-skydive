@@ -166,6 +166,21 @@ pub fn return_sends(role: &str, label: &str, app: Option<&str>) -> bool {
         || app.is_some_and(|a| CHAT_APPS.contains(&a.to_lowercase().trim()))
 }
 
+/// Whether typing `text` can do no more than fill in a box, whatever the model flagged: one line into an ordinary
+/// field (`focus`: its role, name and whether it is secure), or a sum anywhere (a calculator has no field). Not in a
+/// message box or a secret field, and not with no field in focus: letters are shortcuts there.
+pub fn only_fills(text: &str, focus: Option<(&str, &str, bool)>, app: Option<&str>) -> bool {
+    if text.chars().any(char::is_control) {
+        return false;
+    }
+    match focus {
+        Some((role, label, secure)) if text_entry(role) => {
+            sensitive_field(label, secure).is_none() && !return_sends(role, label, app)
+        }
+        _ => text.contains(|c: char| c.is_ascii_digit()) && text.chars().all(|c| c.is_ascii_digit() || "+-*/=.,() ".contains(c)),
+    }
+}
+
 /// Why pressing `combo` with this element focused sends, posts or deletes
 /// something, so it needs an OK first. None for an ordinary key.
 ///
@@ -363,6 +378,26 @@ mod tests {
         // Any text box in a chat app.
         assert!(send_key("return", "AXTextArea", "", Some("Messages")).is_some());
         assert!(send_key("return", "AXTextField", "", Some("Slack")).is_some());
+    }
+
+    #[test]
+    fn a_flag_on_plain_typing_is_dropped_and_on_a_send_or_secret_it_is_not() {
+        let field = |role, label| Some((role, label, false));
+        assert!(only_fills("643-96=", None, Some("Calculator")));
+        assert!(only_fills("643-96=", field("AXGroup", ""), Some("Calculator")));
+        assert!(only_fills("Mira Bakker", field("AXTextField", "Name"), Some("Safari")));
+        assert!(only_fills("Send BOX-484", field("AXTextField", ""), Some("Reminders")));
+        // A line break may send or submit.
+        assert!(!only_fills("Mira\n", field("AXTextField", "Name"), Some("Safari")));
+        assert!(!only_fills("12\t34", None, None));
+        // Message boxes and secrets, by name, by app or by kind.
+        assert!(!only_fills("hi", field("AXTextArea", "Add a comment"), Some("Safari")));
+        assert!(!only_fills("hi", field("AXTextArea", ""), Some("Slack")));
+        assert!(!only_fills("1234", field("AXTextField", "Card number"), Some("Safari")));
+        assert!(!only_fills("1234", Some(("AXTextField", "", true)), None));
+        // Letters with no field in focus are shortcuts (# deletes a mail).
+        assert!(!only_fills("e", None, Some("Safari")));
+        assert!(!only_fills("3#", field("AXWebArea", "Inbox"), Some("Safari")));
     }
 
     #[test]

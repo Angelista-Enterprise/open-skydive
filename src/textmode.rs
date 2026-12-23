@@ -372,6 +372,13 @@ pub fn on_text_box(call: &ToolCall, listed: &[Element]) -> bool {
     listed.iter().any(|e| e.label == t && is_box(e)) || by_id.is_some_and(is_box)
 }
 
+/// Whether everything listed under a click's target name is a text box (no button shares the name).
+pub fn only_text_box(call: &ToolCall, listed: &[Element]) -> bool {
+    let t = call.args.get("target").and_then(Value::as_str).map(label_of).unwrap_or_default();
+    let mut named = listed.iter().filter(|e| e.label == t).peekable();
+    named.peek().is_some() && named.all(|e| crate::ax::takes_text(&e.role))
+}
+
 /// A click by id as the click the rest of the agent knows: the point `place` gives for the control, and its label.
 /// An error when the id is not in the newest list. The target names the control too: when only one is listed by
 /// that name, the name wins over the id (a 35B clicked [10] “1” for “2” on Calculator's keypad, where ids and labels
@@ -637,6 +644,12 @@ mod tests {
         assert!(on_text_box(&call(json!({"target": "text box “Order for 12 boxes”"})), &els));
         assert!(on_text_box(&call(json!({"id": 2})), &els));
         assert!(!on_text_box(&call(json!({"target": "Go"})), &els));
+        assert!(only_text_box(&call(json!({"target": "Order for 12 boxes"})), &els));
+        for t in ["Go", "not listed", ""] {
+            assert!(!only_text_box(&call(json!({"target": t})), &els), "{t}");
+        }
+        let shared = [el("AXTextField", "Comment", 0.0), el("AXButton", "Comment", 50.0)];
+        assert!(!only_text_box(&call(json!({"target": "Comment", "id": 1})), &shared), "a button has that name too");
     }
 
     #[test]

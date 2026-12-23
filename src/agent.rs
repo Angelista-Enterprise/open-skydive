@@ -1963,6 +1963,21 @@ impl Agent {
         r
     }
 
+    /// Whether what the model flagged only puts the caret in a text box or fills one in: a 35B flagged 14 harmless
+    /// steps of 70, and each waited 3 s (bench 2026-12-23). `by_list`: the click went by the list, so its name is
+    /// what it hits.
+    fn flag_unfounded(&self, call: &ToolCall, planned: &tools::Planned, by_list: bool) -> bool {
+        match &planned.action {
+            Action::Click { button, .. } => by_list && button == "left" && crate::textmode::only_text_box(call, &self.listed),
+            Action::Type { text } => {
+                let at = ax::focused();
+                let focus = at.as_ref().map(|(f, held, secure)| (f.role.as_str(), ax::field_name(f, held.as_deref()), *secure));
+                guard::only_fills(text, focus, crate::apps::front().as_deref())
+            }
+            _ => false,
+        }
+    }
+
     /// Typing into a password, card or code field is reviewed first, even
     /// when the model didn't flag it: the field in focus says what it is.
     fn field_verdict(&self, planned: &tools::Planned) -> Verdict {
@@ -2103,13 +2118,17 @@ impl Agent {
             self.digits_told = true;
             return ("not clicked: enter numbers by typing them with type_text, not by clicking digit buttons one at a time (a digit gets lost that way). Type each step with its own =, in order: {\"text\": \"12+34=*5=\"} adds 12 and 34, then multiplies the result by 5. If this app takes no typing, click the digit again.".into(), After::Continue);
         }
-        let planned = match tools::parse(call) {
+        let mut planned = match tools::parse(call) {
             Ok(p) => p,
             Err(e) => {
                 log::warn!("bad tool call {}: {e:#}", call.name);
                 return (format!("error: {e:#}"), After::Continue);
             }
         };
+        if planned.sensitive && self.flag_unfounded(call, &planned, by_id.is_some()) {
+            log::info!("guard: {} only fills in a box: the sensitive flag is dropped", planned.action.describe());
+            planned.sensitive = false;
+        }
         let desc = planned.action.describe();
 
         self.confirmed = false;
