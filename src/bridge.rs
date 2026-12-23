@@ -199,10 +199,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             drop(ui);
             let status = shared.status();
             let review = match &status {
-                Status::Review(r) => {
-                    shared.review_told.store(r.id, std::sync::atomic::Ordering::SeqCst);
-                    json!({"id": r.id, "what": r.description, "why": r.reason})
-                }
+                Status::Review(r) => json!({"what": r.description, "why": r.reason}),
                 _ => Value::Null,
             };
             let mut reply = json!({
@@ -223,23 +220,15 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             }
             reply
         }
-        // The user's answer to the review on screen, given in the asking app. It names the review it answers (`id`, or
-        // else `what`, from `status`): a late yes never approves another step, not even one with the same words. An app
-        // that sends no `id` must have been told of this very review first. Not an MCP tool: a model can't call it.
+        // The user's answer to the review on screen, given in the asking app. It names the review it answers (`what`
+        // from `status`): a late yes never approves another step, for no two reviews have the same words. Not an MCP
+        // tool: a model can't call it.
         "review" => {
             let Some(allow) = req.get("allow").and_then(Value::as_bool) else {
                 return json!({"error": "give allow as true or false"});
             };
             match shared.status() {
-                Status::Review(r)
-                    if match req.get("id").filter(|v| !v.is_null()) {
-                        Some(id) => id.as_u64() == Some(r.id),
-                        None => {
-                            req.get("what").and_then(Value::as_str) == Some(r.description.as_str())
-                                && shared.review_told.load(std::sync::atomic::Ordering::SeqCst) == r.id
-                        }
-                    } =>
-                {
+                Status::Review(r) if req.get("what").and_then(Value::as_str) == Some(r.description.as_str()) => {
                     let _ = agent.send(if allow { AgentCmd::ApproveReview(r.id) } else { AgentCmd::CancelReview(r.id) });
                     json!({"ok": true})
                 }
@@ -534,20 +523,19 @@ mod tests {
         let shared = crate::shared::Shared::new(cfg);
         let (tx, rx) = crossbeam_channel::unbounded();
         let answer = |what: &str, allow: bool| handle(&shared, &tx, &json!({"op": "review", "what": what, "allow": allow}));
-        let ask = |id: u64| {
+        let ask = |id: u64, what: &str| {
             shared.set_status(Status::Review(crate::shared::Review {
                 id,
-                description: "Click Send".into(),
+                description: what.into(),
                 reason: "sends a message".into(),
                 started: std::time::Instant::now(),
                 duration: std::time::Duration::ZERO,
                 waits: true,
             }))
         };
-        let told = || handle(&shared, &tx, &json!({"op": "status"}))["review"].clone();
         assert!(answer("Click Send", true)["error"].is_string(), "nothing waits");
-        ask(7);
-        assert_eq!(told(), json!({"id": 7, "what": "Click Send", "why": "sends a message"}));
+        ask(7, "Click Send");
+        assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"what": "Click Send", "why": "sends a message"}));
         assert!(answer("Click Delete", true)["error"].is_string(), "a yes to another review");
         assert!(handle(&shared, &tx, &json!({"op": "review", "what": "Click Send"}))["error"].is_string(), "no answer in it");
         assert!(rx.try_recv().is_err(), "nothing reached the agent");
@@ -556,16 +544,10 @@ mod tests {
         assert_eq!(answer("Click Send", false)["ok"], true);
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::CancelReview(7))));
 
-        // The next click on Send is another question with the same words: a late yes is not for it.
-        ask(8);
-        let by_id = |id: Value| handle(&shared, &tx, &json!({"op": "review", "id": id, "what": "Click Send", "allow": true}));
-        assert!(answer("Click Send", true)["error"].is_string(), "the asking app was not told of this one yet");
-        assert!(by_id(json!(7))["error"].is_string() && by_id(json!("8"))["error"].is_string());
-        assert!(rx.try_recv().is_err(), "nothing reached the agent");
-        assert_eq!(by_id(json!(8))["ok"], true);
-        assert!(matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(8))));
-        told();
-        assert_eq!(answer("Click Send", true)["ok"], true, "told, so the words are enough");
+        // The next click on Send is another question, with its own words (`Agent::review`): a late yes is not for it.
+        ask(8, "Click Send (2)");
+        assert!(answer("Click Send", true)["error"].is_string() && rx.try_recv().is_err(), "nothing reached the agent");
+        assert_eq!(answer("Click Send (2)", true)["ok"], true);
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(8))));
         assert!(request_for("skydive_review", &json!({})).is_none(), "no model can approve");
     }

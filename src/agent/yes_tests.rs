@@ -112,6 +112,19 @@ fn a_review_takes_only_the_answer_with_its_own_number() {
 }
 
 #[test]
+fn no_two_questions_have_the_same_words() {
+    let (mut a, tx) = agent(slack());
+    let mut words = Vec::new();
+    // The third one is what a control named like a count would give; a countdown is a question too.
+    for (what, waits) in [("Click Send", true), ("Click Send", false), ("Click Send (2)", true), ("Click Send", true), ("Click Post", true)] {
+        let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.review(what, "sends", waits));
+        words.push(asked[0].description.clone());
+        a.reset();
+    }
+    assert_eq!(words, ["Click Send", "Click Send (2)", "Click Send (2) (2)", "Click Send (3)", "Click Post"]);
+}
+
+#[test]
 fn a_review_says_whether_the_owner_said_yes() {
     let (mut a, tx) = agent(slack());
     assert_eq!(a.review("Type", "Shut down the computer", false), ReviewOutcome::Passed, "the countdown ended");

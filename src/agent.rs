@@ -188,6 +188,8 @@ pub struct Agent {
     refused_click: Option<((i32, i32), String)>,
     /// The user said yes to a question about the action now running: don't ask twice. Never set by a countdown.
     confirmed: bool,
+    /// The words of every question of this run of the app: no two have the same.
+    questions: std::collections::HashSet<String>,
     /// When the agent last typed text, and in which window: a "Reply" or "Comment" click after
     /// it posts that text.
     typed_at: Option<Instant>,
@@ -550,6 +552,7 @@ impl Agent {
             repeats: Repeats::default(),
             refused_click: None,
             confirmed: false,
+            questions: Default::default(),
             typed_at: None,
             typed_in: None,
             listed: Vec::new(),
@@ -3221,9 +3224,17 @@ impl Agent {
             self.shared.push_feed(FeedKind::System, format!("Not run (no owner here): {reason}"));
             return ReviewOutcome::NoOwner(no_owner(None));
         }
+        // Another app answers by the words alone (`review` on the bridge), so the same words get a count.
+        let mut words = desc.to_string();
+        for n in 2.. {
+            if self.questions.insert(words.clone()) {
+                break;
+            }
+            words = format!("{desc} ({n})");
+        }
         let review = Review {
             id: crate::shared::next_review(),
-            description: desc.to_string(),
+            description: words,
             reason: reason.to_string(),
             started: Instant::now(),
             duration: Duration::from_secs_f32(secs),

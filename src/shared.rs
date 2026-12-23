@@ -44,6 +44,7 @@ pub fn next_review() -> u64 {
 pub struct Review {
     /// From [`next_review`].
     pub id: u64,
+    /// No other question of this run of the app has the same words.
     pub description: String,
     pub reason: String,
     pub started: Instant,
@@ -237,8 +238,6 @@ pub struct Shared {
     /// The window the task that runs, or the last one, works in: its number, when macOS gives one, and the bundle id of
     /// its app.
     pub window: Mutex<Option<(Option<u32>, String)>>,
-    /// The number of the last question another app was told of (`status` on the bridge).
-    pub review_told: AtomicU64,
 }
 
 /// At most this many waiting notes: the oldest go first (a long idle stretch must not fill a turn).
@@ -277,7 +276,6 @@ impl Shared {
             notes: Mutex::new(Default::default()),
             placed: Mutex::new(None),
             window: Mutex::new(None),
-            review_told: AtomicU64::new(0),
         })
     }
 
