@@ -226,6 +226,8 @@ pub struct Shared {
     pub notes: Mutex<std::collections::VecDeque<(std::time::Instant, String)>>,
     /// Whether the exact text of the last task from another app is in its box, read back; None when it had none.
     pub placed: Mutex<Option<bool>>,
+    /// The window the running task works in: its number, when macOS gives one, and the bundle id of its app.
+    pub window: Mutex<Option<(Option<u32>, String)>>,
 }
 
 /// At most this many waiting notes: the oldest go first (a long idle stretch must not fill a turn).
@@ -263,6 +265,7 @@ impl Shared {
             demo: AtomicBool::new(false),
             notes: Mutex::new(Default::default()),
             placed: Mutex::new(None),
+            window: Mutex::new(None),
         })
     }
 

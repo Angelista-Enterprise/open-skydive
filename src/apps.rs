@@ -88,6 +88,13 @@ pub fn front_pid() -> Option<i32> {
     Some(NSWorkspace::sharedWorkspace().frontmostApplication()?.processIdentifier())
 }
 
+/// The bundle id of the app with process id `pid`.
+#[cfg(target_os = "macos")]
+pub fn bundle_of(pid: i32) -> Option<String> {
+    use objc2_app_kit::NSRunningApplication;
+    Some(NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?.bundleIdentifier()?.to_string())
+}
+
 /// Not apps anyone types into.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const NOT_TARGETS: &[&str] = &[

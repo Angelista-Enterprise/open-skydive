@@ -907,6 +907,7 @@ impl Agent {
             crate::speech::stop();
         }
         *self.shared.last_task_end.lock() = Some(Instant::now());
+        *self.shared.window.lock() = None;
         self.shared.running.store(false, Ordering::SeqCst);
         self.shared.stop.store(false, Ordering::SeqCst);
         self.shared.takeover.store(false, Ordering::SeqCst);
@@ -1016,6 +1017,7 @@ impl Agent {
                 }
             }
             self.been.extend(crate::apps::front());
+            *self.shared.window.lock() = ax::window_in_front();
             parts.extend(self.reflexes.look(cfg.behavior.reflexes).into_iter().map(Part::Text));
             self.seen = None;
             if let Some((mut listed, unreadable)) = self.text_turn(cfg) {

@@ -201,15 +201,19 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 Status::Review(r) => json!({"what": r.description, "why": r.reason}),
                 _ => Value::Null,
             };
+            let working = shared.running.load(std::sync::atomic::Ordering::SeqCst);
             let mut reply = json!({
                 "status": format!("{status:?}"),
                 "review": review,
-                "working": shared.running.load(std::sync::atomic::Ordering::SeqCst),
+                "working": working,
                 "done": APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst),
                 "feed": feed
             });
             if let Some(placed) = *shared.placed.lock() {
                 reply["placed"] = json!(placed);
+            }
+            if let Some((id, bundle)) = shared.window.lock().as_ref().filter(|_| working) {
+                reply["window"] = json!({"id": id, "bundle": bundle});
             }
             reply
         }
@@ -470,6 +474,27 @@ mod tests {
         let r = run(json!({"op": "run_task", "text": "open LinkedIn"}));
         assert!(r["ok"] == true && r.get("exact").is_none(), "{r}");
         assert!(status().get("placed").is_none(), "the next task has no text");
+    }
+
+    #[test]
+    fn the_window_a_task_works_in_is_told_while_it_runs() {
+        let mut cfg = crate::config::Config::default();
+        cfg.behavior.allow_other_apps = true;
+        let shared = crate::shared::Shared::new(cfg);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let ask = |op: &str| handle(&shared, &tx, &json!({"op": op, "after": 0}));
+        let _one = TASKS.lock();
+        ended();
+        shared.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(ask("status").get("window").is_none(), "not known yet");
+        for id in [Some(412), None] {
+            *shared.window.lock() = Some((id, "com.example.studio".into()));
+            for op in ["status", "wait"] {
+                assert_eq!(ask(op)["window"], json!({"id": id, "bundle": "com.example.studio"}), "{op}");
+            }
+        }
+        shared.running.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(ask("status").get("window").is_none(), "nothing runs");
     }
 
     #[test]

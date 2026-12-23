@@ -662,7 +662,7 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 #[cfg(target_os = "macos")]
 pub use mac::{
     board_labels, can_press, controls_near, element_at, focused, full_screen, insert, labelled_near, named_on_screen, on_top,
-    press, reaches, screen_key, set_when, trusted, uncover, web_area, window_list, window_title,
+    press, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list, window_title,
 };
 #[cfg(not(target_os = "macos"))]
 pub fn window_list() -> (Vec<Element>, bool) {
@@ -855,6 +855,10 @@ pub fn board_labels() -> Vec<Element> {
 }
 #[cfg(not(target_os = "macos"))]
 pub fn screen_key(_: Option<(f64, f64)>) -> Option<String> {
+    None
+}
+#[cfg(not(target_os = "macos"))]
+pub fn window_in_front() -> Option<(Option<u32>, String)> {
     None
 }
 #[cfg(not(target_os = "macos"))]
@@ -1716,6 +1720,13 @@ mod mac {
         let mut id = 0;
         // SAFETY: `e` is a live AXUIElement; `id` outlives the call.
         (unsafe { _AXUIElementGetWindow(e, &mut id) } == 0 && id != 0).then_some(id)
+    }
+
+    /// The window `screen_key` names: its number, when macOS gives one, and the bundle id of its app.
+    pub fn window_in_front() -> Option<(Option<u32>, String)> {
+        let app = focused_app()?;
+        let win = attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"));
+        Some((win.and_then(|w| window_id(w.0)), crate::apps::bundle_of(pid_of(app.0)?)?))
     }
 
     /// The title window `id` has for a screen reader: there a browser says that it is private. None for a window that
