@@ -35,7 +35,7 @@ pub enum AgentCmd {
     Message(String),
     /// A task from another app (MCP): always goes to the model, whose steps
     /// pass the guard; never run as an instant command. With a text to put in a box as it is (`crate::place`).
-    FromApp(String, Option<String>),
+    FromApp(String, Option<place::Exact>),
     Stop,
     /// Continue after a takeover.
     Resume,
@@ -198,6 +198,8 @@ pub struct Agent {
     /// The task's exact text, and the box it was put in (none any more once the owner let something be sent).
     exact: Option<String>,
     placed_in: Option<ax::Element>,
+    /// The last run ended with a question or a reply, not with `done`: the owner's next words belong to its task.
+    asked: bool,
     /// The open windows the model was told of (`crate::docklane`), and the apps this task was in.
     windows: Vec<docklane::Window>,
     been: Vec<String>,
@@ -219,6 +221,16 @@ fn follow_ups(rx: &Receiver<AgentCmd>, later: &mut std::collections::VecDeque<Ag
         }
     }
     out
+}
+
+/// Whether the exact text of the last task stays for `cmd`: the answer to its question (`asked`) goes on with that
+/// task, whose history names the text, and an answer to a review starts nothing.
+fn keeps_text(cmd: &AgentCmd, asked: bool) -> bool {
+    match cmd {
+        AgentCmd::Message(_) => asked,
+        AgentCmd::Resume | AgentCmd::ApproveReview | AgentCmd::CancelReview => true,
+        _ => false,
+    }
 }
 
 /// Finished tasks a new task from another app is told about.
@@ -478,6 +490,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 loop_stop: false,
                 exact: None,
                 placed_in: None,
+                asked: false,
                 windows: Vec::new(),
                 been: Vec::new(),
             };
@@ -516,11 +529,12 @@ impl Agent {
         while let Some(cmd) = self.later.pop_front().or_else(|| self.rx.recv().ok()) {
             let from_app = matches!(cmd, AgentCmd::FromApp(..));
             self.for_app = from_app;
-            self.placed_in = None;
-            self.exact = match &cmd {
-                AgentCmd::FromApp(_, exact) => exact.clone(),
-                _ => None,
-            };
+            if !keeps_text(&cmd, self.asked) {
+                (self.exact, self.placed_in) = (None, None);
+            }
+            if let AgentCmd::FromApp(_, exact) = &cmd {
+                self.exact = exact.clone().map(|e| e.0);
+            }
             match cmd {
                 AgentCmd::Message(t) if self.instant(&t, false) => {}
                 // A task from another app gets the same shortcut, and its result in the feed.
@@ -880,6 +894,7 @@ impl Agent {
         self.last_turn_at = started - Duration::from_secs(2);
         self.last_input_at = None;
         self.replied = false;
+        self.asked = false;
         // A task from another app is a new task: earlier ones are over, one line each, not their steps. Their steps
         // steered it: a 35B typed the last task's 26 x 8 into an order's sum, and wrote into the note a follow-up
         // had named (bench 2026-12-19). Only the ask and how it ended: a summary's numbers were taken into the next sum.
@@ -1206,7 +1221,10 @@ impl Agent {
                 more_from_user = self.await_user_tail();
             }
             match after {
-                After::Finish | After::WaitUser if !more_from_user => return Ok(()),
+                After::Finish | After::WaitUser if !more_from_user => {
+                    self.asked = after == After::WaitUser;
+                    return Ok(());
+                }
                 After::Finish | After::WaitUser => continue,
                 After::Interrupt => {
                     if self.shared.stop_requested() {
@@ -1224,6 +1242,7 @@ impl Agent {
                     self.show_reply(&narration, false);
                 }
                 if !more_from_user {
+                    self.asked = true;
                     return Ok(());
                 }
             }
@@ -2144,9 +2163,9 @@ impl Agent {
                 return (format!("error: {e:#}"), After::Continue);
             }
         };
-        let placing = match self.exact.as_deref().map(|t| place::resolve(&mut planned.action, t)) {
-            Some(Err(why)) => return (why.into(), After::Continue),
-            p => matches!(p, Some(Ok(true))),
+        let placing = match place::resolve(&mut planned.action, self.exact.as_deref()) {
+            Err(why) => return (why.into(), After::Continue),
+            Ok(p) => p,
         };
         // It goes in so that nothing is sent, whatever the model flagged.
         planned.sensitive &= !placing;
@@ -2298,13 +2317,25 @@ impl Agent {
         }
         let before = self.shared.placed.lock().replace(false) == Some(true);
         self.typed_at = Some(Instant::now());
-        let there = place::put_once(&mut place::Focused(self.ctl_mut()?), &text, before)?;
+        let mut on = place::Focused::new(self.ctl_mut()?);
+        let (there, lost) = (place::put_once(&mut on, &text, before), on.lost);
+        let lost = self.clipboard_lost(lost);
+        let there = there?;
         *self.shared.placed.lock() = Some(there);
         let at = ax::focused();
         let read = at.as_ref().is_some_and(|(_, held, secure)| held.is_some() && !secure);
         log::info!("exact text: {} letters, placed {there}, readable {read}", text.chars().count());
         self.placed_in = at.filter(|_| there).map(|(f, ..)| f);
-        Ok((place::said(there, read).into(), After::Continue))
+        Ok((format!("{}{lost}", place::said(there, read)), After::Continue))
+    }
+
+    /// What a result adds when a paste replaced what the owner had copied, which the feed says too.
+    fn clipboard_lost(&self, lost: bool) -> &'static str {
+        if !lost {
+            return "";
+        }
+        self.shared.push_feed(FeedKind::System, "The clipboard now holds the text that was put in: what you had copied is gone.");
+        place::CLIPBOARD_LOST
     }
 
     /// At the end of a task: a text that the model cleared or wrote over after it was put in is not placed. A box that
@@ -2581,12 +2612,15 @@ impl Agent {
                 }
                 self.typed_at = Some(Instant::now());
                 if place::soft(text, chat, page) {
-                    let there = place::message(&mut place::Focused(self.ctl_mut()?), draft, send)?;
-                    return ok(&match (send, there) {
+                    let mut on = place::Focused::new(self.ctl_mut()?);
+                    let (there, lost) = (place::message(&mut on, draft, send), on.lost);
+                    let lost = self.clipboard_lost(lost);
+                    let said = match (send, there?) {
                         (true, true) => "ok; typed it and pressed Return".into(),
                         (true, false) => "typed, but not sent: the box does not hold the text as you wrote it. Look at it first.".into(),
                         _ => typed_result(draft),
-                    });
+                    };
+                    return ok(&format!("{said}{lost}"));
                 }
                 if !ax::insert(text) {
                     self.ctl_mut()?.type_text(text)?;
@@ -2889,7 +2923,7 @@ impl Agent {
             return;
         }
         // The placeholder is between the model and the hands.
-        let text = &if self.exact.is_some() { text.replace(place::PLACEHOLDER, "the text") } else { text.to_string() };
+        let text = &text.replace(place::PLACEHOLDER, "the text");
         self.replied = true;
         self.shared.push_feed(FeedKind::Assistant, text);
         if log {
@@ -3676,6 +3710,23 @@ mod stuck_tests {
         ] {
             assert!(ran_keys(&turn(none)).0.is_empty(), "{none}");
         }
+    }
+
+    #[test]
+    fn the_exact_text_stays_over_a_question_and_no_longer() {
+        let answer = AgentCmd::Message("the one from puzzlebox-studio".into());
+        assert!(keeps_text(&answer, true) && !keeps_text(&answer, false), "a new ask after `done`");
+        assert!(keeps_text(&AgentCmd::CancelReview, false), "a late answer to a review starts nothing");
+        for new in [AgentCmd::NewSession, AgentCmd::Stop, AgentCmd::FromApp("open Notes".into(), None)] {
+            assert!(!keeps_text(&new, true), "{new:?}");
+        }
+    }
+
+    #[test]
+    fn a_log_never_holds_an_exact_text() {
+        let cmd = AgentCmd::FromApp("put the draft in".into(), Some(place::Exact("BOX-484 costs 12".into())));
+        let log = format!("{cmd:?}");
+        assert!(!log.contains("BOX-484") && log.contains("16 letters"), "{log}");
     }
 
     #[test]

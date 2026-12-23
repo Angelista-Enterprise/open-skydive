@@ -172,7 +172,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             drop(last);
             shared.push_feed(crate::shared::FeedKind::System, format!("From another app: {text}"));
             *shared.placed.lock() = exact.map(|_| false);
-            let _ = agent.send(AgentCmd::FromApp(text, exact.map(str::to_string)));
+            let _ = agent.send(AgentCmd::FromApp(text, exact.map(|e| crate::place::Exact(e.into()))));
             let mut reply = json!({"ok": true, "note": "started; poll skydive_status", "done": done});
             if exact.is_some() {
                 reply["exact"] = json!(true);
@@ -457,7 +457,7 @@ mod tests {
         let r = run(json!({"op": "run_task", "text": "draft it for Mira Bakker", "said": "open Slack", "exact": text}));
         assert_eq!((&r["ok"], &r["exact"]), (&json!(true), &json!(true)), "{r}");
         let Ok(AgentCmd::FromApp(task, Some(exact))) = rx.try_recv() else { panic!("no task with its text") };
-        assert_eq!(exact, text);
+        assert_eq!(exact.0, text);
         assert!(task.starts_with("open Slack\n(draft it for Mira Bakker)\n") && !task.contains("hinge"), "{task}");
         assert_eq!(status()["placed"], false, "not before it is read back");
         *shared.placed.lock() = Some(true);

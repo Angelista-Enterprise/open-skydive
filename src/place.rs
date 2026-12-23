@@ -23,6 +23,19 @@ const PAUSE: Duration = Duration::from_millis(50);
 const ALONE: &str = "not typed: do not write the text yourself. Call type_text with text EXACT_TEXT and nothing else: that puts in all of it.";
 const ONLY_TYPED: &str = "not run: EXACT_TEXT works in type_text only. Open it without the text, click the box, then type_text EXACT_TEXT.";
 pub const NO_BOX: &str = "not typed: no text box has the focus. Click the box first, then type_text EXACT_TEXT.";
+const NO_TEXT: &str = "not typed: EXACT_TEXT stood for the text of an earlier task, which is gone. Ask the user for the text, or call done and say so.";
+/// Added when the text went in by a paste and what the user had copied could not be given back.
+pub const CLIPBOARD_LOST: &str = " The clipboard was replaced by this text: tell the user.";
+
+/// A text to put in a box as it is. A log shows only how long it is.
+#[derive(Clone, PartialEq)]
+pub struct Exact(pub String);
+
+impl std::fmt::Debug for Exact {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} letters", self.0.chars().count())
+    }
+}
 
 /// What begins the line on the text, after the task's own words.
 pub const READY: &str = "\nThe text is ready:";
@@ -51,15 +64,17 @@ pub fn ask(task: &str, said: &str, text: &str) -> String {
     )
 }
 
-/// A call in a task with an exact text. Ok(true): `action` now holds the whole text, for [`put_once`]. Ok(false): the
-/// call is the model's own. Err: it is not run, with what the model is told.
-pub fn resolve(action: &mut Action, text: &str) -> Result<bool, &'static str> {
+/// A call in a task with an exact `text`, or with none. Ok(true): `action` now holds the whole text, for [`put_once`].
+/// Ok(false): the call is the model's own. Err: it is not run, with what the model is told. The placeholder itself is
+/// never typed: the history can still name it after its task.
+pub fn resolve(action: &mut Action, text: Option<&str>) -> Result<bool, &'static str> {
     let own = match action {
         Action::Type { text } => text,
         Action::ComposeEmail { subject, body, .. } if subject.contains(PLACEHOLDER) || body.contains(PLACEHOLDER) => return Err(ONLY_TYPED),
         Action::OpenUrl { url, .. } if url.contains(PLACEHOLDER) => return Err(ONLY_TYPED),
         _ => return Ok(false),
     };
+    let Some(text) = text else { return if own.contains(PLACEHOLDER) { Err(NO_TEXT) } else { Ok(false) } };
     if own.trim_matches(|c: char| !c.is_alphanumeric()) == PLACEHOLDER {
         *own = text.to_string();
         return Ok(true);
@@ -84,14 +99,18 @@ fn fold(s: &str) -> String {
     s.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
-/// Whether `held` has all of `text`, not glued to a word before or after it.
-pub fn holds(held: &str, text: &str) -> bool {
+/// How often `held` has all of `text`, not glued to a word before or after it.
+fn times(held: &str, text: &str) -> usize {
     let (held, text) = (fold(held), fold(text));
     let glued = |a: Option<char>, b: Option<char>| a.zip(b).is_some_and(|(a, b)| a.is_alphanumeric() && b.is_alphanumeric());
-    !text.is_empty()
-        && held.match_indices(&text).any(|(i, m)| {
-            !glued(held[..i].chars().next_back(), text.chars().next()) && !glued(text.chars().next_back(), held[i + m.len()..].chars().next())
-        })
+    let free = |(i, m): &(usize, &str)| {
+        !glued(held[..*i].chars().next_back(), text.chars().next()) && !glued(text.chars().next_back(), held[i + m.len()..].chars().next())
+    };
+    if text.is_empty() { 0 } else { held.match_indices(&text).filter(free).count() }
+}
+
+pub fn holds(held: &str, text: &str) -> bool {
+    times(held, text) > 0
 }
 
 /// Whether the box the text went into (`at`) is the one read now and no longer has it.
@@ -107,6 +126,8 @@ pub trait TextBox {
     fn held(&mut self) -> Option<String>;
     /// `text` at the caret as one edit, through Accessibility. False: not taken.
     fn insert(&mut self, text: &str) -> bool;
+    /// Whether the clipboard can be given back as it was after a paste.
+    fn lends(&self) -> bool;
     /// The same from the clipboard. False: there is none.
     fn paste(&mut self, text: &str) -> Result<bool>;
     /// One line by keys.
@@ -134,13 +155,15 @@ fn read_until(b: &mut impl TextBox, done: impl Fn(&str) -> bool) -> Option<Strin
 /// of it after.
 pub fn put(b: &mut impl TextBox, text: &str) -> Result<bool> {
     let was = b.held();
-    let has = |now: Option<String>| now.is_some_and(|n| holds(&n, text));
-    if b.insert(text) || b.paste(text)? {
-        let now = read_until(b, |n| holds(n, text));
-        // Changed, or not readable: never a second time by keys.
-        if now.is_none() || now != was {
-            return Ok(has(now));
-        }
+    // One more of it than before: the box can have held the same words.
+    let before = was.as_deref().map_or(0, |w| times(w, text));
+    let there = |n: &str| was.as_deref() != Some(n) && (fold(n) == fold(text) || times(n, text) > before);
+    // Keys come before a paste that would lose what the owner copied, but not blind: only what the box holds shows that
+    // a line break did not send.
+    let blind = was.is_none() && text.trim_end().contains('\n');
+    if b.insert(text) || (b.lends() || blind) && b.paste(text)? {
+        // Taken: never a second time by keys, also when the box reads as before. The text can still come.
+        return Ok(read_until(b, there).is_some_and(|n| there(&n)));
     }
     for (i, line) in text.lines().enumerate() {
         if i > 0 {
@@ -152,13 +175,14 @@ pub fn put(b: &mut impl TextBox, text: &str) -> Result<bool> {
         }
         b.keys(line)?;
     }
-    let now = read_until(b, |n| holds(n, text));
-    Ok(now != was && has(now))
+    Ok(read_until(b, there).is_some_and(|n| there(&n)))
 }
 
-/// [`put`], but not a second time into a box that has the text. `before`: it was put in earlier in this task.
+/// [`put`], but not a second time into a box that has the text. `before`: it was put in earlier in this task. One word
+/// between others is not the text: it can have stood there by chance.
 pub fn put_once(b: &mut impl TextBox, text: &str, before: bool) -> Result<bool> {
-    if b.held().is_some_and(|h| fold(&h) == fold(text) || (before && holds(&h, text))) {
+    let word = !text.trim().contains(char::is_whitespace);
+    if b.held().is_some_and(|h| fold(&h) == fold(text) || (before || !word) && holds(&h, text)) {
         return Ok(true);
     }
     put(b, text)
@@ -196,13 +220,23 @@ pub fn message(b: &mut impl TextBox, draft: &str, send: bool) -> Result<bool> {
 pub fn said(there: bool, read: bool) -> &'static str {
     match (there, read) {
         (true, _) => "ok; the box now holds all of the text. It is not sent.",
-        (_, true) => "typed, but the box does not hold the text as it was given. Once only: key cmd+a in the box, then type_text EXACT_TEXT again. If this comes again, call done and say so.",
+        (_, true) => "typed, but the box does not hold the text as it was given. Do not type it again and delete nothing: call done and say so.",
         _ => "typed, but this box cannot be read, so it is not known if the text is there. Do not type it again: call done and say so.",
     }
 }
 
 /// The real box with the focus.
-pub struct Focused<'a>(pub &'a mut Controller);
+pub struct Focused<'a> {
+    ctl: &'a mut Controller,
+    /// A paste replaced what the owner had copied.
+    pub lost: bool,
+}
+
+impl<'a> Focused<'a> {
+    pub fn new(ctl: &'a mut Controller) -> Self {
+        Focused { ctl, lost: false }
+    }
+}
 
 impl TextBox for Focused<'_> {
     fn held(&mut self) -> Option<String> {
@@ -213,10 +247,15 @@ impl TextBox for Focused<'_> {
         ax::insert(text)
     }
 
+    fn lends(&self) -> bool {
+        clip::readable()
+    }
+
     fn paste(&mut self, text: &str) -> Result<bool> {
         let was = self.held();
+        self.lost = !clip::readable();
         clip::lend(text, || {
-            self.0.key_combo("cmd+v")?;
+            self.ctl.key_combo("cmd+v")?;
             // The app reads the clipboard when the key reaches it.
             for _ in 0..READS {
                 self.pause();
@@ -231,15 +270,15 @@ impl TextBox for Focused<'_> {
 
     fn keys(&mut self, line: &str) -> Result<()> {
         // A tab key would leave the box.
-        self.0.type_text(&line.replace('\t', "    "))
+        self.ctl.type_text(&line.replace('\t', "    "))
     }
 
     fn soft_break(&mut self) -> Result<()> {
-        self.0.key_combo("shift+enter")
+        self.ctl.key_combo("shift+enter")
     }
 
     fn send(&mut self) -> Result<()> {
-        self.0.key_combo("enter")
+        self.ctl.key_combo("enter")
     }
 
     fn pause(&mut self) {
@@ -249,6 +288,10 @@ impl TextBox for Focused<'_> {
 
 #[cfg(not(target_os = "macos"))]
 mod clip {
+    pub fn readable() -> bool {
+        true
+    }
+
     pub fn lend<T>(_: &str, _: impl FnOnce() -> T) -> Option<T> {
         None
     }
@@ -264,30 +307,36 @@ mod clip {
     /// Clipboard managers leave out what has this type.
     const TRANSIENT: &str = "org.nspasteboard.TransientType";
 
-    /// Runs `paste` with `text` on the clipboard. None when the clipboard did not take it.
-    pub fn lend<T>(text: &str, paste: impl FnOnce() -> T) -> Option<T> {
-        lend_on(&NSPasteboard::generalPasteboard(), text, paste)
+    /// Whether macOS lets this app read the clipboard with no question to the owner (System Settings, Privacy, paste
+    /// from other apps): that question would hold the task.
+    pub fn readable() -> bool {
+        free(&NSPasteboard::generalPasteboard())
     }
 
-    /// What `pb` held comes back after, but only where macOS lets this app read it with no question to the owner
-    /// (System Settings, Privacy, paste from other apps): that question would hold the task.
-    pub(super) fn lend_on<T>(pb: &NSPasteboard, text: &str, paste: impl FnOnce() -> T) -> Option<T> {
-        let free = !pb.respondsToSelector(objc2::sel!(accessBehavior)) || pb.accessBehavior() == NSPasteboardAccessBehavior::AlwaysAllow;
-        let old = if free { copies(pb) } else { Vec::new() };
+    fn free(pb: &NSPasteboard) -> bool {
+        !pb.respondsToSelector(objc2::sel!(accessBehavior)) || pb.accessBehavior() == NSPasteboardAccessBehavior::AlwaysAllow
+    }
+
+    /// Runs `paste` with `text` on the clipboard. None when the clipboard did not take it.
+    pub fn lend<T>(text: &str, paste: impl FnOnce() -> T) -> Option<T> {
         let item = NSPasteboardItem::new();
         // SAFETY: a constant string of AppKit.
         item.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
         item.setString_forType(&NSString::new(), &NSString::from_str(TRANSIENT));
-        if !write(pb, vec![item]) {
-            return None;
-        }
+        lend_on(&NSPasteboard::generalPasteboard(), |pb| write(pb, vec![item]), paste)
+    }
+
+    /// What `pb` held comes back after `put` and `paste`, also when `put` failed, but only where it is [`free`].
+    pub(super) fn lend_on<T>(pb: &NSPasteboard, put: impl FnOnce(&NSPasteboard) -> bool, paste: impl FnOnce() -> T) -> Option<T> {
+        let old = if free(pb) { copies(pb) } else { Vec::new() };
+        let taken = put(pb);
         let ours = pb.changeCount();
-        let r = paste();
+        let r = taken.then(paste);
         // Not over something the owner copied in the meantime.
         if !old.is_empty() && pb.changeCount() == ours {
             write(pb, old);
         }
-        Some(r)
+        r
     }
 
     fn write(pb: &NSPasteboard, items: Vec<Retained<NSPasteboardItem>>) -> bool {
@@ -322,13 +371,14 @@ mod tests {
     struct Fake {
         held: Option<String>,
         takes: (bool, bool),
+        lends: bool,
         app: fn(&str) -> String,
         sends: bool,
         did: Vec<String>,
     }
 
     fn fake(insert: bool, paste: bool) -> Fake {
-        Fake { held: Some(String::new()), takes: (insert, paste), app: str::to_string, sends: false, did: Vec::new() }
+        Fake { held: Some(String::new()), takes: (insert, paste), lends: true, app: str::to_string, sends: false, did: Vec::new() }
     }
 
     impl Fake {
@@ -350,6 +400,9 @@ mod tests {
                 self.add("insert", text);
             }
             self.takes.0
+        }
+        fn lends(&self) -> bool {
+            self.lends
         }
         fn paste(&mut self, text: &str) -> Result<bool> {
             if self.takes.1 {
@@ -454,6 +507,38 @@ mod tests {
     }
 
     #[test]
+    fn after_a_taken_paste_the_keys_never_type_the_text_too() {
+        for (insert, paste) in [(true, true), (false, true)] {
+            // The box reads as it did before: the text can still come, or is where it cannot be read.
+            let mut b = Fake { app: |_| String::new(), ..fake(insert, paste) };
+            assert!(!put(&mut b, TEXT).unwrap(), "not confirmed");
+            assert_eq!(b.did.len(), 1, "{:?}", b.did);
+        }
+    }
+
+    #[test]
+    fn a_clipboard_that_cannot_be_given_back_is_only_taken_when_nothing_else_is_safe() {
+        let kept = || Fake { lends: false, ..fake(false, true) };
+        let mut b = kept();
+        assert!(put(&mut b, TEXT).unwrap() && !b.did.iter().any(|d| d.starts_with("paste")), "{:?}", b.did);
+        // Keys would go in blind there: no one sees it when a line break sends.
+        let mut b = Fake { held: None, ..kept() };
+        assert!(!put(&mut b, TEXT).unwrap());
+        assert_eq!(b.did, [format!("paste {TEXT}")]);
+        let mut b = Fake { held: None, ..kept() };
+        assert!(!put(&mut b, "on my way").unwrap());
+        assert_eq!(b.did, ["keys on my way"]);
+    }
+
+    #[test]
+    fn the_model_is_never_told_to_empty_a_box() {
+        for (there, read) in [(true, true), (false, true), (false, false)] {
+            let s = said(there, read);
+            assert!(!s.contains("cmd+a") && (there || s.contains("Do not type it again")), "{s}");
+        }
+    }
+
+    #[test]
     fn a_box_that_has_the_text_does_not_get_it_again() {
         let mut b = fake(true, true);
         assert!(put_once(&mut b, TEXT, false).unwrap() && put_once(&mut b, TEXT, false).unwrap());
@@ -461,17 +546,21 @@ mod tests {
         b.held = Some(format!("Draft:\n{TEXT}"));
         assert!(put_once(&mut b, TEXT, true).unwrap());
         assert_eq!(b.did.len(), 1);
-        // A short text that stood there before the task is not the task's.
+        assert!(put_once(&mut b, TEXT, false).unwrap(), "all of it is there, with other text");
+        assert_eq!(b.did.len(), 1);
+        // One word that stood there before the task is not the task's.
         b.held = Some("it is ok".into());
-        assert!(put_once(&mut b, "ok", false).is_ok());
+        assert!(!put_once(&mut b, "ok", false).unwrap(), "only the old word is there: it reads okok");
         assert_eq!(b.did.len(), 2);
+        b.held = Some("it is ok ".into());
+        assert!(put_once(&mut b, "ok", false).unwrap());
     }
 
     #[test]
     fn only_the_placeholder_alone_becomes_the_text() {
         let typed = |t: &str| {
             let mut a = Action::Type { text: t.into() };
-            resolve(&mut a, TEXT).map(|p| (p, a))
+            resolve(&mut a, Some(TEXT)).map(|p| (p, a))
         };
         for t in ["EXACT_TEXT", " \"EXACT_TEXT\"\n", "{EXACT_TEXT}", "EXACT_TEXT."] {
             assert_eq!(typed(t), Ok((true, Action::Type { text: TEXT.into() })), "{t}");
@@ -483,11 +572,15 @@ mod tests {
         assert_eq!(typed("Hi Mira,\n\nBOX-484 is done: the lid and the hinge are fine"), Err(ALONE), "written again");
         // All of a short text is shown: typed by the model it is still sent back.
         let mut a = Action::Type { text: "see you at 5".into() };
-        assert_eq!(resolve(&mut a, "See you at 5!"), Err(ALONE));
+        assert_eq!(resolve(&mut a, Some("See you at 5!")), Err(ALONE));
         let mut mail = Action::ComposeEmail { to: "mira@example.com".into(), subject: "BOX-484".into(), body: "EXACT_TEXT".into(), client: None };
-        assert_eq!(resolve(&mut mail, TEXT), Err(ONLY_TYPED));
+        assert_eq!((resolve(&mut mail, Some(TEXT)), resolve(&mut mail, None)), (Err(ONLY_TYPED), Err(ONLY_TYPED)));
         let mut click = Action::Click { at: None, button: "left".into(), clicks: 1, target: Some("EXACT_TEXT".into()), hold: None };
-        assert_eq!(resolve(&mut click, TEXT), Ok(false));
+        assert_eq!(resolve(&mut click, Some(TEXT)), Ok(false));
+        // After its task the word is still in the history, and it is never typed itself.
+        for (t, r) in [("EXACT_TEXT", Err(NO_TEXT)), ("Hi Mira, EXACT_TEXT", Err(NO_TEXT)), ("Hi Mira", Ok(false))] {
+            assert_eq!(resolve(&mut Action::Type { text: t.into() }, None), r, "{t}");
+        }
     }
 
     #[test]
@@ -527,7 +620,15 @@ mod tests {
         pb.clearContents();
         // SAFETY: as above.
         pb.setString_forType(&NSString::from_str("a copied line"), unsafe { NSPasteboardTypeString });
-        assert_eq!(clip::lend_on(&pb, TEXT, read), Some(Some(TEXT.to_string())));
+        let put = |pb: &NSPasteboard| {
+            pb.clearContents();
+            // SAFETY: as above.
+            pb.setString_forType(&NSString::from_str(TEXT), unsafe { NSPasteboardTypeString })
+        };
+        assert_eq!(clip::lend_on(&pb, put, read), Some(Some(TEXT.to_string())));
+        assert_eq!(read().as_deref(), Some("a copied line"));
+        // The text did not get on it, and the owner's was off it already.
+        assert_eq!(clip::lend_on(&pb, |pb| !put(pb), || ()), None);
         assert_eq!(read().as_deref(), Some("a copied line"));
         // SAFETY: takes nothing and gives nothing back; `pb` is not used after it.
         let () = unsafe { objc2::msg_send![&pb, releaseGlobally] };
