@@ -163,7 +163,20 @@ pub fn return_sends(role: &str, label: &str, app: Option<&str>) -> bool {
     let lower = label.to_lowercase();
     w.iter().any(|x| COMPOSER_WORDS.contains(&x.as_str()))
         || COMPOSER_PHRASES.iter().any(|p| lower.contains(p))
-        || app.is_some_and(|a| CHAT_APPS.contains(&a.to_lowercase().trim()))
+        || chat_app(app)
+}
+
+fn chat_app(app: Option<&str>) -> bool {
+    app.is_some_and(|a| CHAT_APPS.contains(&a.to_lowercase().trim()))
+}
+
+/// Whether Return sends where typed text goes: the box in focus (its role and name) says so, or in a chat app no box
+/// can be read there.
+pub fn message_box(focus: Option<(&str, &str)>, app: Option<&str>) -> bool {
+    match focus {
+        Some((role, label)) if text_entry(role) => return_sends(role, label, app),
+        _ => chat_app(app),
+    }
 }
 
 /// Whether typing `text` can do no more than fill in a box, whatever the model flagged: one line into an ordinary
@@ -326,6 +339,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_message_box_is_known_by_its_name_or_its_app() {
+        assert!(message_box(Some(("AXTextArea", "Message to Mira Bakker")), Some("Slack")));
+        assert!(message_box(Some(("AXTextArea", "Write a comment")), Some("Safari")));
+        assert!(message_box(None, Some("Slack")) && message_box(Some(("AXGroup", "")), Some("Slack")), "no box to read there");
+        assert!(!message_box(Some(("AXTextField", "Search")), Some("Slack")));
+        assert!(!message_box(Some(("AXTextArea", "")), Some("TextEdit")) && !message_box(None, Some("TextEdit")));
+    }
 
     fn planned(action: Action, sensitive: bool) -> Planned {
         Planned { action, sensitive, reason: None }

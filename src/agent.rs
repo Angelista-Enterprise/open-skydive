@@ -2079,21 +2079,6 @@ impl Agent {
         Some(why)
     }
 
-    /// Why typing this text, with what is focused now, sends it: a line
-    /// break in a message box.
-    fn send_text_reason(&self, text: &str) -> Option<String> {
-        if !self.confirm_sends() || !text.contains('\n') {
-            return None;
-        }
-        let (field, held, _) = ax::focused()?;
-        let app = crate::apps::front();
-        if !guard::return_sends(&field.role, ax::field_name(&field, held.as_deref()), app.as_deref()) {
-            return None;
-        }
-        log::info!("guard: a line break in {} sends: confirm first", field.describe());
-        Some(format!("Type and send \u{201c}{}\u{201d}", crate::tools::ellipsize(text.trim(), 60)))
-    }
-
     fn execute_inner(&mut self, call: &ToolCall) -> (String, After) {
         if let Some(r) = self.execute_extension(call) {
             return r;
@@ -2536,7 +2521,16 @@ impl Agent {
             }
             Action::Type { text } => {
                 self.focus_for_keys()?;
-                if let Some(why) = self.send_text_reason(text) {
+                // In a message box Return sends: only a line break at the end of the text is meant as one.
+                let chat = text.contains('\n') && {
+                    let at = ax::focused();
+                    let focus = at.as_ref().map(|(f, held, _)| (f.role.as_str(), ax::field_name(f, held.as_deref())));
+                    guard::message_box(focus, crate::apps::front().as_deref())
+                };
+                let (draft, send) = place::draft(text);
+                if chat && send && self.confirm_sends() {
+                    log::info!("guard: a line break at the end of a message sends it: confirm first");
+                    let why = format!("Type and send \u{201c}{}\u{201d}", crate::tools::ellipsize(text.trim(), 60));
                     if let Some(msg) = self.confirm_here(&action.describe(), &why)? {
                         return ok(&msg);
                     }
@@ -2549,13 +2543,18 @@ impl Agent {
                     self.typed_at = Some(Instant::now());
                     return ok(&format!("ok; the field now holds \u{201c}{now}\u{201d}"));
                 }
-                // Where Return sends, the keys must send it: a line break put in as text does not.
-                let sends = text.contains('\n')
-                    && ax::focused().is_some_and(|(f, held, _)| guard::return_sends(&f.role, ax::field_name(&f, held.as_deref()), crate::apps::front().as_deref()));
-                if sends || !ax::insert(text) {
+                self.typed_at = Some(Instant::now());
+                if chat {
+                    let there = place::message(&mut place::Focused(self.ctl_mut()?), draft, send)?;
+                    return ok(&match (send, there) {
+                        (true, true) => "ok; typed it and pressed Return".into(),
+                        (true, false) => "typed, but not sent: the box does not hold the text as you wrote it. Look at it first.".into(),
+                        _ => typed_result(draft),
+                    });
+                }
+                if !ax::insert(text) {
                     self.ctl_mut()?.type_text(text)?;
                 }
-                self.typed_at = Some(Instant::now());
                 ok(&typed_result(text))
             }
             Action::Key { combo } => {

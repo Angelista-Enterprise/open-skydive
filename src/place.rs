@@ -110,6 +110,8 @@ pub trait TextBox {
     fn keys(&mut self, line: &str) -> Result<()>;
     /// A line break that sends nothing.
     fn soft_break(&mut self) -> Result<()>;
+    /// Return, which sends.
+    fn send(&mut self) -> Result<()>;
     fn pause(&mut self) {}
 }
 
@@ -159,6 +161,28 @@ pub fn put_once(b: &mut impl TextBox, text: &str, before: bool) -> Result<bool> 
     put(b, text)
 }
 
+/// The model's own `text` for a message box, where Return sends: what goes into the box, and whether it is sent (a
+/// line break at the end, which needs the owner's OK first).
+pub fn draft(text: &str) -> (&str, bool) {
+    let draft = text.trim_end_matches(['\n', '\r']);
+    (draft, draft.len() < text.len())
+}
+
+/// Types a [`draft`] into a message box: its line breaks go in as text, never as Return. False: the box does not hold
+/// it as it was written, and then it is not sent.
+pub fn message(b: &mut impl TextBox, draft: &str, send: bool) -> Result<bool> {
+    let there = if draft.contains('\n') {
+        put(b, draft)?
+    } else {
+        b.keys(draft)?;
+        true
+    };
+    if send && there {
+        b.send()?;
+    }
+    Ok(there)
+}
+
 /// What the model is told after the placeholder was typed. `read`: the box could be read back.
 pub fn said(there: bool, read: bool) -> &'static str {
     match (there, read) {
@@ -203,6 +227,10 @@ impl TextBox for Focused<'_> {
 
     fn soft_break(&mut self) -> Result<()> {
         self.0.key_combo("shift+enter")
+    }
+
+    fn send(&mut self) -> Result<()> {
+        self.0.key_combo("enter")
     }
 
     fn pause(&mut self) {
@@ -331,6 +359,10 @@ mod tests {
             }
             Ok(())
         }
+        fn send(&mut self) -> Result<()> {
+            self.did.push("return".into());
+            Ok(())
+        }
     }
 
     #[test]
@@ -354,6 +386,26 @@ mod tests {
         let mut b = Fake { sends: true, ..fake(false, false) };
         assert!(put(&mut b, TEXT).is_err());
         assert_eq!(b.did.iter().filter(|d| d.starts_with("keys")).count(), 1, "{:?}", b.did);
+    }
+
+    #[test]
+    fn a_draft_with_line_breaks_is_not_sent_and_one_at_the_end_sends_all_of_it_once() {
+        assert_eq!(draft("Hi Mira,\nBOX-484 is done"), ("Hi Mira,\nBOX-484 is done", false), "no send: no question");
+        assert_eq!(draft("on my way\n"), ("on my way", true));
+        let run = |text: &str, mut b: Fake| {
+            let (d, send) = draft(text);
+            (message(&mut b, d, send).unwrap(), b.did)
+        };
+        for (insert, paste) in [(true, false), (false, true), (false, false)] {
+            let (there, did) = run("Hi Mira,\nBOX-484 is done", fake(insert, paste));
+            assert!(there && !did.contains(&"return".to_string()), "{did:?}");
+            let (there, did) = run("Hi Mira,\nBOX-484 is done\n", fake(insert, paste));
+            assert!(there && did.iter().position(|d| d == "return") == Some(did.len() - 1), "{did:?}");
+        }
+        assert_eq!(run("on my way\n", fake(true, true)).1, ["keys on my way", "return"]);
+        // Half of it in the box: not sent.
+        let (there, did) = run("Hi Mira,\nBOX-484 is done\n", Fake { app: |t| t.replace("done", ""), ..fake(false, true) });
+        assert!(!there && did.len() == 1, "{did:?}");
     }
 
     #[test]
