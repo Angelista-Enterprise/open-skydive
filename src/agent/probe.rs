@@ -6,7 +6,7 @@
 use super::{clicked, refusal, After, Agent};
 use crate::answer::{self, Seen};
 use crate::ax::{self, Element};
-use crate::config::CoordinateSpace;
+use crate::config::{BehaviorConfig, CoordinateSpace, Unattended};
 use crate::control::Controller;
 use crate::llm::ToolCall;
 use crate::textmode::{self, Around};
@@ -79,13 +79,7 @@ impl Agent {
         let set = req.get("behavior");
         let saved = self.cfg().behavior.clone();
         if let Some(b) = set {
-            let mut c = self.shared.config.write();
-            if let Some(u) = b.get("unattended").and_then(|v| serde_json::from_value(v.clone()).ok()) {
-                c.behavior.unattended = u;
-            }
-            if let Some(s) = b.get("owner_wait_secs").and_then(Value::as_f64) {
-                c.behavior.owner_wait_secs = s as f32;
-            }
+            for_one_call(&mut self.shared.config.write().behavior, b);
         }
         let (result, after) = self.act(&call, false);
         if set.is_some() {
@@ -111,6 +105,16 @@ impl Agent {
         reply["changes"] = json!(changes);
         reply["left"] = json!(left);
         reply
+    }
+}
+
+/// What a probe asks for its own call. Never `allow`: a program does not say yes for the owner.
+fn for_one_call(behavior: &mut BehaviorConfig, set: &Value) {
+    if let Some(u) = set.get("unattended").and_then(|v| serde_json::from_value(v.clone()).ok()).filter(|u| *u != Unattended::Allow) {
+        behavior.unattended = u;
+    }
+    if let Some(s) = set.get("owner_wait_secs").and_then(Value::as_f64) {
+        behavior.owner_wait_secs = s as f32;
     }
 }
 
@@ -160,6 +164,19 @@ mod tests {
         assert_eq!(r["controls"][1]["role"], "AXCheckBox");
         assert_eq!(r["controls"][0]["label"], "Save");
         assert_eq!(r["app"], "Google Chrome");
+    }
+
+    #[test]
+    fn a_probe_never_says_yes_for_the_owner() {
+        let set = |v: Value| {
+            let mut b = BehaviorConfig::default();
+            for_one_call(&mut b, &v);
+            (b.unattended, b.owner_wait_secs)
+        };
+        let (ask, wait) = set(json!({}));
+        assert_eq!(set(json!({"unattended": "deny", "owner_wait_secs": 5})), (Unattended::Deny, 5.0));
+        assert_eq!(set(json!({"unattended": "allow"})), (ask, wait));
+        assert_eq!(ask, Unattended::Ask);
     }
 
     #[test]

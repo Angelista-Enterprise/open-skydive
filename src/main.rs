@@ -77,19 +77,12 @@ OPTIONS:
     --ax-at <X> <Y> [TARGET] [RADIUS]
                       Print what is on screen at (X, Y) in screen points, and what a
                       click there meant for TARGET would do (moves nothing)
-    --ax-click <X|-> <Y|-> <TARGET>
-                      Test aid: check a click at (X, Y) meant for TARGET the way the
-                      agent does, then click (moved or refused as the check says)
-    --ax-type <TEXT>  Test aid: type TEXT where the focus is and report where it went
     --display-probe [SECONDS]
                       Test aid: every 2 s, print the lid state, the displays and what a
                       screen capture returns (default 60 s); close the lid while it runs
     --takeover-probe [DIR]
                       Test aid (macOS): hand the desktop to a virtual display as a closed
                       lid does, and back; saves what capture sees in DIR
-    --ax-press <X> <Y>
-                      Test aid: press the button or link at (X, Y) through Accessibility
-                      (the pointer stays put)
     --bench-turn <SCREENSHOT> [--rounds N]
                       Time one model turn per screen-input variant (2 frames, 1 frame at
                       1280/960/768 px, text only) with a screenshot file; no clicking
@@ -105,6 +98,19 @@ ENVIRONMENT:
     OPEN_SKYDIVE_CONFIG_DIR, OPEN_SKYDIVE_DATA_DIR
                       Override where config and data live
     RUST_LOG          Log level (e.g. RUST_LOG=open_skydive=debug)
+";
+
+/// They click and type for real, with no guard before them: not in the app people use.
+#[cfg(debug_assertions)]
+const DEBUG_HELP: &str = "
+DEBUG BUILDS ONLY:
+    --ax-click <X|-> <Y|-> <TARGET>
+                      Test aid: check a click at (X, Y) meant for TARGET the way the
+                      agent does, then click (moved or refused as the check says)
+    --ax-type <TEXT>  Test aid: type TEXT where the focus is and report where it went
+    --ax-press <X> <Y>
+                      Test aid: press the button or link at (X, Y) through Accessibility
+                      (the pointer stays put)
 ";
 
 fn main() -> anyhow::Result<()> {
@@ -126,6 +132,8 @@ fn main() -> anyhow::Result<()> {
         match a.as_str() {
             "-h" | "--help" => {
                 print!("{HELP}");
+                #[cfg(debug_assertions)]
+                print!("{DEBUG_HELP}");
                 return Ok(());
             }
             "-V" | "--version" => {
@@ -155,6 +163,7 @@ fn main() -> anyhow::Result<()> {
                 println!("{path}");
                 return Ok(());
             }
+            #[cfg(debug_assertions)]
             "--ax-click" => {
                 // Test aid: check a click like the agent does, click, and put
                 // the pointer back. Clicks for real.
@@ -227,6 +236,7 @@ fn main() -> anyhow::Result<()> {
                 println!("{path} {}x{}", f.width, f.height);
                 return Ok(());
             }
+            #[cfg(debug_assertions)]
             "--ax-type" => {
                 // Test aid: type TEXT into whatever has focus, then report
                 // where it went the way the agent does. Types for real.
@@ -238,6 +248,7 @@ fn main() -> anyhow::Result<()> {
                 println!("typed={:?}", ax::typed(ax::focused(), &text));
                 return Ok(());
             }
+            #[cfg(debug_assertions)]
             "--ax-press" => {
                 // Test aid: press the element at X Y (as the click check
                 // reads it) through Accessibility; the pointer stays put.
@@ -366,4 +377,16 @@ fn main() -> anyhow::Result<()> {
 
     ui::run(shared, agent, feed, usage, open_chat).map_err(|e| anyhow::anyhow!("ui: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_commands_that_act_with_no_guard_are_in_debug_builds_only() {
+        let (src, _) = include_str!("main.rs").split_once("mod tests").unwrap();
+        for arm in ["--ax-click", "--ax-type", "--ax-press"] {
+            assert_eq!(src.matches(&format!("\"{arm}\" =>")).count(), 1);
+            assert!(src.contains(&format!("#[cfg(debug_assertions)]\n            \"{arm}\" =>")), "{arm}");
+        }
+    }
 }

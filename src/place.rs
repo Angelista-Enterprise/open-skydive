@@ -85,39 +85,81 @@ pub fn resolve(action: &mut Action, text: Option<&str>) -> Result<bool, &'static
     if again || own.contains(PLACEHOLDER) { Err(ALONE) } else { Ok(false) }
 }
 
-/// A text as both sides are compared. Apps change line ends, quotes, the kind of space and what is at a line's end,
-/// and a page's empty lines read more or fewer than there are.
+/// How the text stands in its box, read back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Placed {
+    /// It is not there, or that is not known.
+    No,
+    /// It is there with other quotes, straight for curly: a changed letter.
+    Quotes,
+    /// The box holds it and other text.
+    Among,
+    /// The box holds it and nothing else.
+    Alone,
+}
+
+impl Placed {
+    /// `placed` in the bridge's `status`: all of the text is there, letter for letter.
+    pub fn ok(self) -> bool {
+        matches!(self, Placed::Among | Placed::Alone)
+    }
+
+    /// `placed_note` beside it: what the other app must tell the user.
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            Placed::Quotes => Some("the text is in the box, but the app changed its quotes"),
+            Placed::Among => Some("there is other text in the box too"),
+            Placed::No | Placed::Alone => None,
+        }
+    }
+}
+
+/// A text as both sides are compared. Apps change line ends, the kind of space and what is at a line's end, and a page's
+/// empty lines read more or fewer than there are.
 fn fold(s: &str) -> String {
     let plain = |c| match c {
         '\r' | '\u{b}' | '\u{2028}' | '\u{2029}' => '\n',
         '\u{a0}' => ' ',
-        '\u{2018}' | '\u{2019}' => '\'',
-        '\u{201c}' | '\u{201d}' => '"',
         c => c,
     };
     let s: String = s.chars().filter(|c| !matches!(c, '\u{200b}' | '\u{feff}')).map(plain).collect();
     s.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
+/// [`fold`], with every quote straight.
+fn straight(s: &str) -> String {
+    fold(s).replace(['\u{2018}', '\u{2019}'], "'").replace(['\u{201c}', '\u{201d}'], "\"")
+}
+
+/// How `text` stands in a box that reads `now` and read `was` before it was put in: what stood there already is not the
+/// task's. None: that was not known, so only a box that holds nothing else says that it is there.
+pub fn stands(was: Option<&str>, now: &str, text: &str) -> Placed {
+    let more = |f: fn(&str) -> String| was.is_some_and(|w| times(&f(now), &f(text)) > times(&f(w), &f(text)));
+    if fold(now) == fold(text) {
+        Placed::Alone
+    } else if more(fold) {
+        Placed::Among
+    } else if straight(now) == straight(text) || more(straight) {
+        Placed::Quotes
+    } else {
+        Placed::No
+    }
+}
+
 /// How often `held` has all of `text`, not glued to a word before or after it.
 fn times(held: &str, text: &str) -> usize {
-    let (held, text) = (fold(held), fold(text));
     let glued = |a: Option<char>, b: Option<char>| a.zip(b).is_some_and(|(a, b)| a.is_alphanumeric() && b.is_alphanumeric());
     let free = |(i, m): &(usize, &str)| {
         !glued(held[..*i].chars().next_back(), text.chars().next()) && !glued(text.chars().next_back(), held[i + m.len()..].chars().next())
     };
-    if text.is_empty() { 0 } else { held.match_indices(&text).filter(free).count() }
+    if text.is_empty() { 0 } else { held.match_indices(text).filter(free).count() }
 }
 
-pub fn holds(held: &str, text: &str) -> bool {
-    times(held, text) > 0
-}
-
-/// Whether the box the text went into (`at`) is the one read now and no longer has it.
-pub fn gone(at: &Element, now: &Element, held: &str, text: &str) -> bool {
+/// Whether the box the text went into (`at`) is the one read now: it can have grown.
+pub fn same_box(at: &Element, now: &Element) -> bool {
     let (a, b) = (at.frame, now.frame);
     let over = a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3;
-    at.role == now.role && over && !holds(held, text)
+    at.role == now.role && over
 }
 
 /// The text box with the focus.
@@ -151,19 +193,17 @@ fn read_until(b: &mut impl TextBox, done: impl Fn(&str) -> bool) -> Option<Strin
     now
 }
 
-/// Puts `text` into the box so that nothing is sent: a line break never goes in as Return. Whether the box holds all
-/// of it after.
-pub fn put(b: &mut impl TextBox, text: &str) -> Result<bool> {
+/// Puts `text` into the box so that nothing is sent: a line break never goes in as Return. How the box holds it after.
+pub fn put(b: &mut impl TextBox, text: &str) -> Result<Placed> {
     let was = b.held();
-    // One more of it than before: the box can have held the same words.
-    let before = was.as_deref().map_or(0, |w| times(w, text));
-    let there = |n: &str| was.as_deref() != Some(n) && (fold(n) == fold(text) || times(n, text) > before);
+    let is = |n: &str| if was.as_deref() == Some(n) { Placed::No } else { stands(was.as_deref(), n, text) };
+    let read = |b: &mut _| read_until(b, |n| is(n) != Placed::No).map_or(Placed::No, |n| is(&n));
     // Keys come before a paste that would lose what the owner copied, but not blind: only what the box holds shows that
     // a line break did not send.
     let blind = was.is_none() && text.trim_end().contains('\n');
     if b.insert(text) || (b.lends() || blind) && b.paste(text)? {
         // Taken: never a second time by keys, also when the box reads as before. The text can still come.
-        return Ok(read_until(b, there).is_some_and(|n| there(&n)));
+        return Ok(read(b));
     }
     for (i, line) in text.lines().enumerate() {
         if i > 0 {
@@ -175,15 +215,19 @@ pub fn put(b: &mut impl TextBox, text: &str) -> Result<bool> {
         }
         b.keys(line)?;
     }
-    Ok(read_until(b, there).is_some_and(|n| there(&n)))
+    Ok(read(b))
 }
 
-/// [`put`], but not a second time into a box that has the text. `before`: it was put in earlier in this task. One word
-/// between others is not the text: it can have stood there by chance.
-pub fn put_once(b: &mut impl TextBox, text: &str, before: bool) -> Result<bool> {
-    let word = !text.trim().contains(char::is_whitespace);
-    if b.held().is_some_and(|h| fold(&h) == fold(text) || (before || !word) && holds(&h, text)) {
-        return Ok(true);
+/// [`put`], but not into a box that holds the text and nothing else, nor a second time in one task. `first`: this task
+/// put it into this box before, when the box read that. The same words between others are not the task's.
+pub fn put_once(b: &mut impl TextBox, text: &str, first: Option<Option<&str>>) -> Result<Placed> {
+    if let Some(h) = b.held() {
+        let is = stands(first.unwrap_or(Some(&h)), &h, text);
+        // What it read then is not known: it can be the task's own, so it does not go in again.
+        let maybe = first == Some(None) && times(&straight(&h), &straight(text)) > 0;
+        if is != Placed::No || maybe {
+            return Ok(is);
+        }
     }
     put(b, text)
 }
@@ -205,7 +249,7 @@ pub fn soft(text: &str, chat: bool, page: bool) -> bool {
 /// it as it was written, and then it is not sent.
 pub fn message(b: &mut impl TextBox, draft: &str, send: bool) -> Result<bool> {
     let there = if draft.contains('\n') {
-        put(b, draft)?
+        put(b, draft)? != Placed::No
     } else {
         b.keys(draft)?;
         true
@@ -217,9 +261,11 @@ pub fn message(b: &mut impl TextBox, draft: &str, send: bool) -> Result<bool> {
 }
 
 /// What the model is told after the placeholder was typed. `read`: the box could be read back.
-pub fn said(there: bool, read: bool) -> &'static str {
-    match (there, read) {
-        (true, _) => "ok; the box now holds all of the text. It is not sent.",
+pub fn said(placed: Placed, read: bool) -> &'static str {
+    match (placed, read) {
+        (Placed::Alone, _) => "ok; the box now holds all of the text. It is not sent.",
+        (Placed::Among, _) => "ok; the box now holds all of the text. It is not sent. There is other text in the box too: say so in done.",
+        (Placed::Quotes, _) => "typed, but the app changed the quotes in it. Do not type it again: call done and say so.",
         (_, true) => "typed, but the box does not hold the text as it was given. Do not type it again and delete nothing: call done and say so.",
         _ => "typed, but this box cannot be read, so it is not known if the text is there. Do not type it again: call done and say so.",
     }
@@ -431,7 +477,7 @@ mod tests {
     fn the_whole_text_goes_in_as_one_edit_and_is_read_back() {
         for (insert, paste, how) in [(true, true, "insert"), (false, true, "paste")] {
             let mut b = fake(insert, paste);
-            assert!(put(&mut b, TEXT).unwrap());
+            assert_eq!(put(&mut b, TEXT).unwrap(), Placed::Alone);
             assert_eq!(b.did, [format!("{how} {TEXT}")]);
             assert_eq!(b.held.as_deref(), Some(TEXT));
         }
@@ -440,7 +486,7 @@ mod tests {
     #[test]
     fn a_box_with_no_paste_gets_soft_line_breaks_and_no_return() {
         let mut b = fake(false, false);
-        assert!(put(&mut b, TEXT).unwrap());
+        assert_eq!(put(&mut b, TEXT).unwrap(), Placed::Alone);
         assert_eq!(b.did.iter().filter(|d| d.starts_with("shift+enter")).count(), 4);
         assert!(b.did.iter().filter(|d| d.starts_with("keys")).all(|d| !d.contains('\n')), "{:?}", b.did);
         assert_eq!(b.held.as_deref(), Some(TEXT.trim_end()));
@@ -483,26 +529,61 @@ mod tests {
     fn what_an_app_changes_on_its_own_is_still_the_text_and_a_lost_part_is_not() {
         let app = |f: fn(&str) -> String| {
             let mut b = Fake { app: f, ..fake(false, true) };
-            put(&mut b, TEXT).unwrap_or(false)
+            put(&mut b, TEXT).unwrap_or(Placed::No)
         };
-        assert!(app(|t| t.replace('\n', "\r\n")));
-        assert!(app(|t| t.replace("\n\n", "\n").trim_end().to_string()));
-        assert!(app(|t| t.replace('\n', " \u{2028}").replace(' ', "\u{a0}")));
-        assert!(app(|t| t.replacen('"', "\u{201c}", 1).replacen('"', "\u{201d}", 1)));
-        assert!(app(|t| format!("\u{feff}Draft: {t} Bye")));
-        assert!(!app(|t| t.replace("- the lid\n", "")), "a lost line");
-        assert!(!app(|t| t.replace("484", "448")), "a changed number");
-        assert!(!app(|t| t.replace('\n', " ")), "lost line breaks");
-        assert!(!app(|t| t.replace("- ", "")), "bullets");
-        assert!(!app(|t| t.chars().take(30).collect()), "cut");
-        assert!(!app(|_| String::new()), "nothing");
-        assert!(!holds("This", "is") && holds("It is.", "is") && !holds("", "") && !holds("x", "\n"));
+        let same = |f| app(f) == Placed::Alone;
+        assert!(same(|t| t.replace('\n', "\r\n")));
+        assert!(same(|t| t.replace("\n\n", "\n").trim_end().to_string()));
+        assert!(same(|t| t.replace('\n', " \u{2028}").replace(' ', "\u{a0}")));
+        assert_eq!(app(|t| format!("\u{feff}Draft: {t} Bye")), Placed::Among);
+        let no = |f| app(f) == Placed::No;
+        assert!(no(|t| t.replace("- the lid\n", "")), "a lost line");
+        assert!(no(|t| t.replace("484", "448")), "a changed number");
+        assert!(no(|t| t.replace('\n', " ")), "lost line breaks");
+        assert!(no(|t| t.replace("- ", "")), "bullets");
+        assert!(no(|t| t.chars().take(30).collect()), "cut");
+        assert!(no(|_| String::new()), "nothing");
+        assert_eq!([("This", "is"), ("It is.", "is"), ("", ""), ("x", "\n")].map(|(h, t)| times(&fold(h), &fold(t))), [0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_changed_quote_is_not_placed_and_is_not_typed_again() {
+        let curly: fn(&str) -> String = |t| t.replacen('"', "\u{201c}", 1).replacen('"', "\u{201d}", 1);
+        for held in ["", "an old draft\n"] {
+            let mut b = Fake { app: curly, held: Some(held.into()), ..fake(false, true) };
+            assert_eq!(put_once(&mut b, TEXT, None).unwrap(), Placed::Quotes);
+            assert_eq!(put_once(&mut b, TEXT, Some(Some(held))).unwrap(), Placed::Quotes);
+            assert_eq!(b.did.len(), 1, "{:?}", b.did);
+        }
+        assert!(!Placed::Quotes.ok() && Placed::Quotes.note().is_some());
+        // The model's own message is sent all the same.
+        assert!(message(&mut Fake { app: curly, ..fake(false, true) }, TEXT, true).unwrap());
+    }
+
+    #[test]
+    fn the_same_words_of_the_owner_are_not_the_task_s_text() {
+        // “call Mira” stands in the note already, in another sentence.
+        let note = "call Mira about the lid\n";
+        let mut b = Fake { held: Some(note.into()), ..fake(false, true) };
+        assert_eq!(put_once(&mut b, "call Mira", None).unwrap(), Placed::Among);
+        assert_eq!(b.held.as_deref(), Some("call Mira about the lid\ncall Mira"), "it was typed");
+        assert_eq!(put_once(&mut b, "call Mira", Some(Some(note))).unwrap(), Placed::Among);
+        assert_eq!(b.did.len(), 1, "once in one task");
+        assert!(Placed::Among.ok() && Placed::Among.note().is_some() && said(Placed::Among, true).contains("other text"));
+        // The app took it and put it nowhere: the owner's words do not make it placed, also the second time.
+        let mut b = Fake { held: Some(note.into()), app: |_| String::new(), ..fake(false, true) };
+        assert_eq!(put_once(&mut b, "call Mira", None).unwrap(), Placed::No);
+        assert_eq!(put_once(&mut b, "call Mira", Some(Some(note))).unwrap(), Placed::No);
+        // What it read before is not known: whose words they are is not either, and it does not go in twice.
+        let mut b = Fake { held: Some(note.into()), ..fake(false, true) };
+        assert_eq!(put_once(&mut b, "call Mira", Some(None)).unwrap(), Placed::No);
+        assert!(b.did.is_empty() && stands(None, "call Mira ", "call Mira") == Placed::Alone);
     }
 
     #[test]
     fn a_box_that_cannot_be_read_is_never_placed_nor_filled_twice() {
         let mut b = Fake { held: None, ..fake(false, true) };
-        assert!(!put(&mut b, TEXT).unwrap());
+        assert_eq!(put(&mut b, TEXT).unwrap(), Placed::No);
         assert_eq!(b.did.len(), 1, "{:?}", b.did);
     }
 
@@ -511,7 +592,7 @@ mod tests {
         for (insert, paste) in [(true, true), (false, true)] {
             // The box reads as it did before: the text can still come, or is where it cannot be read.
             let mut b = Fake { app: |_| String::new(), ..fake(insert, paste) };
-            assert!(!put(&mut b, TEXT).unwrap(), "not confirmed");
+            assert_eq!(put(&mut b, TEXT).unwrap(), Placed::No, "not confirmed");
             assert_eq!(b.did.len(), 1, "{:?}", b.did);
         }
     }
@@ -520,40 +601,37 @@ mod tests {
     fn a_clipboard_that_cannot_be_given_back_is_only_taken_when_nothing_else_is_safe() {
         let kept = || Fake { lends: false, ..fake(false, true) };
         let mut b = kept();
-        assert!(put(&mut b, TEXT).unwrap() && !b.did.iter().any(|d| d.starts_with("paste")), "{:?}", b.did);
+        assert!(put(&mut b, TEXT).unwrap().ok() && !b.did.iter().any(|d| d.starts_with("paste")), "{:?}", b.did);
         // Keys would go in blind there: no one sees it when a line break sends.
         let mut b = Fake { held: None, ..kept() };
-        assert!(!put(&mut b, TEXT).unwrap());
+        assert!(!put(&mut b, TEXT).unwrap().ok());
         assert_eq!(b.did, [format!("paste {TEXT}")]);
         let mut b = Fake { held: None, ..kept() };
-        assert!(!put(&mut b, "on my way").unwrap());
+        assert!(!put(&mut b, "on my way").unwrap().ok());
         assert_eq!(b.did, ["keys on my way"]);
     }
 
     #[test]
     fn the_model_is_never_told_to_empty_a_box() {
-        for (there, read) in [(true, true), (false, true), (false, false)] {
-            let s = said(there, read);
-            assert!(!s.contains("cmd+a") && (there || s.contains("Do not type it again")), "{s}");
+        for (is, read) in [(Placed::Alone, true), (Placed::Among, true), (Placed::Quotes, true), (Placed::No, true), (Placed::No, false)] {
+            let s = said(is, read);
+            assert!(!s.contains("cmd+a") && (is.ok() || s.contains("Do not type it again")), "{s}");
         }
     }
 
     #[test]
     fn a_box_that_has_the_text_does_not_get_it_again() {
         let mut b = fake(true, true);
-        assert!(put_once(&mut b, TEXT, false).unwrap() && put_once(&mut b, TEXT, false).unwrap());
-        assert_eq!(b.did.len(), 1);
+        for _ in 0..2 {
+            assert_eq!(put_once(&mut b, TEXT, None).unwrap(), Placed::Alone);
+        }
         b.held = Some(format!("Draft:\n{TEXT}"));
-        assert!(put_once(&mut b, TEXT, true).unwrap());
+        assert_eq!(put_once(&mut b, TEXT, Some(Some(""))).unwrap(), Placed::Among, "the model wrote something before it");
         assert_eq!(b.did.len(), 1);
-        assert!(put_once(&mut b, TEXT, false).unwrap(), "all of it is there, with other text");
-        assert_eq!(b.did.len(), 1);
-        // One word that stood there before the task is not the task's.
+        // Glued to a word it is not the text.
         b.held = Some("it is ok".into());
-        assert!(!put_once(&mut b, "ok", false).unwrap(), "only the old word is there: it reads okok");
+        assert_eq!(put_once(&mut b, "ok", None).unwrap(), Placed::No, "only the old word is there: it reads okok");
         assert_eq!(b.did.len(), 2);
-        b.held = Some("it is ok ".into());
-        assert!(put_once(&mut b, "ok", false).unwrap());
     }
 
     #[test]
@@ -601,11 +679,10 @@ mod tests {
     }
 
     #[test]
-    fn a_text_that_left_its_own_box_is_gone() {
+    fn a_box_is_the_same_one_when_it_grows() {
         let at = |y: f64, h: f64| Element { role: "AXTextArea".into(), label: "Message".into(), frame: (100.0, y, 400.0, h) };
-        assert!(gone(&at(500.0, 80.0), &at(560.0, 20.0), "", TEXT), "cleared, and the box is small again");
-        assert!(!gone(&at(500.0, 80.0), &at(500.0, 80.0), &format!("{TEXT} bye"), TEXT));
-        assert!(!gone(&at(500.0, 80.0), &at(100.0, 20.0), "", TEXT), "another box");
+        assert!(same_box(&at(500.0, 80.0), &at(560.0, 20.0)) && !same_box(&at(500.0, 80.0), &at(100.0, 20.0)));
+        assert_eq!(stands(Some(""), "", TEXT), Placed::No, "cleared");
     }
 
     #[cfg(target_os = "macos")]

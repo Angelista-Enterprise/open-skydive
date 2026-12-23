@@ -188,9 +188,10 @@ pub struct Agent {
     refused_click: Option<((i32, i32), String)>,
     /// The user said yes to a question about the action now running: don't ask twice. Never set by a countdown.
     confirmed: bool,
-    /// When the agent last typed text: a "Reply" or "Comment" click after
+    /// When the agent last typed text, and in which window: a "Reply" or "Comment" click after
     /// it posts that text.
     typed_at: Option<Instant>,
+    typed_in: Option<(Option<u32>, String)>,
     /// Text mode: the controls listed in the newest turn, by id (1-based), and whether the model asked for a picture.
     listed: Vec<ax::Element>,
     want_look: bool,
@@ -233,9 +234,14 @@ pub struct Agent {
 /// What belongs to one task and goes with it.
 #[derive(Default)]
 struct Kept {
-    /// The task's exact text, and the box it was put in (none any more once the owner let something be sent).
+    /// The task's exact text, and the box it was put in with what that read before (none any more once the owner let
+    /// something be sent).
     exact: Option<String>,
-    placed_in: Option<ax::Element>,
+    placed_in: Option<(ax::Element, Option<String>)>,
+    /// The window it was put in is the one that the other app is told of, wherever the task goes after it.
+    window_told: bool,
+    /// The task typed something.
+    typed: bool,
     /// The open windows the model was told of (`crate::docklane`).
     windows: Vec<docklane::Window>,
 }
@@ -545,6 +551,7 @@ impl Agent {
             refused_click: None,
             confirmed: false,
             typed_at: None,
+            typed_in: None,
             listed: Vec::new(),
             want_look: false,
             reflexes: Default::default(),
@@ -571,8 +578,7 @@ impl Agent {
     fn main_loop(&mut self) {
         while let Some(cmd) = self.later.pop_front().or_else(|| self.rx.recv().ok()) {
             let from_app = matches!(cmd, AgentCmd::FromApp(..));
-            (self.for_app, self.unsure) = (from_app, false);
-            self.kept.before(&cmd, self.asked);
+            self.begin(&cmd);
             match cmd {
                 AgentCmd::Message(t) if self.instant(&t, false) => {}
                 // A task from another app gets the same shortcut, and its result in the feed.
@@ -600,6 +606,19 @@ impl Agent {
                 crate::bridge::APP_TASKS_DONE.fetch_add(1, Ordering::SeqCst);
             }
         }
+    }
+
+    /// What `cmd` changes before it runs.
+    fn begin(&mut self, cmd: &AgentCmd) {
+        self.for_app = matches!(cmd, AgentCmd::FromApp(..));
+        self.kept.before(cmd, self.asked);
+        // With an exact text the task is never run at once (`instant`), so a bare command in its words is judged here.
+        let last = self.last_instant.as_ref().map(|(at, c)| (*at, c));
+        let presses = |line: &str| match crate::instant::parse(line.trim_matches(['(', ')']), None, last) {
+            Some(crate::instant::Cmd::Press(k)) => !guard::harmless_key(&k),
+            c => matches!(c, Some(crate::instant::Cmd::Click { .. } | crate::instant::Cmd::Type(_))),
+        };
+        self.unsure = matches!(cmd, AgentCmd::FromApp(t, Some(_)) if t.split(place::READY).next().is_some_and(|w| w.lines().any(presses)));
     }
 
     /// Keys and text go to the app the user is working in, never into Open
@@ -1087,7 +1106,7 @@ impl Agent {
                 }
             }
             self.been.extend(crate::apps::front());
-            self.shared.works_in(ax::window_in_front());
+            self.note_window();
             parts.extend(self.reflexes.look(cfg.behavior.reflexes).into_iter().map(Part::Text));
             self.seen = None;
             if let Some((mut listed, unreadable)) = self.text_turn(cfg) {
@@ -2085,7 +2104,7 @@ impl Agent {
             Action::Type { text } => {
                 let at = ax::focused();
                 let focus = at.as_ref().map(|(f, held, secure)| (f.role.as_str(), ax::field_name(f, held.as_deref()), *secure));
-                guard::only_fills(text, focus, crate::apps::front().as_deref())
+                guard::only_fills(text, focus, app_here().as_deref())
             }
             _ => false,
         }
@@ -2130,8 +2149,20 @@ impl Agent {
         self.shared.config.read().behavior.confirm_sends
     }
 
+    /// Text of an earlier task counts only in its own window: there a draft can wait that this click posts.
     fn posts_typed(&self, name: &str) -> bool {
-        self.typed_at.is_some_and(|t| t.elapsed() < TYPED_POSTS_WITHIN) && guard::submits_typed(name, || ax::web_area().is_some())
+        self.typed_at.is_some_and(|t| t.elapsed() < TYPED_POSTS_WITHIN)
+            && guard::submits_typed(name, || ax::web_area().is_some())
+            && (self.kept.typed || self.typed_in == ax::window_in_front())
+    }
+
+    fn note_typed(&mut self) {
+        (self.typed_at, self.typed_in, self.kept.typed) = (Some(Instant::now()), ax::window_in_front(), true);
+    }
+
+    /// What must be the same before and after a question about a step in the window in front.
+    fn sees(&self) -> impl PartialEq + std::fmt::Debug + use<> {
+        (ax::window_in_front(), ax::screen_key(None).map(|k| uncounted(&k)), ax::focused())
     }
 
     /// Wait for the user's OK before something that sends or posts, found
@@ -2165,7 +2196,7 @@ impl Agent {
         let see = |a: &mut Self| {
             // Our own window, where the owner may have clicked the yes, goes behind again.
             let _ = a.focus_for_keys();
-            (ax::window_in_front(), ax::screen_key(None), ax::focused())
+            a.sees()
         };
         let said = ask_about(self, see, |a| a.review(desc, reason, waits));
         if matches!(&said, ReviewOutcome::NoOwner(m) if m == MOVED) {
@@ -2180,12 +2211,12 @@ impl Agent {
         if !self.confirm_sends() {
             return None;
         }
+        let app = app_here();
         if !matches!(pressed(combo), Some((_, enigo::Key::Return | enigo::Key::Space))) {
-            return None;
+            return guard::app_key(combo, app.as_deref());
         }
         let at = ax::focused();
         let (role, name) = at.as_ref().map_or(("", ""), |(f, held, _)| (f.role.as_str(), ax::field_name(f, held.as_deref())));
-        let app = crate::apps::front();
         let why = guard::send_key(combo, role, name, app.as_deref())?;
         log::info!("guard: {combo} in {role} “{name}” ({}) sends: confirm first", app.unwrap_or_default());
         Some(why)
@@ -2260,7 +2291,12 @@ impl Agent {
             let (x, y) = self.to_screen(x, y);
             ax::app_at(x, y)
         };
-        let verdict = match guard::keep_out(&planned.action, app_at, ax::apps_with_keys).unwrap_or_else(|| guard::check(&planned)) {
+        // By the list the kind of control is known too.
+        let risky = |t: &str| {
+            let named = || self.listed.iter().filter(|e| by_id.is_some() && e.label == t);
+            if named().next().is_none() { guard::risky_click(t) } else { named().any(|e| guard::risky_on(&e.role, ax::state_of(t).0)) }
+        };
+        let verdict = match guard::keep_out(&planned.action, app_at, ax::apps_with_keys).unwrap_or_else(|| guard::check_by(&planned, risky)) {
             Verdict::Allow => match self.field_verdict(&planned) {
                 // A click into a text box named like a post button ("Comment") posts nothing, it sets the caret: it
                 // waited for an OK no one gave, and the agent hung (probe on the mini, 2026-12-21).
@@ -2390,21 +2426,36 @@ impl Agent {
         if self.shared.stop_requested() {
             return Err(Interrupted.into());
         }
-        if ax::focused().is_some_and(|(f, ..)| !ax::takes_text(&f.role)) {
+        let at = ax::focused();
+        if at.as_ref().is_some_and(|(f, ..)| !ax::takes_text(&f.role)) {
             return Ok((place::NO_BOX.into(), After::Continue));
         }
-        let before = self.shared.placed.lock().replace(false) == Some(true);
-        self.typed_at = Some(Instant::now());
+        let first = self.kept.placed_in.take().filter(|(b, _)| at.as_ref().is_some_and(|(now, ..)| place::same_box(b, now)));
+        *self.shared.placed.lock() = Some(place::Placed::No);
+        self.note_typed();
         let mut on = place::Focused::new(self.ctl_mut()?);
-        let (there, lost) = (place::put_once(&mut on, &text, before), on.lost);
+        let (placed, lost) = (place::put_once(&mut on, &text, first.as_ref().map(|(_, was)| was.as_deref())), on.lost);
         let lost = self.clipboard_lost(lost);
-        let there = there?;
-        *self.shared.placed.lock() = Some(there);
-        let at = ax::focused();
-        let read = at.as_ref().is_some_and(|(_, held, secure)| held.is_some() && !secure);
-        log::info!("exact text: {} letters, placed {there}, readable {read}", text.chars().count());
-        self.kept.placed_in = at.filter(|_| there).map(|(f, ..)| f);
-        Ok((format!("{}{lost}", place::said(there, read)), After::Continue))
+        let placed = placed?;
+        *self.shared.placed.lock() = Some(placed);
+        let now = ax::focused();
+        let read = now.as_ref().is_some_and(|(_, held, secure)| held.is_some() && !secure);
+        log::info!("exact text: {} letters, {placed:?}, readable {read}", text.chars().count());
+        self.shared.works_in(ax::window_in_front());
+        self.kept.window_told = true;
+        self.kept.placed_in = match placed {
+            // From here on, all else in the box is other text.
+            place::Placed::Alone => now.map(|(f, ..)| (f, Some(String::new()))),
+            _ => first.or(at.map(|(f, held, _)| (f, held))).or(now.map(|(f, ..)| (f, None))),
+        };
+        Ok((format!("{}{lost}", place::said(placed, read)), After::Continue))
+    }
+
+    /// Tells the other app which window the task works in: the one in front, or the one its exact text went into.
+    fn note_window(&self) {
+        if !self.kept.window_told {
+            self.shared.works_in(ax::window_in_front());
+        }
     }
 
     /// What a result adds when a paste replaced what the owner had copied, which the feed says too.
@@ -2416,15 +2467,16 @@ impl Agent {
         place::CLIPBOARD_LOST
     }
 
-    /// At the end of a task: a text that the model cleared or wrote over after it was put in is not placed. A box that
-    /// cannot be read, or the focus on another one, says nothing about it.
+    /// At the end of a task: a text that the model cleared or wrote over after it was put in is not placed, and one it
+    /// wrote beside is not alone. A box that cannot be read, or the focus on another one, says nothing about it.
     fn recheck_placed(&self) {
-        if let (Some(text), Some(at)) = (&self.kept.exact, &self.kept.placed_in)
+        if let (Some(text), Some((at, was))) = (&self.kept.exact, &self.kept.placed_in)
             && let Some((now, Some(held), _)) = ax::focused()
-            && place::gone(at, &now, &held, text)
+            && place::same_box(at, &now)
         {
-            log::info!("exact text: no longer in its box");
-            *self.shared.placed.lock() = Some(false);
+            let placed = place::stands(was.as_deref(), &held, text);
+            log::info!("exact text at the end of the task: {placed:?}");
+            *self.shared.placed.lock() = Some(placed);
         }
     }
 
@@ -2540,11 +2592,11 @@ impl Agent {
                     // posts nothing, and it waited for an OK no one gave (probe on the mini, 2026-12-21).
                     let lands_on = match &check {
                         ax::Check::Hit(e) | ax::Check::Moved { to: e, .. } | ax::Check::Wrong { under: e } if !ax::takes_text(&e.role) => {
-                            Some(ax::state_of(e.label.trim()).0.to_string())
+                            Some((e.role.as_str(), ax::state_of(e.label.trim()).0))
                         }
                         ax::Check::Hit(_) | ax::Check::Moved { .. } | ax::Check::Wrong { .. } | ax::Check::Unknown => None,
                     };
-                    if let Some(l) = lands_on.filter(|l| guard::risky_click(l) || self.posts_typed(l))
+                    if let Some((_, l)) = lands_on.filter(|(role, l)| guard::risky_on(role, l) || self.posts_typed(l))
                         && let Some(msg) = self.confirm_here(&action.describe(), &format!("Click \u{201c}{l}\u{201d}"))?
                     {
                         return ok(&msg);
@@ -2657,10 +2709,10 @@ impl Agent {
                 self.focus_for_keys()?;
                 // In a message box Return sends: only a line break at the end of the text is meant as one.
                 let (chat, page) = if text.contains('\n') {
-                    let (at, app) = (ax::focused(), crate::apps::front());
+                    let (at, app) = (ax::focused(), app_here());
                     let focus = at.as_ref().map(|(f, held, _)| (f.role.as_str(), ax::field_name(f, held.as_deref())));
                     let unread = at.is_none() && app.as_deref().is_some_and(crate::apps::is_browser);
-                    (guard::message_box(focus, app.as_deref()), unread || ax::focus_in_page())
+                    (unread || guard::message_box(focus, app.as_deref()), unread || ax::focus_in_page())
                 } else {
                     (false, false)
                 };
@@ -2685,10 +2737,10 @@ impl Agent {
                     return Err(Interrupted.into());
                 }
                 if let Some(now) = ax::set_when(text) {
-                    self.typed_at = Some(Instant::now());
+                    self.note_typed();
                     return ok(&format!("ok; the field now holds \u{201c}{now}\u{201d}"));
                 }
-                self.typed_at = Some(Instant::now());
+                self.note_typed();
                 if place::soft(text, chat, page) {
                     let mut on = place::Focused::new(self.ctl_mut()?);
                     let (there, lost) = (place::message(&mut on, draft, send), on.lost);
@@ -3195,6 +3247,24 @@ impl Agent {
             }
         }
     }
+}
+
+/// A window's title without its counters: “(3) Inbox” and “(4) Inbox” are one window.
+fn uncounted(title: &str) -> String {
+    let mut parts = title.split('(');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for p in parts {
+        match p.split_once(')').filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '+')) {
+            Some((_, rest)) => out.push_str(rest),
+            None => out.extend(["(", p]),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The app in front, as the guard knows it.
+fn app_here() -> Option<String> {
+    guard::known_as(crate::apps::front(), crate::apps::front_bundle())
 }
 
 /// Whether the guard takes a step as one that may send, pay, delete or share: the model says so, or it carries out another
@@ -3842,7 +3912,7 @@ mod stuck_tests {
     fn the_exact_text_and_the_window_numbers_stay_over_a_question_and_no_longer() {
         let after = |cmd: &AgentCmd, asked: bool| {
             let w = json!([{"id": 13, "pid": 7, "app": "Slack", "title": "Mira Bakker", "focused": false}]);
-            let mut kept = Kept { exact: Some("BOX-484 is done".into()), placed_in: None, windows: serde_json::from_value(w).unwrap() };
+            let mut kept = Kept { exact: Some("BOX-484 is done".into()), windows: serde_json::from_value(w).unwrap(), ..Kept::default() };
             kept.before(cmd, asked);
             (kept.exact, docklane::named(&kept.windows, "w13").is_some())
         };

@@ -232,8 +232,8 @@ pub struct Shared {
     /// What happened on this Mac since the last model turn, one short line each, as another app (Sundial) told
     /// it over the bridge (`note`): the next turn reads them, so the model already knows what the user was doing.
     pub notes: Mutex<std::collections::VecDeque<(std::time::Instant, String)>>,
-    /// Whether the exact text of the last task from another app is in its box, read back; None when it had none.
-    pub placed: Mutex<Option<bool>>,
+    /// How the exact text of the last task from another app stands in its box, read back; None when it had none.
+    pub placed: Mutex<Option<crate::place::Placed>>,
     /// The window the task that runs, or the last one, works in: its number, when macOS gives one, and the bundle id of
     /// its app.
     pub window: Mutex<Option<(Option<u32>, String)>>,

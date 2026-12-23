@@ -161,6 +161,18 @@ const CHAT_APPS: &[&str] = &[
     "messages", "slack", "discord", "whatsapp", "telegram", "signal", "microsoft teams", "teams", "messenger",
     "wechat", "line", "skype", "zoom", "beeper",
 ];
+/// The same apps by how their bundle id begins: a name can be translated ("Berichten").
+const CHAT_IDS: &[&str] = &[
+    "com.apple.mobilesms", "com.tinyspeck.slackmacgap", "com.hnc.discord", "net.whatsapp", "ru.keepcoder.telegram",
+    "com.tdesktop.telegram", "org.telegram.desktop", "org.whispersystems.signal", "com.microsoft.teams", "com.facebook.archon",
+    "com.tencent.xinwechat", "jp.naver.line", "com.skype.skype", "us.zoom.xos",
+];
+
+/// Keys that send or delete in one app only: its name, its bundle id, the keys, and what they do there.
+const APP_KEYS: &[(&str, &str, &[&str], &str)] = &[
+    ("mail", "com.apple.mail", &["cmd+shift+d"], "Send the mail"),
+    ("finder", "com.apple.finder", &["cmd+backspace", "cmd+delete"], "Move to the Trash"),
+];
 
 /// Field names that hold secrets or money details: typing into one is
 /// reviewed first, whatever the model said. From freefall's SENSITIVE_FIELD.
@@ -226,7 +238,20 @@ pub fn return_sends(role: &str, label: &str, app: Option<&str>) -> bool {
 }
 
 fn chat_app(app: Option<&str>) -> bool {
-    app.is_some_and(|a| CHAT_APPS.contains(&a.to_lowercase().trim()))
+    let app = app.unwrap_or_default().trim().to_lowercase();
+    CHAT_APPS.contains(&app.as_str()) || CHAT_IDS.iter().any(|id| app.starts_with(id))
+}
+
+/// The app in front as the rules here take it (`app`): by its bundle id when they have one for it, else by its name.
+pub fn known_as(name: Option<String>, bundle: Option<String>) -> Option<String> {
+    bundle.filter(|b| chat_app(Some(b)) || APP_KEYS.iter().any(|(_, id, ..)| b.eq_ignore_ascii_case(id))).or(name)
+}
+
+/// Why `combo` sends or deletes in this app, whatever has the focus.
+pub fn app_key(combo: &str, app: Option<&str>) -> Option<String> {
+    let (app, keys) = (app?.trim().to_lowercase(), pressed(combo));
+    let hit = |(name, id, combos, _): &&(&str, &str, &[&str], &str)| (app == *name || app == *id) && combos.iter().any(|c| pressed(c) == keys);
+    APP_KEYS.iter().find(hit).map(|(.., why)| why.to_string())
 }
 
 /// Whether Return sends where typed text goes: the box in focus (its role and name) says so, or in a chat app no box
@@ -256,8 +281,9 @@ pub fn only_fills(text: &str, focus: Option<(&str, &str, bool)>, app: Option<&st
 /// Why pressing `combo` with this element focused sends, posts or deletes
 /// something, so it needs an OK first. None for an ordinary key.
 ///
-/// - Return in a message box (or any text box in a chat app, also one that cannot be read) sends it.
-/// - Cmd+Return or Ctrl+Return in any text box sends it in most apps
+/// - Return in a message box (or any text box in a chat app, also one that cannot be read) sends it. In a browser it
+///   can when nothing says what has the focus.
+/// - Cmd+Return or Ctrl+Return in any text box, or where no box can be read, sends it in most apps
 ///   (Gmail, LinkedIn, X, Slack's edit box), except search and address bars.
 /// - Return or Space on a focused button presses it, so a button named
 ///   like "Post" counts.
@@ -265,17 +291,19 @@ pub fn send_key(combo: &str, role: &str, label: &str, app: Option<&str>) -> Opti
     let (held, key) = pressed(combo)?;
     let enter = key == Key::Return;
     let place = if label.trim().is_empty() { "the text box".to_string() } else { format!("\u{201c}{}\u{201d}", label.trim()) };
-    if (enter || key == Key::Space) && !text_entry(role) && risky_click(label) {
+    if (enter || key == Key::Space) && risky_on(role, label) {
         return Some(format!("Press \u{201c}{}\u{201d}", label.trim()));
     }
     if !enter {
         return None;
     }
+    let page = role.is_empty() && app.is_some_and(crate::apps::is_browser);
+    let boxed = text_entry(role) || matches!(role, "" | "AXGroup" | "AXWebArea");
     match held.as_slice() {
-        [] if message_box(Some((role, label)), app) => Some(format!("Press Return to send what is in {place}")),
+        [] if page || message_box(Some((role, label)), app) => Some(format!("Press Return to send what is in {place}")),
         [first @ (Key::Meta | Key::Control), ..]
             if message_box(Some((role, label)), app)
-                || text_entry(role) && role != "AXSearchField" && !words(label).iter().any(|x| LOOKUP_FIELD_WORDS.contains(&x.as_str())) =>
+                || boxed && role != "AXSearchField" && !words(label).iter().any(|x| LOOKUP_FIELD_WORDS.contains(&x.as_str())) =>
         {
             Some(format!("Press {} to send what is in {place}", if *first == Key::Meta { "\u{2318}Return" } else { "Ctrl+Return" }))
         }
@@ -297,6 +325,22 @@ pub fn risky_click(target: &str) -> bool {
     }
     let joined = format!(" {} ", words.join(" "));
     RISKY_CLICK_PHRASES.iter().any(|p| joined.contains(&format!(" {p} ")))
+}
+
+/// [`risky_click`] for a control of a known `role`. A row, a tab, a heading, a text box or a file named like that only
+/// opens or takes the caret (a mail “Payment received”), and so does a long label that is no button's. With no role the
+/// name alone decides.
+pub fn risky_on(role: &str, name: &str) -> bool {
+    const SHORT: usize = 4;
+    // Not a link: “Pay at example.com”.
+    let file = || role != "AXLink" && name.trim().rsplit_once('.').is_some_and(|(_, e)| (1..=5).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric()));
+    let judged = match role {
+        "" | "AXFound" | "AXButton" | "AXMenuItem" | "AXMenuButton" | "AXPopUpButton" | "AXMenuBarItem" => true,
+        // A tab of a window is a radio button.
+        "AXRow" | "AXCell" | "AXHeading" | "AXTab" | "AXRadioButton" => false,
+        r => !text_entry(r) && name.split_whitespace().count() <= SHORT && !file(),
+    };
+    judged && risky_click(name)
 }
 
 /// Buttons that only open, look up or leave something, in the owner's two languages.
@@ -341,6 +385,11 @@ pub fn runs_at_once(cmd: &Cmd, focus: Option<(&str, &str, bool)>, under: Option<
 }
 
 pub fn check(p: &Planned) -> Verdict {
+    check_by(p, risky_click)
+}
+
+/// [`check`] when more than its name can be known of what a click goes to: `risky` judges it.
+pub fn check_by(p: &Planned, risky: impl Fn(&str) -> bool) -> Verdict {
     match &p.action {
         Action::Type { text } => {
             let lower = text.to_lowercase();
@@ -368,7 +417,7 @@ pub fn check(p: &Planned) -> Verdict {
                 }
             }
         }
-        Action::Click { target: Some(t), .. } if !p.sensitive && risky_click(t) => {
+        Action::Click { target: Some(t), .. } if !p.sensitive && risky(t) => {
             // The model didn't flag it, but the name says it can't be undone.
             log::info!("guard: \u{201c}{t}\u{201d} sends, deletes or pays: confirm first");
             return Verdict::Confirm(format!("Click \u{201c}{t}\u{201d}"));
@@ -658,6 +707,31 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_sends_where_no_box_can_be_read_waits_for_an_ok() {
+        for app in ["Mail", "Google Chrome", "Notes"] {
+            assert!(["cmd+enter", "ctrl+enter", "cmd+shift+enter"].iter().all(|k| send_key(k, "", "", Some(app)).is_some()), "{app}");
+        }
+        assert!(send_key("cmd+enter", "AXWebArea", "Inbox", Some("Safari")).is_some());
+        assert!(send_key("enter", "", "", Some("Safari")).is_some());
+        assert_eq!(send_key("enter", "", "", Some("Notes")), None);
+        assert_eq!(send_key("enter", "AXWebArea", "Inbox", Some("Safari")), None, "read: no box has the focus");
+        assert_eq!(send_key("cmd+enter", "AXButton", "Next", Some("Safari")), None);
+    }
+
+    #[test]
+    fn an_app_is_known_by_its_bundle_id_whatever_its_name() {
+        let known = |name: &str, bundle: &str| known_as(Some(name.into()), Some(bundle.into()));
+        for (name, id) in [("Berichten", "com.apple.MobileSMS"), ("Work chat", "com.tinyspeck.slackmacgap"), ("T", "com.microsoft.teams2")] {
+            assert!(send_key("enter", "AXTextField", "", known(name, id).as_deref()).is_some(), "{name}");
+        }
+        assert_eq!(known("Safari", "com.apple.Safari").as_deref(), Some("Safari"));
+        assert_eq!(known("Slack", "com.apple.Safari.WebApp.1").as_deref(), Some("Slack"), "a web app of that name");
+        assert!(app_key("shift+cmd+D", known("Post", "com.apple.mail").as_deref()).is_some() && app_key("cmd+shift+d", Some("Mail")).is_some());
+        assert!(["cmd+backspace", "cmd+delete"].iter().all(|k| app_key(k, Some("com.apple.finder")).is_some()));
+        assert!(["cmd+d", "cmd+backspace"].iter().all(|k| app_key(k, Some("Mail")).is_none()) && app_key("cmd+backspace", Some("Notes")).is_none());
+    }
+
+    #[test]
     fn return_on_a_focused_post_button_presses_it() {
         assert!(send_key("return", "AXButton", "Post", None).is_some());
         assert!(send_key("space", "AXButton", "Send", None).is_some());
@@ -716,6 +790,21 @@ mod tests {
             assert!(!risky_click(t), "{t}");
             assert_eq!(check(&planned(click(t), false)), Verdict::Allow, "{t}");
         }
+    }
+
+    #[test]
+    fn a_risky_word_in_a_row_or_a_long_label_is_no_button() {
+        for role in ["AXRow", "AXCell", "AXHeading", "AXTab", "AXRadioButton", "AXTextArea"] {
+            assert!(["Payment received", "Trash", "Deel 2", "Send"].iter().all(|n| !risky_on(role, n)), "{role}");
+        }
+        let long = "Payment received for BOX-484 from Mira Bakker";
+        assert!(!risky_on("AXLink", long) && !risky_on("AXStaticText", long) && !risky_on("AXImage", "payment.pdf"));
+        // A button, a menu item, a short name of any other kind, and what no one knows the kind of.
+        for role in ["", "AXFound", "AXButton", "AXMenuItem"] {
+            assert!(risky_on(role, long) && risky_on(role, "Send"), "{role}");
+        }
+        assert!(risky_on("AXLink", "Delete") && risky_on("AXGroup", "Move to Trash") && risky_on("AXImage", "Send") && risky_on("AXLink", "Pay at example.com"));
+        assert!(!risky_on("AXButton", "Save") && send_key("return", "AXRow", "Payment received", Some("Mail")).is_none());
     }
 
     #[test]

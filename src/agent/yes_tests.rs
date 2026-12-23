@@ -131,6 +131,135 @@ fn a_review_says_whether_the_owner_said_yes() {
     assert_eq!(a.review("Click", "Send", true), ReviewOutcome::Passed);
 }
 
+/// Whether this step, on that screen, waits for a yes that does not come (and then sends nothing).
+fn waits(on: &Screen, tool: &ToolCall) -> bool {
+    let (mut a, tx) = agent(on.clone());
+    let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(tool));
+    assert_eq!(asked.is_empty(), !hands(&a).is_empty(), "{tool:?}: {said}");
+    asked.iter().any(|r| r.waits)
+}
+
+#[test]
+fn a_key_that_sends_or_deletes_waits_for_a_yes_where_no_box_can_be_read() {
+    let on = |app, bundle, focus| Screen { app, bundle, window: 7, title: "BOX-484".into(), focus, under: None };
+    let key = |k: &str| call("key", json!({"combo": k}));
+    let typed = |t: &str| call("type_text", json!({"text": t}));
+    let safari = |focus| on("Safari", "com.apple.Safari", focus);
+    for step in [key("enter"), key("cmd+enter"), key("ctrl+enter"), typed("BOX-484 is done\n")] {
+        assert!(waits(&safari(None), &step), "{step:?}");
+    }
+    let address = safari(boxed("AXTextField", "Address and search bar", ""));
+    assert!(![key("enter"), key("cmd+enter"), typed("puzzlebox-studio\n")].iter().any(|s| waits(&address, s)));
+    let notes = on("Notes", "com.apple.Notes", None);
+    assert!(waits(&notes, &key("cmd+enter")) && ![key("enter"), key("cmd+backspace"), key("cmd+shift+d")].iter().any(|s| waits(&notes, s)));
+    // By the bundle id: the names are the Dutch ones.
+    assert!(waits(&on("Berichten", "com.apple.MobileSMS", boxed("AXTextField", "", "hi")), &key("enter")));
+    assert!(waits(&on("Mail", "com.apple.mail", boxed("AXTextField", "Subject", "")), &key("cmd+shift+d")));
+    assert!(waits(&on("Finder", "com.apple.finder", None), &key("cmd+backspace")));
+}
+
+#[test]
+fn a_bare_key_of_another_app_is_judged_with_an_exact_text_too() {
+    let (mut a, tx) = agent(Screen { app: "Notes", bundle: "com.apple.Notes", focus: boxed("AXTextArea", "", ""), ..Screen::default() });
+    let task = |task: &str, said: &str| AgentCmd::FromApp(place::ask(task, said, "the lid"), Some(place::Exact("the lid".into())));
+    for (t, said, unsure) in [
+        ("press enter", "", true),
+        ("press cmd enter", "send it", true),
+        ("click", "", true),
+        ("put it in the note", "", false),
+        ("press tab", "", false),
+    ] {
+        a.begin(&task(t, said));
+        assert_eq!(a.unsure, unsure, "{t}");
+    }
+    a.begin(&task("press enter", ""));
+    let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&call("key", json!({"combo": "enter"}))));
+    assert!(said.starts_with("not run: ") && asked[0].waits && hands(&a).is_empty(), "{said}");
+    // Without one the shortcut itself gives it to the model.
+    let bare = AgentCmd::FromApp("press enter".into(), None);
+    a.begin(&bare);
+    assert!(!a.unsure);
+    assert!(!a.instant("press enter", true));
+    assert!(a.unsure);
+    a.begin(&AgentCmd::Message("put it in".into()));
+    assert!(!a.unsure);
+}
+
+#[test]
+fn a_listed_row_or_tab_with_a_risky_word_is_clicked_with_no_question() {
+    let el = |role: &str, label: &str, y: f64| ax::Element { role: role.into(), label: label.into(), frame: (10.0, y, 200.0, 20.0) };
+    let clicks = |role: &str, label: &str| {
+        let on = el(role, label, 10.0);
+        let (mut a, tx) = agent(Screen { app: "Mail", bundle: "com.apple.mail", window: 3, under: Some(on.clone()), ..Screen::default() });
+        a.listed = vec![on, el("AXButton", "Get Mail", 60.0)];
+        let (_, asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&call("click", json!({"id": 1, "target": label}))));
+        assert_eq!(asked.is_empty(), !hands(&a).is_empty(), "{role} {label}");
+        asked.is_empty()
+    };
+    assert!(clicks("AXRow", "Payment received") && clicks("AXRow", "Trash: selected") && clicks("AXRadioButton", "Deel 2"));
+    assert!(!clicks("AXButton", "Send") && !clicks("AXButton", "Trash") && !clicks("AXGroup", "Versturen"));
+}
+
+#[test]
+fn a_counter_in_the_title_does_not_cost_the_owner_s_yes() {
+    let titled = |title: &str| {
+        let (a, _tx) = agent(Screen { title: title.into(), ..slack() });
+        a.sees()
+    };
+    assert_eq!(titled("(3) Inbox"), titled("(4) Inbox"));
+    assert_eq!(titled("Inbox"), titled("Inbox (99+)"));
+    assert_ne!(titled("Mira Bakker"), titled("puzzlebox-studio"));
+    assert_ne!(titled("BOX (lid)"), titled("BOX (hinge)"));
+    assert_eq!(uncounted("Slack | (2) BOX-484 (lid"), "Slack | BOX-484 (lid");
+}
+
+#[test]
+fn text_of_an_earlier_task_counts_only_in_the_window_it_was_typed_in() {
+    let page = |window| Screen { app: "Safari", bundle: "com.apple.Safari", window, focus: boxed("AXTextField", "Name", ""), ..Screen::default() };
+    let (mut a, _tx) = agent(page(5));
+    let new = |a: &mut Agent| a.begin(&AgentCmd::FromApp("click Reply".into(), None));
+    new(&mut a);
+    assert!(!a.posts_typed("Reply"), "nothing typed");
+    a.execute_inner(&call("type_text", json!({"text": "BOX-484 is done"})));
+    assert!(a.posts_typed("Reply"));
+    show(page(6));
+    assert!(a.posts_typed("Reply"), "one task, more windows: the button can be in a dialog");
+    new(&mut a);
+    assert!(!a.posts_typed("Reply"), "the next task, in another window");
+    show(page(5));
+    assert!(a.posts_typed("Reply"), "back where the draft waits");
+}
+
+#[test]
+fn the_window_told_is_the_one_the_exact_text_is_in() {
+    use crate::place::Placed;
+    // The box holds the text already, so nothing is typed.
+    let note = |window, held: &str| Screen { app: "Notes", bundle: "com.apple.Notes", window, focus: boxed("AXTextArea", "", held), ..Screen::default() };
+    let (mut a, _tx) = agent(note(41, "the lid"));
+    a.shared.works_in(Some((Some(7), "com.apple.Safari".into())));
+    a.begin(&AgentCmd::FromApp("put it in the note".into(), Some(place::Exact("the lid".into()))));
+    let (said, _) = a.execute_inner(&call("type_text", json!({"text": "EXACT_TEXT"})));
+    let told = |a: &Agent| (a.shared.window.lock().clone(), *a.shared.placed.lock());
+    let window = Some((Some(41), "com.apple.Notes".to_string()));
+    assert!(said.starts_with("ok; ") && hands(&a).is_empty(), "{said}");
+    assert_eq!(told(&a), (window.clone(), Some(Placed::Alone)));
+    // The task goes on in another window: the turns after it change neither.
+    show(note(52, "other notes"));
+    a.note_window();
+    assert_eq!(told(&a).0, window);
+    // The model wrote more in the box, or cleared it.
+    for (held, is) in [("the lid and the hinge", Placed::Among), ("", Placed::No)] {
+        show(note(41, held));
+        a.recheck_placed();
+        assert_eq!(told(&a).1, Some(is), "{held}");
+    }
+    // The next task works where it works.
+    a.begin(&AgentCmd::FromApp("open Safari".into(), None));
+    show(note(52, ""));
+    a.note_window();
+    assert_eq!(told(&a).0, Some((Some(52), "com.apple.Notes".into())));
+}
+
 #[test]
 fn a_tool_that_sends_or_deletes_waits_for_a_yes() {
     let tool = |name: &str| mcp::McpTool {

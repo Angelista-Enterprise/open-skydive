@@ -85,6 +85,18 @@ pub fn front() -> Option<String> {
     None
 }
 
+/// The bundle id of the app in front.
+pub fn front_bundle() -> Option<String> {
+    #[cfg(all(test, target_os = "macos"))]
+    if let Some(s) = crate::ax::made_up::screen() {
+        return Some(s.bundle.into());
+    }
+    #[cfg(target_os = "macos")]
+    return bundle_of(front_pid()?);
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 /// The process id of the app in front.
 #[cfg(target_os = "macos")]
 pub fn front_pid() -> Option<i32> {

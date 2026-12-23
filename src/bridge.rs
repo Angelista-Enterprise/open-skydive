@@ -171,7 +171,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             *last = Some((std::time::Instant::now(), done));
             drop(last);
             shared.push_feed(crate::shared::FeedKind::System, format!("From another app: {text}"));
-            *shared.placed.lock() = exact.map(|_| false);
+            *shared.placed.lock() = exact.map(|_| crate::place::Placed::No);
             *shared.window.lock() = None;
             let _ = agent.send(AgentCmd::FromApp(text, exact.map(|e| crate::place::Exact(e.into()))));
             let mut reply = json!({"ok": true, "note": "started; poll skydive_status", "done": done});
@@ -213,7 +213,10 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 "feed": feed
             });
             if let Some(placed) = *shared.placed.lock() {
-                reply["placed"] = json!(placed);
+                reply["placed"] = json!(placed.ok());
+                if let Some(note) = placed.note() {
+                    reply["placed_note"] = json!(note);
+                }
             }
             if let Some((id, bundle)) = shared.window.lock().as_ref() {
                 reply["window"] = json!({"id": id, "bundle": bundle});
@@ -472,8 +475,12 @@ mod tests {
         assert_eq!(exact.0, text);
         assert!(task.starts_with("open Slack\n(draft it for Mira Bakker)\n") && !task.contains("hinge"), "{task}");
         assert_eq!(status()["placed"], false, "not before it is read back");
-        *shared.placed.lock() = Some(true);
-        assert_eq!(status()["placed"], true);
+        use crate::place::Placed;
+        for (is, placed, note) in [(Placed::Quotes, false, true), (Placed::Among, true, true), (Placed::Alone, true, false)] {
+            *shared.placed.lock() = Some(is);
+            let s = status();
+            assert_eq!((&s["placed"], s.get("placed_note").is_some()), (&json!(placed), note), "{is:?}");
+        }
         assert_eq!(handle(&shared, &tx, &json!({"op": "wait", "after": 0}))["placed"], true);
 
         for bad in [json!(""), json!(" \n"), json!(7), json!(["a"]), json!("a\u{0}b"), json!("\u{1b}[A"), json!("x".repeat(4001))] {
