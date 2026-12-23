@@ -486,9 +486,12 @@ mod tests {
         let _one = TASKS.lock();
         ended();
         shared.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        let gnomon = || shared.works_in(Some((Some(7), "dev.sundial-rust.gnomon".into())));
+        gnomon();
         assert!(ask("status").get("window").is_none(), "not known yet");
         for id in [Some(412), None] {
-            *shared.window.lock() = Some((id, "com.example.studio".into()));
+            shared.works_in(Some((id, "com.example.studio".into())));
+            gnomon();
             for op in ["status", "wait"] {
                 assert_eq!(ask(op)["window"], json!({"id": id, "bundle": "com.example.studio"}), "{op}");
             }

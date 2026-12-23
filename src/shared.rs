@@ -344,6 +344,14 @@ impl Shared {
         self.repaint();
     }
 
+    /// The task works in `window` now. Gnomon's sheet or Docklane's panel can have the keyboard for a moment (a task
+    /// starts there); the hands never work in one, so the window before it stays.
+    pub fn works_in(&self, window: Option<(Option<u32>, String)>) {
+        if !window.as_ref().is_some_and(|(_, app)| crate::guard::kept_out(app)) {
+            *self.window.lock() = window;
+        }
+    }
+
     pub fn stop_requested(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
     }
