@@ -55,7 +55,7 @@ PLIST
 
 # Sign with the stable local identity (scripts/make-signing-cert.sh) so macOS
 # keeps the permissions across rebuilds; fall back to an ad-hoc signature.
-IDENTITY="Open Skydive Local Signing"
+IDENTITY="${OPEN_SKYDIVE_SIGN:-Open Skydive Local Signing}"
 if security find-certificate -c "$IDENTITY" >/dev/null 2>&1 \
   && codesign --force --deep --sign "$IDENTITY" "$APP" >/dev/null 2>&1; then
   echo "Signed with $IDENTITY"
