@@ -96,6 +96,25 @@ enum ReviewOutcome {
     NoOwner(String),
 }
 
+/// How long the screen gets after a yes to be as it was: the question itself can have the keyboard for a moment.
+const BACK: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 2000 });
+const MOVED: &str = "not done: the window, its text box or the text in it changed while this waited for the owner's OK, so the OK was for another screen. Look at what is in front now; if the step is still right there, do it again and the owner is asked again.";
+
+/// Asks, and takes a yes only for what was there when it was asked (`see`). In the meantime the owner can open another
+/// chat, and the same Return would send there. Then it is not done, and the model's next try asks with what is there.
+fn ask_about<A, S: PartialEq>(on: &mut A, see: impl Fn(&mut A) -> S, ask: impl Fn(&mut A) -> ReviewOutcome) -> ReviewOutcome {
+    let before = see(on);
+    let said = ask(on);
+    let end = Instant::now() + BACK;
+    while matches!(said, ReviewOutcome::Approved) && see(on) != before {
+        if Instant::now() > end {
+            return ReviewOutcome::NoOwner(MOVED.into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    said
+}
+
 /// What the model is told when an action that waits for the owner's OK is not run because no OK came: `waited` is the
 /// wait in seconds, None when `unattended = deny` refused it at once. It starts "not run: " (the answer's `Not run.`)
 /// and says what can be done instead, so a small model does not try it again.
@@ -2083,7 +2102,7 @@ impl Agent {
             return Ok(None);
         }
         log::info!("guard: {reason}: waiting for an OK");
-        match self.review(what, reason, true) {
+        match self.review_here(what, reason, true) {
             ReviewOutcome::Approved => {
                 self.confirmed = true;
                 self.placed_in = None;
@@ -2098,6 +2117,21 @@ impl Agent {
             ReviewOutcome::Stopped => Err(Interrupted.into()),
             ReviewOutcome::NoOwner(msg) => Ok(Some(msg)),
         }
+    }
+
+    /// `review` for a step that goes to the window in front.
+    fn review_here(&mut self, desc: &str, reason: &str, waits: bool) -> ReviewOutcome {
+        let see = |a: &mut Self| {
+            // Our own window, where the owner may have clicked the yes, goes behind again.
+            let _ = a.focus_for_keys();
+            (ax::window_in_front(), ax::screen_key(None), ax::focused())
+        };
+        let said = ask_about(self, see, |a| a.review(desc, reason, waits));
+        if matches!(&said, ReviewOutcome::NoOwner(m) if m == MOVED) {
+            self.shared.push_feed(FeedKind::System, format!("Not done, the window or its text changed after the question: {reason}"));
+            self.log("review", &format!("not run, another screen after the yes: {reason}"));
+        }
+        said
     }
 
     /// Why this key, with what is focused now, sends or posts something.
@@ -2205,7 +2239,9 @@ impl Agent {
             Verdict::Confirm(reason) => (Some(reason), true),
         };
         if let Some(reason) = reason {
-            match self.review(&desc, &reason, waits) {
+            let here = matches!(planned.action, Action::Click { .. } | Action::Type { .. } | Action::Key { .. } | Action::Drag { .. });
+            let said = if here { self.review_here(&desc, &reason, waits) } else { self.review(&desc, &reason, waits) };
+            match said {
                 ReviewOutcome::Approved => {
                     self.confirmed = true;
                     self.placed_in = None;
@@ -3710,6 +3746,30 @@ mod stuck_tests {
         ] {
             assert!(ran_keys(&turn(none)).0.is_empty(), "{none}");
         }
+    }
+
+    #[test]
+    fn a_yes_is_only_for_the_screen_it_was_asked_on() {
+        /// The screens as they are seen one after the other (the last one stays), and how often the owner was asked.
+        struct Owner(Vec<(&'static str, &'static str)>, usize, bool);
+        fn run(on: &mut Owner) -> ReviewOutcome {
+            let see = |o: &mut Owner| if o.0.len() > 1 { o.0.remove(0) } else { o.0[0] };
+            ask_about(on, see, |o| {
+                o.1 += 1;
+                if o.2 { ReviewOutcome::Approved } else { ReviewOutcome::Cancelled }
+            })
+        }
+        let mira = ("Slack | Mira Bakker", "BOX-484 is done");
+        assert!(matches!(run(&mut Owner(vec![mira], 0, true)), ReviewOutcome::Approved));
+        for other in [("Slack | puzzlebox-studio", "BOX-484 is done"), ("Slack | Mira Bakker", "")] {
+            let mut on = Owner(vec![mira, other], 0, true);
+            assert!(matches!(run(&mut on), ReviewOutcome::NoOwner(m) if m.starts_with("not done: ")), "{other:?}");
+            assert!(matches!(run(&mut on), ReviewOutcome::Approved) && on.1 == 2, "asked again, for what is there now");
+        }
+        let mut on = Owner(vec![mira, ("Gnomon | ", ""), mira], 0, true);
+        assert!(matches!(run(&mut on), ReviewOutcome::Approved), "the question was in front for a moment");
+        let mut on = Owner(vec![mira, ("Notes | ", "")], 0, false);
+        assert!(matches!(run(&mut on), ReviewOutcome::Cancelled));
     }
 
     #[test]
