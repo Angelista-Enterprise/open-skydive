@@ -37,11 +37,12 @@ A `text` line is words on screen, not a control.";
 pub const LOOK: &str = " When the list does not show what you need, call look: the next turn then has a screenshot.\n";
 
 /// Said on a turn with nothing to list, to a model that gets no picture. An app with no window open is named with what
-/// opens one: a 35B was told to wait and waited (bench 2026-12-21).
+/// opens one: a 35B was told to wait and waited (bench 2026-12-21). The other app comes first: with cmd+o first, a 35B
+/// spent 30 steps in the Open panel on a file that a Finder window showed (bench 2026-12-23).
 pub fn nothing_listed(window: Option<&str>) -> String {
     match window.map(|w| w.split_once(" | ").unwrap_or((w, ""))) {
         Some((app, "")) if !app.is_empty() => format!(
-            "The screen now: {app} is in front with no window open (or it is still opening one). Open a window or a file in it (cmd+n, cmd+o), or go to another app with open_app."
+            "The screen now: {app} is in front with no window open (or it is still opening one). If what the task needs next is in another app or its window, go there with open_app. Else open a window or a file here (cmd+n, cmd+o)."
         ),
         _ => "The screen now: no controls are listed yet (an app may still be opening). Wait, then go on.".into(),
     }
@@ -593,6 +594,8 @@ mod tests {
         let none = Around { window: Some("Finder | ".into()), ..Around::default() };
         assert_eq!(changes(&rows, &[], &a, &none, true, false).unwrap(), "Since your last action: the window closed; Finder has no window open now");
         assert!(nothing_listed(Some("TextEdit | ")).contains("TextEdit is in front with no window open") && nothing_listed(None).contains("Wait"));
+        let said = nothing_listed(Some("TextEdit | "));
+        assert!(said.find("open_app") < said.find("cmd+o"), "{said}");
     }
 
     #[test]
