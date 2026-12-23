@@ -2018,7 +2018,7 @@ impl Agent {
             return Verdict::Allow;
         }
         match &planned.action {
-            Action::Click { target: Some(t), .. } if self.typed_recently() && guard::submits_typed(t) => {
+            Action::Click { target: Some(t), .. } if self.posts_typed(t) => {
                 log::info!("guard: \u{201c}{t}\u{201d} after typing posts the text: confirm first");
                 Verdict::Confirm(format!("Click \u{201c}{t}\u{201d} to post what was typed"))
             }
@@ -2033,8 +2033,8 @@ impl Agent {
         self.shared.config.read().behavior.confirm_sends
     }
 
-    fn typed_recently(&self) -> bool {
-        self.typed_at.is_some_and(|t| t.elapsed() < TYPED_POSTS_WITHIN)
+    fn posts_typed(&self, name: &str) -> bool {
+        self.typed_at.is_some_and(|t| t.elapsed() < TYPED_POSTS_WITHIN) && guard::submits_typed(name, || ax::web_area().is_some())
     }
 
     /// Wait for the user's OK before something that sends or posts, found
@@ -2410,7 +2410,7 @@ impl Agent {
                         }
                         ax::Check::Hit(_) | ax::Check::Moved { .. } | ax::Check::Wrong { .. } | ax::Check::Unknown => None,
                     };
-                    if let Some(l) = lands_on.filter(|l| guard::risky_click(l) || (self.typed_recently() && guard::submits_typed(l)))
+                    if let Some(l) = lands_on.filter(|l| guard::risky_click(l) || self.posts_typed(l))
                         && let Some(msg) = self.confirm_here(&action.describe(), &format!("Click \u{201c}{l}\u{201d}"))?
                     {
                         return ok(&msg);

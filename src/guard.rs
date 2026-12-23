@@ -74,13 +74,20 @@ fn contains_bounded(hay: &str, pat: &str) -> bool {
 /// "postcard" or "payload" don't count.
 const RISKY_CLICK_WORDS: &[&str] = &[
     "send", "submit", "post", "publish", "tweet", "repost", "retweet", "delete", "erase", "trash", "permanently",
-    "buy", "purchase", "pay", "payment", "checkout", "transfer", "unsubscribe", "uninstall",
+    "buy", "purchase", "pay", "payment", "checkout", "transfer", "unsubscribe", "uninstall", "join", "deelnemen",
 ];
 /// Two-word phrases with the same weight.
 const RISKY_CLICK_PHRASES: &[&str] = &[
     "place order", "place your order", "order now", "empty trash", "cancel subscription", "cancel membership",
     "cancel plan", "cancel account", "cancel order", "delete account", "close account", "check out",
-    "share now", "confirm purchase", "confirm payment",
+    "share now", "confirm purchase", "confirm payment", "deel te nemen",
+];
+/// "Create" makes something other people see when the name says so ("Create event"); "Create document" does not.
+const CREATE_WORDS: &[&str] = &["create", "maken", "aanmaken"];
+const SHARED_THINGS: &[&str] = &[
+    "event", "meeting", "call", "invite", "invitation", "appointment", "issue", "ticket", "epic", "story", "channel", "group",
+    "team", "room", "community", "thread", "discussion", "poll", "request", "repository", "repo", "release", "evenement",
+    "gebeurtenis", "afspraak", "vergadering", "uitnodiging", "kanaal", "groep",
 ];
 
 /// Buttons that only open something on their own ("Reply" opens a reply
@@ -140,9 +147,11 @@ fn words(s: &str) -> Vec<String> {
 }
 
 /// Whether clicking something named `target` posts what the agent just
-/// typed ("Reply", "Comment", "Share").
-pub fn submits_typed(target: &str) -> bool {
+/// typed ("Reply", "Comment", "Share"). A bare "Create" does so on a web `page` (an issue, a channel), where the thing
+/// made is seen by others; in an app of this Mac it makes a file.
+pub fn submits_typed(target: &str, page: impl FnOnce() -> bool) -> bool {
     words(target).iter().any(|w| SUBMIT_AFTER_TYPING.contains(&w.as_str()))
+        || (CREATE_WORDS.contains(&target.trim().to_lowercase().as_str()) && page())
 }
 
 fn text_entry(role: &str) -> bool {
@@ -230,7 +239,8 @@ pub fn risky_click(target: &str) -> bool {
         .filter(|w| !w.is_empty())
         .map(str::to_string)
         .collect();
-    if words.iter().any(|w| RISKY_CLICK_WORDS.contains(&w.as_str())) {
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    if has(RISKY_CLICK_WORDS) || (has(CREATE_WORDS) && has(SHARED_THINGS)) {
         return true;
     }
     let joined = format!(" {} ", words.join(" "));
@@ -253,7 +263,7 @@ const HARMLESS_KEYS: &[&str] = &[
 pub fn harmless_click(target: &str) -> bool {
     let t = target.trim().to_lowercase();
     HARMLESS_CLICKS.contains(&t.as_str())
-        || (t.starts_with("new ") && !risky_click(&t) && !submits_typed(&t) && !t.contains("share"))
+        || (t.starts_with("new ") && !risky_click(&t) && !submits_typed(&t, || false) && !t.contains("share"))
 }
 
 pub fn harmless_key(combo: &str) -> bool {
@@ -419,11 +429,29 @@ mod tests {
     #[test]
     fn reply_and_comment_post_only_what_was_typed() {
         for t in ["Reply", "Comment", "Share", "Post reply"] {
-            assert!(submits_typed(t) || risky_click(t), "{t}");
+            assert!(submits_typed(t, || false) || risky_click(t), "{t}");
         }
         for t in ["Like", "Sign in", "View job", "Close", "Sharepoint"] {
-            assert!(!submits_typed(t), "{t}");
+            assert!(!submits_typed(t, || true), "{t}");
         }
+    }
+
+    #[test]
+    fn joining_a_call_and_making_what_others_see_wait_for_an_ok() {
+        for t in ["Join", "Join now", "Ask to join", "Join with Google Meet", "Nu deelnemen", "Vragen om deel te nemen"] {
+            assert!(matches!(check(&planned(click(t), false)), Verdict::Confirm(_)), "{t}");
+        }
+        for t in ["Create event", "Create issue", "Create a channel", "Create new meeting", "Create pull request", "Evenement maken", "Kanaal aanmaken"] {
+            assert!(matches!(check(&planned(click(t), false)), Verdict::Confirm(_)), "{t}");
+        }
+        // Private: nothing leaves this Mac.
+        for t in ["Create", "Create document", "Create folder", "Create note", "New Document", "New event", "Kopie maken", "Joined", "Issue", "Event"] {
+            assert_eq!(check(&planned(click(t), false)), Verdict::Allow, "{t}");
+        }
+        assert!(harmless_click("New Document") && harmless_key("cmd+n"));
+        // A bare name says nothing: after typing, on a web page, it submits the form.
+        assert!(submits_typed("Create", || true) && submits_typed(" aanmaken ", || true));
+        assert!(!submits_typed("Create", || false) && !submits_typed("Create document", || true));
     }
 
     #[test]
