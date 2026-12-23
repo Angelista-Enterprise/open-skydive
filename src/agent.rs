@@ -11,7 +11,7 @@ use crate::config::{Config, CoordinateSpace, ModelConfig, ToolProtocol};
 use crate::control::{button_from, Controller, Interrupted};
 use crate::guard::{self, Verdict};
 use crate::llm::{self, ChatModel, Flow, Message, Part, Request, StreamEvent, ToolCall, ToolSpec, Turn};
-use crate::{ax, mcp, place, skills};
+use crate::{ax, docklane, mcp, place, skills};
 use crate::shared::{Annotation, Caption, FeedKind, Mark, Review, Ripple, Shared, Status};
 use crate::tools::{self, Action, AnnotateKind};
 use crate::transcript::Transcript;
@@ -198,6 +198,9 @@ pub struct Agent {
     /// The task's exact text, and the box it was put in (none any more once the owner let something be sent).
     exact: Option<String>,
     placed_in: Option<ax::Element>,
+    /// The open windows the model was told of (`crate::docklane`), and the apps this task was in.
+    windows: Vec<docklane::Window>,
+    been: Vec<String>,
 }
 
 /// Quick follow-ups of one kind (`Message`, or `Chat` in chat) waiting in `rx`. The first other command goes to
@@ -475,6 +478,8 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 loop_stop: false,
                 exact: None,
                 placed_in: None,
+                windows: Vec::new(),
+                been: Vec::new(),
             };
             agent.main_loop();
         })
@@ -646,7 +651,7 @@ impl Agent {
                 None => open_target(url),
             },
             crate::instant::Cmd::Open(app) => {
-                let r = open_app(app);
+                let r = docklane::Link::live().open(&[], &[], app, text, open_app).map(drop);
                 if r.is_ok() {
                     crate::apps::wait_front(app, Duration::from_secs(3));
                 }
@@ -1004,6 +1009,13 @@ impl Agent {
                     format!("The user says (newest instruction, it takes priority): {p}")
                 }));
             }
+            if !said.is_empty() {
+                self.been.clear();
+                if !cfg.privacy.private_mode && !guiding(cfg) {
+                    self.windows.extend(docklane::Link::live().tell(&said.join("\n"), &mut parts));
+                }
+            }
+            self.been.extend(crate::apps::front());
             parts.extend(self.reflexes.look(cfg.behavior.reflexes).into_iter().map(Part::Text));
             self.seen = None;
             if let Some((mut listed, unreadable)) = self.text_turn(cfg) {
@@ -2137,7 +2149,11 @@ impl Agent {
             log::info!("guard: {} is harmless: the sensitive flag is dropped", planned.action.describe());
             planned.sensitive = false;
         }
-        let desc = planned.action.describe();
+        let desc = match &planned.action {
+            Action::OpenApp { name } => docklane::named(&self.windows, name).map(|w| format!("Opening {}", w.app)),
+            _ => None,
+        }
+        .unwrap_or_else(|| planned.action.describe());
 
         self.confirmed = false;
         let verdict = match guard::check(&planned) {
@@ -2588,11 +2604,12 @@ impl Agent {
                 ok("ok")
             }
             Action::OpenApp { name } => {
-                open_app(name)?;
+                let (name, other) = &docklane::Link::live().open(&self.windows, &self.been, name, &self.repeats.said, open_app)?;
                 if crate::apps::is_browser(name) {
                     self.browser = Some(name.clone());
                 }
                 ok(&match crate::apps::wait_front(name, Duration::from_millis(1500)) {
+                    Some(f) if crate::apps::same_app(&f, name) && *other => format!("ok; {f} is in front, but maybe not that window: look at its title"),
                     Some(f) if crate::apps::same_app(&f, name) => format!("ok; {f} is in front"),
                     Some(f) => format!("ok; {name} is starting ({f} is still in front). Don't open it again; wait for it."),
                     None => "ok".to_string(),

@@ -128,7 +128,7 @@ fn pick(task: &str, said: &str) -> String {
     format!("{said}\n({NOTE}{task})")
 }
 
-const NOTE: &str = "The asking app's note, from its memory, which can be old and was written without reading the screen: \
+pub const NOTE: &str = "The asking app's note, from its memory, which can be old and was written without reading the screen: \
 its file paths and app names say where things are, but a number, total or new name in it is a guess: do the user's words \
 above and take every value from the screen: ";
 
@@ -340,18 +340,34 @@ pub fn serve_stdio() -> anyhow::Result<()> {
     anyhow::bail!("--mcp needs Unix sockets")
 }
 
+/// One request to the app that listens at `path` and its one-line answer. Given up after `wait` (twice that at most).
+#[cfg(unix)]
+pub fn ask_socket(path: &std::path::Path, req: &Value, wait: std::time::Duration) -> anyhow::Result<Value> {
+    use std::io::Read;
+    let began = std::time::Instant::now();
+    let mut s = std::os::unix::net::UnixStream::connect(path)?;
+    s.set_read_timeout(Some(wait))?;
+    s.set_write_timeout(Some(wait))?;
+    s.write_all(format!("{req}\n").as_bytes())?;
+    let (mut line, mut buf) = (Vec::new(), [0; 16 * 1024]);
+    while !line.ends_with(b"\n") {
+        anyhow::ensure!(began.elapsed() < wait, "no whole answer in time");
+        match s.read(&mut buf)? {
+            0 => break,
+            n => line.extend_from_slice(&buf[..n]),
+        }
+    }
+    Ok(serde_json::from_slice(&line)?)
+}
+
+#[cfg(not(unix))]
+pub fn ask_socket(_: &std::path::Path, _: &Value, _: std::time::Duration) -> anyhow::Result<Value> {
+    anyhow::bail!("needs Unix sockets")
+}
+
 #[cfg(unix)]
 fn ask_app(req: &Value) -> Value {
-    use std::os::unix::net::UnixStream;
-    let r = (|| -> anyhow::Result<Value> {
-        let mut s = UnixStream::connect(socket_path())?;
-        s.set_read_timeout(Some(std::time::Duration::from_secs(20)))?;
-        writeln!(s, "{req}")?;
-        let mut line = String::new();
-        BufReader::new(s).read_line(&mut line)?;
-        Ok(serde_json::from_str(&line)?)
-    })();
-    r.unwrap_or_else(|e| json!({"error": format!("Open Skydive isn't reachable (is the app running?): {e}")}))
+    ask_socket(&socket_path(), req, std::time::Duration::from_secs(20)).unwrap_or_else(|e| json!({"error": format!("Open Skydive isn't reachable (is the app running?): {e}")}))
 }
 
 /// The answer to one MCP message (None for notifications).

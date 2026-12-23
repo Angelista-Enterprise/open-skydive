@@ -662,7 +662,7 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 #[cfg(target_os = "macos")]
 pub use mac::{
     board_labels, can_press, controls_near, element_at, focused, full_screen, insert, labelled_near, named_on_screen, on_top,
-    press, reaches, screen_key, set_when, trusted, uncover, web_area, window_list,
+    press, reaches, screen_key, set_when, trusted, uncover, web_area, window_list, window_title,
 };
 #[cfg(not(target_os = "macos"))]
 pub fn window_list() -> (Vec<Element>, bool) {
@@ -858,6 +858,10 @@ pub fn screen_key(_: Option<(f64, f64)>) -> Option<String> {
     None
 }
 #[cfg(not(target_os = "macos"))]
+pub fn window_title(_: i32, _: u32) -> Option<String> {
+    None
+}
+#[cfg(not(target_os = "macos"))]
 pub fn web_area() -> Option<(f64, f64, f64, f64)> {
     None
 }
@@ -909,6 +913,8 @@ mod mac {
         fn AXUIElementPerformAction(e: CFTypeRef, action: CFTypeRef) -> i32;
         fn AXUIElementCopyActionNames(e: CFTypeRef, out: *mut CFTypeRef) -> i32;
         fn AXValueGetValue(v: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
+        /// Not in Apple's headers; every window manager for the Mac uses it.
+        fn _AXUIElementGetWindow(e: CFTypeRef, id: *mut u32) -> i32;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -1703,6 +1709,24 @@ mod mac {
         let win = attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"));
         let title = win.and_then(|w| attr_string(w.0, "AXTitle")).unwrap_or_default();
         Some(format!("{name} | {title}"))
+    }
+
+    /// The number macOS gives a window, the one Docklane knows it by.
+    fn window_id(e: CFTypeRef) -> Option<u32> {
+        let mut id = 0;
+        // SAFETY: `e` is a live AXUIElement; `id` outlives the call.
+        (unsafe { _AXUIElementGetWindow(e, &mut id) } == 0 && id != 0).then_some(id)
+    }
+
+    /// The title window `id` has for a screen reader: there a browser says that it is private. None for a window that
+    /// Accessibility does not list, such as one on another desktop.
+    pub fn window_title(pid: i32, id: u32) -> Option<String> {
+        // SAFETY: creates an owned AXUIElement for a process id; released on drop.
+        let app = Owned(unsafe { AXUIElementCreateApplication(pid) });
+        // SAFETY: `app` is a live owned AXUIElement.
+        unsafe { AXUIElementSetMessagingTimeout(app.0, 0.25) };
+        let win = children(app.0).into_iter().find(|w| window_id(w.0) == Some(id))?;
+        attr_string(win.0, "AXTitle")
     }
 
     /// The frame of the web page in the front window (its AXWebArea), in

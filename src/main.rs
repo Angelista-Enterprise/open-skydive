@@ -20,6 +20,7 @@ mod config;
 mod control;
 mod decider;
 mod demo;
+mod docklane;
 mod guard;
 mod instant;
 mod intent;
