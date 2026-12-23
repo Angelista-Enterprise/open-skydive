@@ -403,8 +403,9 @@ pub struct BehaviorConfig {
     /// model's, with no model. For a bench machine; off by default, so a normal install does not offer them.
     pub probe: bool,
     /// An action that waits for the owner's OK (it sends, posts, pays or deletes) when no one may be at the Mac: `ask`
-    /// waits up to `owner_wait_secs`, then answers it was not run; `deny` answers that at once; `allow` runs it after
-    /// the review countdown, as "Wait for my OK" off does. `allow` is for a bench user on made-up data only.
+    /// waits up to `owner_wait_secs`, then answers it was not run; `deny` answers that at once; `allow` runs it at once,
+    /// with no card and no countdown, and so it does with every other review (a password field, a tool that deletes).
+    /// What the guard blocks stays blocked. `allow` is for a bench user on made-up data only.
     pub unattended: Unattended,
     /// The longest wait for the owner's OK (seconds). Without one a task waited for ever and blocked the bench
     /// (2026-12-21). A minute: time to see the notice and answer from across the room, and a model's turn is not lost.

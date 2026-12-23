@@ -2896,16 +2896,21 @@ impl Agent {
     }
 
     /// Pause before an action. `waits`: it sends, posts, pays or deletes,
-    /// so it waits for an explicit OK (unless `confirm_sends` is off or
-    /// `unattended` is allow, when it counts down like the rest). No wait is
-    /// longer than `owner_wait_secs`; `unattended = deny` does not wait.
+    /// so it waits for an explicit OK (unless `confirm_sends` is off, when it
+    /// counts down like the rest). No wait is longer than `owner_wait_secs`;
+    /// `unattended = deny` does not wait, and `allow` goes ahead at once with
+    /// no card and no countdown.
     fn review(&mut self, desc: &str, reason: &str, waits: bool) -> ReviewOutcome {
         use crate::config::Unattended;
-        let (secs, waits, deny, limit) = {
+        let (secs, waits, unattended, limit) = {
             let b = &self.shared.config.read().behavior;
-            let waits = waits && b.confirm_sends && b.unattended != Unattended::Allow;
-            (b.review_seconds.max(0.0), waits, waits && b.unattended == Unattended::Deny, b.owner_wait_secs.max(1.0))
+            (b.review_seconds.max(0.0), waits && b.confirm_sends, b.unattended, b.owner_wait_secs.max(1.0))
         };
+        if unattended == Unattended::Allow {
+            self.log("review", &format!("run, unattended = allow: {reason}"));
+            return if self.shared.stop_requested() { ReviewOutcome::Stopped } else { ReviewOutcome::Approved };
+        }
+        let deny = waits && unattended == Unattended::Deny;
         if deny {
             self.log("review", &format!("not run, unattended = deny: {reason}"));
             self.shared.push_feed(FeedKind::System, format!("Not run (no owner here): {reason}"));
