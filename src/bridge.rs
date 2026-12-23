@@ -172,6 +172,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             drop(last);
             shared.push_feed(crate::shared::FeedKind::System, format!("From another app: {text}"));
             *shared.placed.lock() = exact.map(|_| false);
+            *shared.window.lock() = None;
             let _ = agent.send(AgentCmd::FromApp(text, exact.map(|e| crate::place::Exact(e.into()))));
             let mut reply = json!({"ok": true, "note": "started; poll skydive_status", "done": done});
             if exact.is_some() {
@@ -201,18 +202,17 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 Status::Review(r) => json!({"what": r.description, "why": r.reason}),
                 _ => Value::Null,
             };
-            let working = shared.running.load(std::sync::atomic::Ordering::SeqCst);
             let mut reply = json!({
                 "status": format!("{status:?}"),
                 "review": review,
-                "working": working,
+                "working": shared.running.load(std::sync::atomic::Ordering::SeqCst),
                 "done": APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst),
                 "feed": feed
             });
             if let Some(placed) = *shared.placed.lock() {
                 reply["placed"] = json!(placed);
             }
-            if let Some((id, bundle)) = shared.window.lock().as_ref().filter(|_| working) {
+            if let Some((id, bundle)) = shared.window.lock().as_ref() {
                 reply["window"] = json!({"id": id, "bundle": bundle});
             }
             reply
@@ -477,27 +477,35 @@ mod tests {
     }
 
     #[test]
-    fn the_window_a_task_works_in_is_told_while_it_runs() {
+    fn the_window_a_task_works_in_is_told_while_it_runs_and_when_it_has_ended() {
         let mut cfg = crate::config::Config::default();
         cfg.behavior.allow_other_apps = true;
         let shared = crate::shared::Shared::new(cfg);
         let (tx, _rx) = crossbeam_channel::unbounded();
-        let ask = |op: &str| handle(&shared, &tx, &json!({"op": op, "after": 0}));
+        let status = || handle(&shared, &tx, &json!({"op": "status"}));
+        let run = || handle(&shared, &tx, &json!({"op": "run_task", "text": "open LinkedIn"}))["done"].clone();
         let _one = TASKS.lock();
         ended();
-        shared.running.store(true, std::sync::atomic::Ordering::SeqCst);
-        let gnomon = || shared.works_in(Some((Some(7), "dev.sundial-rust.gnomon".into())));
-        gnomon();
-        assert!(ask("status").get("window").is_none(), "not known yet");
         for id in [Some(412), None] {
+            let after = run();
+            assert!(status().get("window").is_none(), "handed over: the last task's window is not this one's");
+            shared.run_begins();
+            let gnomon = || shared.works_in(Some((Some(7), "dev.sundial-rust.gnomon".into())));
+            gnomon();
+            assert!(status().get("window").is_none(), "not known yet");
             shared.works_in(Some((id, "com.example.studio".into())));
             gnomon();
-            for op in ["status", "wait"] {
-                assert_eq!(ask(op)["window"], json!({"id": id, "bundle": "com.example.studio"}), "{op}");
-            }
+            let window = json!({"id": id, "bundle": "com.example.studio"});
+            assert_eq!(status()["window"], window);
+            // As the agent ends a task: nothing runs any more, then it counts as done, and only then `wait` answers.
+            shared.running.store(false, std::sync::atomic::Ordering::SeqCst);
+            ended();
+            let r = handle(&shared, &tx, &json!({"op": "wait", "after": after}));
+            assert_eq!((&r["window"], &r["working"]), (&window, &json!(false)));
         }
-        shared.running.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(ask("status").get("window").is_none(), "nothing runs");
+        // A run of the owner's own, or a live call, that has no window yet.
+        shared.run_begins();
+        assert!(status().get("window").is_none());
     }
 
     #[test]

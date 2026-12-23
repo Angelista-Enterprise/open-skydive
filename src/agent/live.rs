@@ -122,7 +122,7 @@ impl Agent {
         let (mic_tx, mic_rx) = crossbeam_channel::bounded::<(Vec<f32>, u32)>(256);
         *self.shared.mic_tap.lock() = Some(mic_tx);
         self.shared.live.store(true, Ordering::SeqCst);
-        self.shared.running.store(true, Ordering::SeqCst);
+        self.shared.run_begins();
         self.shared.agent_acted.store(false, Ordering::SeqCst);
         self.shared.stop.store(false, Ordering::SeqCst);
         self.usage.begin();

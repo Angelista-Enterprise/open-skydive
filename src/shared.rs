@@ -226,7 +226,8 @@ pub struct Shared {
     pub notes: Mutex<std::collections::VecDeque<(std::time::Instant, String)>>,
     /// Whether the exact text of the last task from another app is in its box, read back; None when it had none.
     pub placed: Mutex<Option<bool>>,
-    /// The window the running task works in: its number, when macOS gives one, and the bundle id of its app.
+    /// The window the task that runs, or the last one, works in: its number, when macOS gives one, and the bundle id of
+    /// its app.
     pub window: Mutex<Option<(Option<u32>, String)>>,
 }
 
@@ -342,6 +343,13 @@ impl Shared {
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.repaint();
+    }
+
+    /// A run starts: the window of the one before is not its own. A run that ended keeps its last one, for the app that
+    /// waited for it.
+    pub fn run_begins(&self) {
+        *self.window.lock() = None;
+        self.running.store(true, Ordering::SeqCst);
     }
 
     /// The task works in `window` now. Gnomon's sheet or Docklane's panel can have the keyboard for a moment (a task

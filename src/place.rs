@@ -21,7 +21,7 @@ const PAUSE: Duration = Duration::from_millis(50);
 
 /// What the model is told when a call would put the text in another way.
 const ALONE: &str = "not typed: do not write the text yourself. Call type_text with text EXACT_TEXT and nothing else: that puts in all of it.";
-const ONLY_TYPED: &str = "not run: EXACT_TEXT works in type_text only. Open it without the text, click the box, then type_text EXACT_TEXT.";
+pub const ONLY_TYPED: &str = "not run: EXACT_TEXT works in type_text only. Open it without the text, click the box, then type_text EXACT_TEXT.";
 pub const NO_BOX: &str = "not typed: no text box has the focus. Click the box first, then type_text EXACT_TEXT.";
 const NO_TEXT: &str = "not typed: EXACT_TEXT stood for the text of an earlier task, which is gone. Ask the user for the text, or call done and say so.";
 /// Added when the text went in by a paste and what the user had copied could not be given back.

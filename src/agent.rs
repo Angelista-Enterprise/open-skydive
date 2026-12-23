@@ -214,14 +214,39 @@ pub struct Agent {
     /// The loop guard for acting calls, and whether it ended the task.
     loops: crate::answer::Loops,
     loop_stop: bool,
+    kept: Kept,
+    /// The last run ended with a question or a reply, not with `done`: the owner's next words belong to its task.
+    asked: bool,
+    /// The apps this task was in.
+    been: Vec<String>,
+}
+
+/// What belongs to one task and goes with it.
+#[derive(Default)]
+struct Kept {
     /// The task's exact text, and the box it was put in (none any more once the owner let something be sent).
     exact: Option<String>,
     placed_in: Option<ax::Element>,
-    /// The last run ended with a question or a reply, not with `done`: the owner's next words belong to its task.
-    asked: bool,
-    /// The open windows the model was told of (`crate::docklane`), and the apps this task was in.
+    /// The open windows the model was told of (`crate::docklane`).
     windows: Vec<docklane::Window>,
-    been: Vec<String>,
+}
+
+impl Kept {
+    /// `cmd` comes in: all of it stays or none. The answer to a task's question (`asked`) goes on with that task, whose
+    /// history names the text and the windows, and an answer to a review starts nothing.
+    fn before(&mut self, cmd: &AgentCmd, asked: bool) {
+        let same = match cmd {
+            AgentCmd::Message(_) => asked,
+            AgentCmd::Resume | AgentCmd::ApproveReview | AgentCmd::CancelReview => true,
+            _ => false,
+        };
+        if !same {
+            *self = Self::default();
+        }
+        if let AgentCmd::FromApp(_, exact) = cmd {
+            self.exact = exact.clone().map(|e| e.0);
+        }
+    }
 }
 
 /// Quick follow-ups of one kind (`Message`, or `Chat` in chat) waiting in `rx`. The first other command goes to
@@ -240,16 +265,6 @@ fn follow_ups(rx: &Receiver<AgentCmd>, later: &mut std::collections::VecDeque<Ag
         }
     }
     out
-}
-
-/// Whether the exact text of the last task stays for `cmd`: the answer to its question (`asked`) goes on with that
-/// task, whose history names the text, and an answer to a review starts nothing.
-fn keeps_text(cmd: &AgentCmd, asked: bool) -> bool {
-    match cmd {
-        AgentCmd::Message(_) => asked,
-        AgentCmd::Resume | AgentCmd::ApproveReview | AgentCmd::CancelReview => true,
-        _ => false,
-    }
 }
 
 /// Finished tasks a new task from another app is told about.
@@ -507,10 +522,8 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 seen: None,
                 loops: Default::default(),
                 loop_stop: false,
-                exact: None,
-                placed_in: None,
+                kept: Default::default(),
                 asked: false,
-                windows: Vec::new(),
                 been: Vec::new(),
             };
             agent.main_loop();
@@ -548,12 +561,7 @@ impl Agent {
         while let Some(cmd) = self.later.pop_front().or_else(|| self.rx.recv().ok()) {
             let from_app = matches!(cmd, AgentCmd::FromApp(..));
             self.for_app = from_app;
-            if !keeps_text(&cmd, self.asked) {
-                (self.exact, self.placed_in) = (None, None);
-            }
-            if let AgentCmd::FromApp(_, exact) = &cmd {
-                self.exact = exact.clone().map(|e| e.0);
-            }
+            self.kept.before(&cmd, self.asked);
             match cmd {
                 AgentCmd::Message(t) if self.instant(&t, false) => {}
                 // A task from another app gets the same shortcut, and its result in the feed.
@@ -902,7 +910,7 @@ impl Agent {
         self.shared.stop.store(false, Ordering::SeqCst);
         self.shared.takeover.store(false, Ordering::SeqCst);
         self.shared.agent_acted.store(false, Ordering::SeqCst);
-        self.shared.running.store(true, Ordering::SeqCst);
+        self.shared.run_begins();
         if let Some(c) = &self.ctl {
             let (x, y) = c.cursor();
             self.shared.set_agent_pos(x, y);
@@ -945,7 +953,6 @@ impl Agent {
             crate::speech::stop();
         }
         *self.shared.last_task_end.lock() = Some(Instant::now());
-        *self.shared.window.lock() = None;
         self.shared.running.store(false, Ordering::SeqCst);
         self.shared.stop.store(false, Ordering::SeqCst);
         self.shared.takeover.store(false, Ordering::SeqCst);
@@ -1051,7 +1058,7 @@ impl Agent {
             if !said.is_empty() {
                 self.been.clear();
                 if !cfg.privacy.private_mode && !guiding(cfg) {
-                    self.windows.extend(docklane::Link::live().tell(&said.join("\n"), &mut parts));
+                    self.kept.windows.extend(docklane::Link::live().tell(&said.join("\n"), &mut parts));
                 }
             }
             self.been.extend(crate::apps::front());
@@ -1944,6 +1951,10 @@ impl Agent {
             });
         }
         let tool = mcp::Hub::global().find(&call.name)?;
+        let args = match mcp_args(&tool, &call.args) {
+            Ok(a) => a,
+            Err(why) => return Some((why.into(), After::Continue)),
+        };
         let desc = format!("Using {}: {}", tool.server, tool.name.replace('_', " "));
         if mcp_needs_review(&tool, &call.args) {
             let reason = call
@@ -1973,7 +1984,7 @@ impl Agent {
         // The call can take a while (a page load, a download): run it aside
         // so Stop still works.
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let (name, args) = (call.name.clone(), mcp_args(&tool, &call.args));
+        let name = call.name.clone();
         let spawned = std::thread::Builder::new().name("mcp-call".into()).spawn(move || {
             let _ = tx.send(mcp::Hub::global().call(&name, &args));
         });
@@ -2105,7 +2116,7 @@ impl Agent {
         match self.review_here(what, reason, true) {
             ReviewOutcome::Approved => {
                 self.confirmed = true;
-                self.placed_in = None;
+                self.kept.placed_in = None;
                 self.shared.set_status(Status::Acting(what.to_string()));
                 Ok(None)
             }
@@ -2197,7 +2208,7 @@ impl Agent {
                 return (format!("error: {e:#}"), After::Continue);
             }
         };
-        let placing = match place::resolve(&mut planned.action, self.exact.as_deref()) {
+        let placing = match place::resolve(&mut planned.action, self.kept.exact.as_deref()) {
             Err(why) => return (why.into(), After::Continue),
             Ok(p) => p,
         };
@@ -2208,7 +2219,7 @@ impl Agent {
             planned.sensitive = false;
         }
         let desc = match &planned.action {
-            Action::OpenApp { name } => docklane::named(&self.windows, name).map(|w| format!("Opening {}", w.app)),
+            Action::OpenApp { name } => docklane::named(&self.kept.windows, name).map(|w| format!("Opening {}", w.app)),
             _ => None,
         }
         .unwrap_or_else(|| planned.action.describe());
@@ -2244,7 +2255,7 @@ impl Agent {
             match said {
                 ReviewOutcome::Approved => {
                     self.confirmed = true;
-                    self.placed_in = None;
+                    self.kept.placed_in = None;
                 }
                 ReviewOutcome::Cancelled => {
                     self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
@@ -2343,7 +2354,7 @@ impl Agent {
 
     /// Puts the task's exact text in the focused box and reads it back: only this makes `placed` true.
     fn place_exact(&mut self) -> Result<(String, After)> {
-        let text = self.exact.clone().unwrap_or_default();
+        let text = self.kept.exact.clone().unwrap_or_default();
         self.focus_for_keys()?;
         if self.shared.stop_requested() {
             return Err(Interrupted.into());
@@ -2361,7 +2372,7 @@ impl Agent {
         let at = ax::focused();
         let read = at.as_ref().is_some_and(|(_, held, secure)| held.is_some() && !secure);
         log::info!("exact text: {} letters, placed {there}, readable {read}", text.chars().count());
-        self.placed_in = at.filter(|_| there).map(|(f, ..)| f);
+        self.kept.placed_in = at.filter(|_| there).map(|(f, ..)| f);
         Ok((format!("{}{lost}", place::said(there, read)), After::Continue))
     }
 
@@ -2377,7 +2388,7 @@ impl Agent {
     /// At the end of a task: a text that the model cleared or wrote over after it was put in is not placed. A box that
     /// cannot be read, or the focus on another one, says nothing about it.
     fn recheck_placed(&self) {
-        if let (Some(text), Some(at)) = (&self.exact, &self.placed_in)
+        if let (Some(text), Some(at)) = (&self.kept.exact, &self.kept.placed_in)
             && let Some((now, Some(held), _)) = ax::focused()
             && place::gone(at, &now, &held, text)
         {
@@ -2694,7 +2705,7 @@ impl Agent {
                 ok("ok")
             }
             Action::OpenApp { name } => {
-                let (name, other) = &docklane::Link::live().open(&self.windows, &self.been, name, &self.repeats.said, open_app)?;
+                let (name, other) = &docklane::Link::live().open(&self.kept.windows, &self.been, name, &self.repeats.said, open_app)?;
                 if crate::apps::is_browser(name) {
                     self.browser = Some(name.clone());
                 }
@@ -3412,8 +3423,12 @@ fn mcp_needs_review(tool: &mcp::McpTool, args: &serde_json::Value) -> bool {
     flagged || (tool.destructive && risky_name)
 }
 
-/// The call's arguments without the review fields we added to the schema.
-fn mcp_args(tool: &mcp::McpTool, args: &serde_json::Value) -> serde_json::Value {
+/// The call's arguments without the review fields we added to the schema. Err: it is not run, with what the model is
+/// told.
+fn mcp_args(tool: &mcp::McpTool, args: &serde_json::Value) -> Result<serde_json::Value, &'static str> {
+    if args.to_string().contains(place::PLACEHOLDER) {
+        return Err(place::ONLY_TYPED);
+    }
     let mut a = args.clone();
     if let Some(obj) = a.as_object_mut() {
         let declared = |k: &str| tool.schema.get("properties").and_then(|p| p.get(k)).is_some();
@@ -3423,7 +3438,7 @@ fn mcp_args(tool: &mcp::McpTool, args: &serde_json::Value) -> serde_json::Value 
             }
         }
     }
-    a
+    Ok(a)
 }
 
 /// System-prompt lines about skills and connected tools (empty when there
@@ -3773,13 +3788,23 @@ mod stuck_tests {
     }
 
     #[test]
-    fn the_exact_text_stays_over_a_question_and_no_longer() {
+    fn the_exact_text_and_the_window_numbers_stay_over_a_question_and_no_longer() {
+        let after = |cmd: &AgentCmd, asked: bool| {
+            let w = json!([{"id": 13, "pid": 7, "app": "Slack", "title": "Mira Bakker", "focused": false}]);
+            let mut kept = Kept { exact: Some("BOX-484 is done".into()), placed_in: None, windows: serde_json::from_value(w).unwrap() };
+            kept.before(cmd, asked);
+            (kept.exact, docklane::named(&kept.windows, "w13").is_some())
+        };
+        let all = || (Some("BOX-484 is done".to_string()), true);
         let answer = AgentCmd::Message("the one from puzzlebox-studio".into());
-        assert!(keeps_text(&answer, true) && !keeps_text(&answer, false), "a new ask after `done`");
-        assert!(keeps_text(&AgentCmd::CancelReview, false), "a late answer to a review starts nothing");
+        assert_eq!(after(&answer, true), all());
+        assert_eq!(after(&answer, false), (None, false), "a new ask after `done`");
+        assert_eq!(after(&AgentCmd::CancelReview, false), all(), "a late answer to a review starts nothing");
         for new in [AgentCmd::NewSession, AgentCmd::Stop, AgentCmd::FromApp("open Notes".into(), None)] {
-            assert!(!keeps_text(&new, true), "{new:?}");
+            assert_eq!(after(&new, true), (None, false), "{new:?}");
         }
+        let next = AgentCmd::FromApp("put it in".into(), Some(place::Exact("the lid".into())));
+        assert_eq!(after(&next, true), (Some("the lid".into()), false));
     }
 
     #[test]
@@ -3855,10 +3880,18 @@ mod extension_tests {
     #[test]
     fn mcp_args_drop_review_fields() {
         let a = mcp_args(&tool("x", false), &json!({"url": "u", "sensitive": true, "reason": "r"}));
-        assert_eq!(a, json!({"url": "u"}));
+        assert_eq!(a, Ok(json!({"url": "u"})));
         let mut t = tool("x", false);
         t.schema = json!({"properties": {"reason": {"type": "string"}}});
-        assert_eq!(mcp_args(&t, &json!({"reason": "keep"})), json!({"reason": "keep"}));
+        assert_eq!(mcp_args(&t, &json!({"reason": "keep"})), Ok(json!({"reason": "keep"})));
+    }
+
+    #[test]
+    fn a_tool_of_another_program_never_gets_the_placeholder_of_an_exact_text() {
+        for args in [json!({"text": "EXACT_TEXT"}), json!({"to": "Mira Bakker", "blocks": [{"body": "Hi, EXACT_TEXT"}]})] {
+            let r = mcp_args(&tool("send_message", true), &args);
+            assert!(r.as_ref().is_err_and(|why| why.contains("type_text")), "{r:?}");
+        }
     }
 }
 
