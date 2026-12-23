@@ -383,6 +383,9 @@ impl Controller {
     /// A click with a key kept pressed (cmd adds a row to a selection, shift extends it), or a plain one.
     pub fn click_holding(&mut self, x: i32, y: i32, button: Button, count: u32, hold: Option<&str>) -> Result<()> {
         let Some(key) = hold.map(name_to_key).transpose()? else { return self.click(x, y, button, count) };
+        if !MODIFIERS.contains(&key) {
+            bail!("only cmd, ctrl, alt or shift can be held during a click");
+        }
         let (x, y) = self.arrive(x, y)?;
         let _busy = BusyGuard::new(&self.shared);
         Self::raw_key(&mut self.backend, key, Direction::Press)?;
@@ -624,9 +627,14 @@ fn ease_in_out(t: f32) -> f32 {
     }
 }
 
+const MODIFIERS: [Key; 4] = [Key::Meta, Key::Control, Key::Alt, Key::Shift];
+
 /// Parse `cmd+shift+t` style combos. The last key is the one pressed; the
-/// others are held.
+/// others are held, and only a modifier can be: to hold a key is to press it.
 pub fn parse_combo(combo: &str) -> Result<Vec<Key>> {
+    if combo.is_empty() {
+        bail!("empty key combo");
+    }
     let parts: Vec<String> = combo
         .split(['+', '-'])
         .map(|p| p.trim().to_lowercase())
@@ -640,15 +648,24 @@ pub fn parse_combo(combo: &str) -> Result<Vec<Key>> {
     } else {
         parts
     };
-    if parts.is_empty() {
-        bail!("empty key combo");
+    let keys = parts.iter().map(|p| name_to_key(p)).collect::<Result<Vec<Key>>>()?;
+    if keys.iter().rev().skip(1).any(|k| !MODIFIERS.contains(k)) {
+        bail!("cannot press {combo:?}: only cmd, ctrl, alt and shift can be held");
     }
-    parts.iter().map(|p| name_to_key(p)).collect()
+    Ok(keys)
+}
+
+/// What `combo` presses, however it is spelled: the modifiers held, each once and in one order, and the key. The guard
+/// judges this and never the text. None when it cannot be read; then it is not pressed.
+pub fn pressed(combo: &str) -> Option<(Vec<Key>, Key)> {
+    let keys = parse_combo(combo).ok()?;
+    let (key, held) = keys.split_last()?;
+    Some((MODIFIERS.into_iter().filter(|m| held.contains(m)).collect(), *key))
 }
 
 /// Option+Space: Gnomon takes it in every app, and while its question waits this key says yes.
 pub fn answers_gnomon(combo: &str) -> bool {
-    parse_combo(combo).is_ok_and(|k| k.last() == Some(&Key::Space) && k.contains(&Key::Alt))
+    pressed(combo).is_some_and(|(held, key)| key == Key::Space && held.contains(&Key::Alt))
 }
 
 /// enigo turns `Key::Unicode` into a key code by asking the keyboard layout
@@ -723,7 +740,7 @@ fn name_to_key(name: &str) -> Result<Key> {
         "enter" | "return" => Key::Return,
         "esc" | "escape" => Key::Escape,
         "tab" => Key::Tab,
-        "space" | "spacebar" => Key::Space,
+        "space" | "spacebar" | " " => Key::Space,
         "backspace" => Key::Backspace,
         "delete" | "del" | "forwarddelete" => Key::Delete,
         "up" | "uparrow" | "arrowup" => Key::UpArrow,
@@ -749,7 +766,7 @@ fn name_to_key(name: &str) -> Result<Key> {
         "f12" => Key::F12,
         "plus" => Key::Unicode('+'),
         "minus" => Key::Unicode('-'),
-        s if s.chars().count() == 1 => Key::Unicode(s.chars().next().unwrap_or(' ')),
+        s if s.chars().count() == 1 && !s.contains(char::is_control) => Key::Unicode(s.chars().next().unwrap_or(' ')),
         other => bail!("unknown key {other:?}"),
     };
     Ok(k)
@@ -781,6 +798,11 @@ mod tests {
         assert_eq!(ansi_keycode('é'), None);
         assert_eq!(parse_combo("cmd+plus").unwrap(), vec![Key::Meta, Key::Unicode('+')]);
         assert!(parse_combo("cmd+nonsense").is_err());
+        assert_eq!(parse_combo(" ").unwrap(), vec![Key::Space]);
+        // Only a modifier is held: a held Return or Space would be pressed too, before the key it is judged by.
+        for combo in ["enter+a", "space+tab", "cmd+enter+shift", "\n"] {
+            assert!(parse_combo(combo).is_err(), "{combo:?}");
+        }
     }
 
     const DOCKLANE: &str = "io.github.mertdurukan.docklane";
@@ -863,8 +885,12 @@ mod tests {
         c.key_combo("cmd+space").unwrap();
         let free = sent(&c).len();
         // Gnomon hears this one in every app.
-        for combo in ["option+space", "alt-space", "Opt + Space", "alt+alt+space"] {
+        for combo in ["option+space", "alt-space", "Opt + Space", "alt+alt+space", "alt+space+enter", "space+alt", "shift-alt-spacebar"] {
             assert!(c.key_combo(combo).is_err(), "{combo}");
+        }
+        // A key held during a click is pressed too, and no one judged it.
+        for hold in ["enter", "space"] {
+            assert!(c.click_holding(400, 300, Button::Left, 1, Some(hold)).is_err(), "{hold}");
         }
         assert!(free > 0 && sent(&c).len() == free);
     }

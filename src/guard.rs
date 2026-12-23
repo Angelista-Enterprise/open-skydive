@@ -8,7 +8,9 @@
 //!   you can cancel (admin commands, typing into password fields).
 //! * `Allow`: runs immediately.
 
+use crate::control::pressed;
 use crate::tools::{Action, Planned};
+use enigo::Key;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
@@ -239,20 +241,19 @@ pub fn only_fills(text: &str, focus: Option<(&str, &str, bool)>, app: Option<&st
 /// - Return or Space on a focused button presses it, so a button named
 ///   like "Post" counts.
 pub fn send_key(combo: &str, role: &str, label: &str, app: Option<&str>) -> Option<String> {
-    let n = normalise_combo(combo);
-    let (mods, key) = n.rsplit_once('+').map(|(m, k)| (m.to_string(), k.to_string())).unwrap_or((String::new(), n.clone()));
-    let enter = matches!(key.as_str(), "enter" | "return" | "kp_enter");
+    let (held, key) = pressed(combo)?;
+    let enter = key == Key::Return;
     let place = if label.trim().is_empty() { "the text box".to_string() } else { format!("\u{201c}{}\u{201d}", label.trim()) };
-    if (enter || key == "space") && mods.is_empty() && !text_entry(role) && risky_click(label) {
+    if (enter || key == Key::Space) && !text_entry(role) && risky_click(label) {
         return Some(format!("Press \u{201c}{}\u{201d}", label.trim()));
     }
     if !enter {
         return None;
     }
-    match mods.as_str() {
-        "" if return_sends(role, label, app) => Some(format!("Press Return to send what is in {place}")),
-        "cmd" | "ctrl" if text_entry(role) && role != "AXSearchField" && !words(label).iter().any(|x| LOOKUP_FIELD_WORDS.contains(&x.as_str())) => {
-            Some(format!("Press {} to send what is in {place}", if mods == "cmd" { "\u{2318}Return" } else { "Ctrl+Return" }))
+    match held.as_slice() {
+        [] if return_sends(role, label, app) => Some(format!("Press Return to send what is in {place}")),
+        [first @ (Key::Meta | Key::Control), ..] if text_entry(role) && role != "AXSearchField" && !words(label).iter().any(|x| LOOKUP_FIELD_WORDS.contains(&x.as_str())) => {
+            Some(format!("Press {} to send what is in {place}", if *first == Key::Meta { "\u{2318}Return" } else { "Ctrl+Return" }))
         }
         _ => None,
     }
@@ -294,24 +295,8 @@ pub fn harmless_click(target: &str) -> bool {
 }
 
 pub fn harmless_key(combo: &str) -> bool {
-    HARMLESS_KEYS.contains(&normalise_combo(combo).as_str())
-}
-
-pub(crate) fn normalise_combo(c: &str) -> String {
-    let mut parts: Vec<String> = c
-        .to_lowercase()
-        .split('+')
-        .map(|p| match p.trim() {
-            "command" | "meta" | "super" => "cmd".to_string(),
-            "option" | "opt" => "alt".to_string(),
-            "control" => "ctrl".to_string(),
-            other => other.to_string(),
-        })
-        .collect();
-    let key = parts.pop().unwrap_or_default();
-    parts.sort();
-    parts.push(key);
-    parts.join("+")
+    let n = pressed(combo);
+    n.is_some() && HARMLESS_KEYS.iter().any(|k| pressed(k) == n)
 }
 
 pub fn check(p: &Planned) -> Verdict {
@@ -330,9 +315,11 @@ pub fn check(p: &Planned) -> Verdict {
             }
         }
         Action::Key { combo } => {
-            let n = normalise_combo(combo);
+            if let Err(e) = crate::control::parse_combo(combo) {
+                return Verdict::Block(format!("error: {e:#}"));
+            }
             for (pat, why) in REVIEW_KEYS {
-                if normalise_combo(pat) == n {
+                if pressed(pat) == pressed(combo) {
                     return Verdict::Review((*why).to_string());
                 }
             }
@@ -588,6 +575,22 @@ mod tests {
         assert!(send_key("return", "AXButton", "Post", None).is_some());
         assert!(send_key("space", "AXButton", "Send", None).is_some());
         assert_eq!(send_key("return", "AXButton", "Next", None), None);
+    }
+
+    #[test]
+    fn a_key_is_judged_by_what_is_pressed_not_by_how_it_is_spelled() {
+        for combo in ["cmd-enter", "win+enter", "spacebar", " ", "Meta - Return", "shift+enter", "enter"] {
+            assert!(send_key(combo, "AXButton", "Send", None).is_some(), "{combo:?} on a button");
+        }
+        for combo in ["cmd-enter", "win+enter", "control-return", "cmd+cmd+enter", "cmd+shift+enter"] {
+            assert!(send_key(combo, "AXTextArea", "Message Body", None).is_some(), "{combo:?} in a mail");
+        }
+        let key = |combo: &str| check(&planned(Action::Key { combo: combo.into() }, false));
+        assert!(matches!(key("win-shift-backspace"), Verdict::Review(_)));
+        for combo in ["kp_enter", "hyper+enter", "enter+a", ""] {
+            assert!(matches!(key(combo), Verdict::Block(_)), "{combo:?} cannot be read");
+        }
+        assert!(harmless_key("cmd-n") && !harmless_key("hyper+n") && !harmless_key("cmd-enter"));
     }
 
     #[test]

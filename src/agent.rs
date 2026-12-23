@@ -8,7 +8,7 @@
 
 use crate::capture::{Frame, LiveFeed};
 use crate::config::{Config, CoordinateSpace, ModelConfig, ToolProtocol};
-use crate::control::{button_from, Controller, Interrupted};
+use crate::control::{button_from, pressed, Controller, Interrupted};
 use crate::guard::{self, Verdict};
 use crate::llm::{self, ChatModel, Flow, Message, Part, Request, StreamEvent, ToolCall, ToolSpec, Turn};
 use crate::{ax, docklane, mcp, place, skills};
@@ -2082,8 +2082,7 @@ impl Agent {
         if !self.confirm_sends() {
             return None;
         }
-        let n = guard::normalise_combo(combo);
-        if !(n.ends_with("enter") || n.ends_with("return") || n.ends_with("space")) {
+        if !matches!(pressed(combo), Some((_, enigo::Key::Return | enigo::Key::Space))) {
             return None;
         }
         let (field, held, _) = ax::focused()?;
@@ -2582,7 +2581,7 @@ impl Agent {
             Action::Key { combo } => {
                 // cmd+q quits whatever is in front: say which, so the model
                 // knows (it often means another app).
-                let quits = guard::normalise_combo(combo) == guard::normalise_combo("cmd+q");
+                let quits = pressed(combo) == pressed("cmd+q");
                 self.focus_for_keys()?;
                 if let Some(why) = self.send_key_reason(combo) {
                     if let Some(msg) = self.confirm_here(&action.describe(), &why)? {
