@@ -8,8 +8,8 @@
 
 use crate::capture::{Frame, LiveFeed};
 use crate::config::{Config, CoordinateSpace, ModelConfig, ToolProtocol};
-use crate::control::{button_from, pressed, Controller, Interrupted};
-use crate::guard::{self, Verdict};
+use crate::control::{button_from, pressed, Ask, Controller, Interrupted};
+use crate::guard::{self, Input, Verdict};
 use crate::llm::{self, ChatModel, Flow, Message, Part, Request, StreamEvent, ToolCall, ToolSpec, Turn};
 use crate::{ax, docklane, mcp, place, skills};
 use crate::shared::{Annotation, Caption, FeedKind, Mark, Review, Ripple, Shared, Status};
@@ -68,9 +68,6 @@ const HISTORY_TAIL: usize = 30;
 const LIVE_HISTORY_MAX: usize = 240;
 /// Most model calls for one chat reply when it uses skills/MCP tools.
 const CHAT_TOOL_ROUNDS: usize = 8;
-/// A "Reply" or "Comment" click this soon after the agent typed posts
-/// what it typed.
-const TYPED_POSTS_WITHIN: Duration = Duration::from_secs(600);
 
 enum Ev {
     Text(String),
@@ -105,7 +102,20 @@ enum ReviewOutcome {
 
 /// How long the screen gets after a yes to be as it was: the question itself can have the keyboard for a moment.
 const BACK: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 2000 });
+const CANCELLED: &str = "The user cancelled this action during review. Do not retry it unless they ask.";
+const IN_THE_BOX: &str = " What you typed is in the box and is not sent: never type it a second time.";
 const MOVED: &str = "not done: the window, its text box or the text in it changed while this waited for the owner's OK, so the OK was for another screen. Look at what is in front now; if the step is still right there, do it again and the owner is asked again.";
+
+/// A step that was held back, with what the model is told.
+#[derive(Debug)]
+struct NotDone(String);
+
+impl std::fmt::Display for NotDone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NotDone {}
 
 /// Asks, and takes a yes only for what was there when it was asked (`see`). In the meantime the owner can open another
 /// chat, and the same Return would send there. Then it is not done, and the model's next try asks with what is there.
@@ -186,14 +196,10 @@ pub struct Agent {
     /// A click refused because something else was at its point: the
     /// same click again goes through (the model looked and insists).
     refused_click: Option<((i32, i32), String)>,
-    /// The user said yes to a question about the action now running: don't ask twice. Never set by a countdown.
+    /// The press or key now running waited for the owner: it goes out once, and is not tried again in another way.
     confirmed: bool,
-    /// The words of every question of this run of the app: no two have the same.
+    /// The words of every question of this run of the app.
     questions: std::collections::HashSet<String>,
-    /// When the agent last typed text, and in which window: a "Reply" or "Comment" click after
-    /// it posts that text.
-    typed_at: Option<Instant>,
-    typed_in: Option<(Option<u32>, String)>,
     /// Text mode: the controls listed in the newest turn, by id (1-based), and whether the model asked for a picture.
     listed: Vec<ax::Element>,
     want_look: bool,
@@ -240,18 +246,18 @@ struct Kept {
     /// something be sent).
     exact: Option<String>,
     placed_in: Option<(ax::Element, Option<String>)>,
+    /// The task did something else after that.
+    went_on: bool,
     /// The window it was put in is the one that the other app is told of, wherever the task goes after it.
     window_told: bool,
-    /// The task typed something.
-    typed: bool,
     /// The open windows the model was told of (`crate::docklane`).
     windows: Vec<docklane::Window>,
 }
 
 impl Kept {
     /// `cmd` comes in: all of it stays or none. The answer to a task's question (`asked`) goes on with that task, whose
-    /// history names the text and the windows, and an answer to a review starts nothing.
-    fn before(&mut self, cmd: &AgentCmd, asked: bool) {
+    /// history names the text and the windows, and an answer to a review starts nothing. Whether it is the same task.
+    fn before(&mut self, cmd: &AgentCmd, asked: bool) -> bool {
         let same = match cmd {
             AgentCmd::Message(_) => asked,
             AgentCmd::Resume | AgentCmd::ApproveReview(_) | AgentCmd::CancelReview(_) => true,
@@ -263,6 +269,7 @@ impl Kept {
         if let AgentCmd::FromApp(_, exact) = cmd {
             self.exact = exact.clone().map(|e| e.0);
         }
+        same
     }
 }
 
@@ -553,8 +560,6 @@ impl Agent {
             refused_click: None,
             confirmed: false,
             questions: Default::default(),
-            typed_at: None,
-            typed_in: None,
             listed: Vec::new(),
             want_look: false,
             reflexes: Default::default(),
@@ -614,7 +619,10 @@ impl Agent {
     /// What `cmd` changes before it runs.
     fn begin(&mut self, cmd: &AgentCmd) {
         self.for_app = matches!(cmd, AgentCmd::FromApp(..));
-        self.kept.before(cmd, self.asked);
+        let same = self.kept.before(cmd, self.asked);
+        if let Some(c) = self.ctl.as_mut().filter(|_| !same) {
+            c.know.new_task();
+        }
         // With an exact text the task is never run at once (`instant`), so a bare command in its words is judged here.
         let last = self.last_instant.as_ref().map(|(at, c)| (*at, c));
         let presses = |line: &str| match crate::instant::parse(line.trim_matches(['(', ')']), None, last) {
@@ -706,6 +714,11 @@ impl Agent {
         let started = Instant::now();
         self.shared.push_feed(FeedKind::User, text.trim().to_string());
         let refused = self.refused(&guard::as_action(&cmd));
+        if let Some(c) = &mut self.ctl {
+            c.know.new_step(None);
+            // The owner's own words are the yes.
+            c.know.own = !from_app;
+        }
         let done = match &cmd {
             _ if refused.is_some() => Err(anyhow::anyhow!(refused.unwrap_or_default())),
             crate::instant::Cmd::Scroll(lines) => {
@@ -725,14 +738,14 @@ impl Agent {
                 self.clear_way(x, y);
                 self.ctl_mut().and_then(|c| c.scroll(x, y, 0, *lines))
             }
-            crate::instant::Cmd::Key(k) => self.focus_for_keys().and_then(|_| self.ctl_mut()?.key_combo(k)),
-            crate::instant::Cmd::Press(k) => self.focus_for_keys().and_then(|_| self.ctl_mut()?.key_combo(k)),
+            crate::instant::Cmd::Key(k) => self.press_key(k),
+            crate::instant::Cmd::Press(k) => self.press_key(k),
             crate::instant::Cmd::Click { button, count } => {
                 let (x, y) = self.ctl.as_ref().map(|c| c.cursor()).unwrap_or((0, 0));
                 let b = button_from(button);
-                self.ctl_mut().and_then(|c| c.click(x, y, b, *count))
+                self.gated(|a| a.ctl_mut()?.click(x, y, b, *count))
             }
-            crate::instant::Cmd::Type(text) => self.focus_for_keys().and_then(|_| self.ctl_mut()?.type_text(text)),
+            crate::instant::Cmd::Type(text) => self.focus_for_keys().and_then(|_| self.gated(|a| a.ctl_mut()?.type_text(text))),
             // The app the user was in (not Open Skydive, where they typed this).
             crate::instant::Cmd::Link(url)
                 if crate::links::app_link(url) || url.starts_with('/') || url.starts_with(crate::instant::SETTINGS) =>
@@ -752,6 +765,12 @@ impl Agent {
                 r
             }
         };
+        if let Some(c) = &mut self.ctl {
+            c.know.own = false;
+        }
+        if matches!(self.shared.status(), Status::Review(_) | Status::Acting(_)) {
+            self.shared.set_status(Status::Idle);
+        }
         let ok = done.is_ok();
         report_instant(&self.shared, &cmd, done, from_app);
         if ok {
@@ -767,10 +786,9 @@ impl Agent {
     fn refused(&self, action: &Action) -> Option<String> {
         let at = |x, y| {
             let (x, y) = self.to_screen(x, y);
-            let app = ax::app_at(x, y)?;
-            Some(if crate::apps::front_bundle().as_ref() == Some(&app) { format!("{app} {}", front_names()) } else { app })
+            Some(format!("{} {}", ax::app_at(x, y)?, ax::reached(Some((x as f64, y as f64))).place()))
         };
-        let keys = || ax::apps_with_keys().into_iter().chain([front_names()]).collect();
+        let keys = || ax::apps_with_keys().into_iter().chain([ax::reached(None).place()]).collect();
         let open = match action {
             Action::OpenApp { name } => Some(Action::OpenApp { name: app_meant(&self.kept.windows, &crate::apps::installed(), name) }),
             _ => None,
@@ -1111,8 +1129,9 @@ impl Agent {
             }
             for p in said.iter() {
                 if !self.replaying {
-                    self.shared.push_feed(FeedKind::User, p.clone());
-                    self.log("user", p);
+                    let told = place::told(p);
+                    self.shared.push_feed(FeedKind::User, told);
+                    self.log("user", told);
                 }
                 parts.push(Part::Text(if first {
                     format!("Task from the user: {p}")
@@ -1621,12 +1640,6 @@ fn with_frames(history: &[Message], frames: Vec<Part>) -> Vec<Message> {
     messages
 }
 
-/// What is in front as the owner's `never_apps` can name it: the app, and the site of the web page in it.
-fn front_names() -> String {
-    let site = ax::page_address().and_then(|u| crate::links::sites(&u).into_iter().next());
-    format!("{} {}", crate::apps::front().unwrap_or_default(), site.unwrap_or_default())
-}
-
 /// The app an `open_app` name means: that of a shown window (`w12`), else the one of this Mac that it fits.
 fn app_meant(shown: &[docklane::Window], installed: &[String], name: &str) -> String {
     let window = docklane::named(shown, name).map(|w| w.app.clone());
@@ -1873,8 +1886,13 @@ impl Agent {
 
     /// Click with the pointer at the centre of what was just pressed
     /// through Accessibility, when the press did nothing (pages often
-    /// ignore it). The point clicked, or None when nothing was pressed.
+    /// ignore it). The point clicked, or None when nothing was pressed. Never what the owner was asked about or what is
+    /// named so: the press can have paid or sent, and only shows it late.
     pub(crate) fn click_pressed_with_pointer(&mut self) -> Option<Result<(i32, i32)>> {
+        let once = |e: &ax::Element| self.confirmed || guard::risky_on(&e.role, ax::state_of(&e.label).0);
+        if self.last_press.as_ref().is_some_and(|(e, _)| once(e)) {
+            return None;
+        }
         let (e, _) = self.last_press.take()?;
         let (cx, cy) = e.center();
         let (sx, sy) = (cx.round() as i32, cy.round() as i32);
@@ -2092,9 +2110,8 @@ impl Agent {
         match self.review(desc, &reason, true) {
             ReviewOutcome::Approved | ReviewOutcome::Passed => None,
             ReviewOutcome::Cancelled => {
-                self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
-                self.log("review", &format!("cancelled: {reason}"));
-                Some(("The user cancelled this action during review. Do not retry it unless they ask.".into(), After::Continue))
+                self.note_cancelled(&reason);
+                Some((CANCELLED.into(), After::Continue))
             }
             ReviewOutcome::Stopped => Some(("stopped by the user".into(), After::Interrupt)),
             ReviewOutcome::NoOwner(msg) => Some((msg, After::Continue)),
@@ -2145,91 +2162,73 @@ impl Agent {
 
     /// Typing into a password, card or code field is reviewed first, even
     /// when the model didn't flag it: the field in focus says what it is.
-    fn field_verdict(&self, planned: &tools::Planned) -> Verdict {
-        if !matches!(planned.action, Action::Type { .. }) || planned.sensitive {
-            return Verdict::Allow;
-        }
-        let Some((field, held, secure)) = ax::focused() else { return Verdict::Allow };
+    fn secret_field(&self, action: &Action) -> Option<String> {
+        let (field, held, secure) = matches!(action, Action::Type { .. }).then(ax::focused).flatten()?;
         // By its name: a box's label also says what it holds (`ax::stated`), which is not what kind of box it is.
-        match guard::sensitive_field(ax::field_name(&field, held.as_deref()), secure) {
-            Some(why) => {
-                log::info!("guard: focused {} is sensitive; reviewing the typing", field.describe());
-                Verdict::Review(why)
-            }
-            None => Verdict::Allow,
+        guard::sensitive_field(ax::field_name(&field, held.as_deref()), secure)
+    }
+
+    /// Whether the last gate asks about this step: then it is asked once, about what is really there by then.
+    fn gate_asks(&self, action: &Action) -> bool {
+        let sends = |c: &Controller| {
+            let sends = self.shared.config.read().behavior.confirm_sends;
+            guard::last_look(Input::Key("enter"), &c.look(None), &[], sends) != Verdict::Allow
+        };
+        match action {
+            Action::Click { .. } | Action::Key { .. } | Action::Drag { .. } => self.ctl.is_some(),
+            // Its last line break sends what the box holds.
+            Action::Type { text } => place::draft(text).1 && self.ctl.as_ref().is_some_and(sends),
+            _ => false,
         }
     }
 
-    /// "Reply", "Comment" or "Share" after the agent typed: that posts the
-    /// text, so it waits for an OK like a click on "Post".
-    fn typed_verdict(&self, planned: &tools::Planned) -> Verdict {
-        if !self.confirm_sends() {
-            return Verdict::Allow;
-        }
-        match &planned.action {
-            Action::Click { target: Some(t), .. } if self.posts_typed(t) => {
-                log::info!("guard: \u{201c}{t}\u{201d} after typing posts the text: confirm first");
-                Verdict::Confirm(format!("Click \u{201c}{t}\u{201d} to post what was typed"))
-            }
-            _ => Verdict::Allow,
-        }
-    }
-
-    /// Settings › Behavior › "Wait for my OK…". Off turns every check
-    /// added with it off too (the real button, Return to send, Reply after
-    /// typing), so a misfire can be switched off at once.
-    fn confirm_sends(&self) -> bool {
-        self.shared.config.read().behavior.confirm_sends
-    }
-
-    /// Text of an earlier task counts only in its own window: there a draft can wait that this click posts.
-    fn posts_typed(&self, name: &str) -> bool {
-        self.typed_at.is_some_and(|t| t.elapsed() < TYPED_POSTS_WITHIN)
-            && guard::submits_typed(name, || ax::web_area().is_some())
-            && (self.kept.typed || self.typed_in == ax::window_in_front())
-    }
-
-    fn note_typed(&mut self) {
-        (self.typed_at, self.typed_in, self.kept.typed) = (Some(Instant::now()), ax::window_in_front(), true);
-    }
-
-    /// What must be the same before and after a question about a step in the window in front.
-    fn sees(&self) -> impl PartialEq + std::fmt::Debug + use<> {
-        (ax::window_in_front(), ax::screen_key(None).map(|k| uncounted(&k)), ax::focused())
-    }
-
-    /// Wait for the user's OK before something that sends or posts, found
-    /// only as it is about to happen (the real button under a click, Return
-    /// in a message box). Ok(None): go ahead. Ok(Some(text)): cancelled,
-    /// tell the model. Err: stopped.
-    fn confirm_here(&mut self, what: &str, reason: &str) -> Result<Option<String>> {
-        if self.confirmed {
-            return Ok(None);
-        }
-        log::info!("guard: {reason}: waiting for an OK");
-        match self.review_here(what, reason, true) {
-            said @ (ReviewOutcome::Approved | ReviewOutcome::Passed) => {
-                self.confirmed = said == ReviewOutcome::Approved;
-                self.kept.placed_in = None;
-                self.shared.set_status(Status::Acting(what.to_string()));
-                Ok(None)
-            }
+    /// Runs one input. When the last gate holds it back, the owner is asked about what is really there, and after the yes
+    /// it goes there once or not at all.
+    fn gated<T>(&mut self, mut act: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        let ask = match act(self).map_err(|e| e.downcast::<Ask>()) {
+            Ok(done) => return Ok(done),
+            Err(Err(e)) => return Err(e),
+            Err(Ok(ask)) => ask,
+        };
+        log::info!("guard: {}: waiting for an OK", ask.why);
+        match self.review_here(&ask.what, &ask.why, true, ask.at) {
+            ReviewOutcome::Approved | ReviewOutcome::Passed => {}
             ReviewOutcome::Cancelled => {
-                self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
-                self.log("review", &format!("cancelled: {reason}"));
-                Ok(Some("not done: the user cancelled this during review. Do not retry it unless they ask.".into()))
+                self.note_cancelled(&ask.why);
+                return Err(NotDone(CANCELLED.into()).into());
             }
-            ReviewOutcome::Stopped => Err(Interrupted.into()),
-            ReviewOutcome::NoOwner(msg) => Ok(Some(msg)),
+            ReviewOutcome::Stopped => return Err(Interrupted.into()),
+            ReviewOutcome::NoOwner(msg) => return Err(NotDone(msg).into()),
         }
+        self.confirmed = true;
+        if !ask.to.unread {
+            self.kept.placed_in = None;
+        }
+        self.shared.set_status(Status::Acting(ask.what));
+        self.ctl_mut()?.know.allow(ask.to);
+        act(self).map_err(|e| if e.is::<Ask>() { NotDone(MOVED.into()).into() } else { e })
     }
 
-    /// `review` for a step that goes to the window in front.
-    fn review_here(&mut self, desc: &str, reason: &str, waits: bool) -> ReviewOutcome {
+    fn note_cancelled(&mut self, reason: &str) {
+        self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
+        self.log("review", &format!("cancelled: {reason}"));
+    }
+
+    fn press_key(&mut self, combo: &str) -> Result<()> {
+        self.gated(|a| {
+            a.focus_for_keys()?;
+            a.ctl_mut()?.key_combo(combo)
+        })
+    }
+
+    /// `review` for a step that goes to a point (`at`) or to the window in front.
+    fn review_here(&mut self, desc: &str, reason: &str, waits: bool, at: Option<(i32, i32)>) -> ReviewOutcome {
         let see = |a: &mut Self| {
-            // Our own window, where the owner may have clicked the yes, goes behind again.
-            let _ = a.focus_for_keys();
-            a.sees()
+            if at.is_none() {
+                // Our own window, where the owner may have clicked the yes, goes behind again.
+                let _ = a.focus_for_keys();
+            }
+            a.ctl.as_ref().map(|c| c.look(at))
         };
         let said = ask_about(self, see, |a| a.review(desc, reason, waits));
         if matches!(&said, ReviewOutcome::NoOwner(m) if m == MOVED) {
@@ -2237,22 +2236,6 @@ impl Agent {
             self.log("review", &format!("not run, another screen after the yes: {reason}"));
         }
         said
-    }
-
-    /// Why this key, with what is focused now, sends or posts something.
-    fn send_key_reason(&self, combo: &str) -> Option<String> {
-        if !self.confirm_sends() {
-            return None;
-        }
-        let app = app_here();
-        if !matches!(pressed(combo), Some((_, enigo::Key::Return | enigo::Key::Space))) {
-            return guard::app_key(combo, app.as_deref());
-        }
-        let at = ax::focused();
-        let (role, name) = at.as_ref().map_or(("", ""), |(f, held, _)| (f.role.as_str(), ax::field_name(f, held.as_deref())));
-        let why = guard::send_key(combo, role, name, app.as_deref())?;
-        log::info!("guard: {combo} in {role} “{name}” ({}) sends: confirm first", app.unwrap_or_default());
-        Some(why)
     }
 
     fn execute_inner(&mut self, call: &ToolCall) -> (String, After) {
@@ -2315,24 +2298,18 @@ impl Agent {
         }
         let desc = match &planned.action {
             Action::OpenApp { name } => docklane::named(&self.kept.windows, name).map(|w| format!("Opening {}", w.app)),
+            Action::Type { text } if placing => Some(format!("Type {}", place::given(text))),
             _ => None,
         }
         .unwrap_or_else(|| planned.action.describe());
 
         self.confirmed = false;
-        // By the list the kind of control is known too.
-        let risky = |t: &str| {
-            let named = || self.listed.iter().filter(|e| by_id.is_some() && e.label == t);
-            if named().next().is_none() { guard::risky_click(t) } else { named().any(|e| guard::risky_on(&e.role, ax::state_of(t).0)) }
-        };
-        let verdict = match self.refused(&planned.action).map_or_else(|| guard::check_by(&planned, risky), Verdict::Block) {
-            Verdict::Allow => match self.field_verdict(&planned) {
-                // A click into a text box named like a post button ("Comment") posts nothing, it sets the caret: it
-                // waited for an OK no one gave, and the agent hung (probe on the mini, 2026-12-21).
-                Verdict::Allow if crate::textmode::on_text_box(call, &self.listed) => Verdict::Allow,
-                Verdict::Allow => self.typed_verdict(&planned),
-                v => v,
-            },
+        if let Some(c) = &mut self.ctl {
+            c.know.new_step(self.kept.exact.clone());
+        }
+        let secret = self.secret_field(&planned.action);
+        let verdict = match self.refused(&planned.action).map_or_else(|| guard::check(&planned), Verdict::Block) {
+            Verdict::Allow => secret.clone().map_or(Verdict::Allow, Verdict::Review),
             v => v,
         };
         let (reason, waits) = match verdict {
@@ -2343,23 +2320,33 @@ impl Agent {
                 return (why, After::Continue);
             }
             Verdict::Review(reason) => (Some(reason), false),
+            Verdict::Confirm(reason) if !placing && secret.is_none() && self.gate_asks(&planned.action) => {
+                if let Some(c) = &mut self.ctl {
+                    c.know.flag = Some(reason);
+                }
+                (None, false)
+            }
             Verdict::Confirm(reason) => (Some(reason), true),
         };
         if let Some(reason) = reason {
-            let here = matches!(planned.action, Action::Click { .. } | Action::Type { .. } | Action::Key { .. } | Action::Drag { .. });
-            let said = if here { self.review_here(&desc, &reason, waits) } else { self.review(&desc, &reason, waits) };
+            let said = match (&planned.action, &self.ctl) {
+                (Action::Type { text }, Some(c)) => {
+                    let whole = || c.look(None).question(Input::Text(text));
+                    let what = secret.unwrap_or_else(|| if placing { desc.clone() } else { whole() });
+                    self.review_here(&what, &reason, waits, None)
+                }
+                _ => self.review(&desc, &reason, waits),
+            };
             match said {
                 ReviewOutcome::Approved | ReviewOutcome::Passed => {
-                    self.confirmed = said == ReviewOutcome::Approved;
                     self.kept.placed_in = None;
+                    if let (Action::Type { text }, Some(c)) = (&planned.action, &mut self.ctl) {
+                        c.know.agreed = text.clone();
+                    }
                 }
                 ReviewOutcome::Cancelled => {
-                    self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
-                    self.log("review", &format!("cancelled: {reason}"));
-                    return (
-                        "The user cancelled this action during review. Do not retry it unless they ask.".into(),
-                        After::Continue,
-                    );
+                    self.note_cancelled(&reason);
+                    return (CANCELLED.into(), After::Continue);
                 }
                 ReviewOutcome::Stopped => return ("stopped by the user".into(), After::Interrupt),
                 ReviewOutcome::NoOwner(msg) => return (msg, After::Continue),
@@ -2413,7 +2400,12 @@ impl Agent {
             self.log("action", &format!("{desc} {}", call.args));
         }
 
-        let result = if placing { self.place_exact() } else { self.perform(&planned.action) };
+        self.kept.went_on |= !placing && planned.action.is_input();
+        let result = if placing { self.gated(Self::place_exact) } else { self.perform(&planned.action) };
+        let returns = matches!(&planned.action, Action::Key { .. }) || matches!(&planned.action, Action::Type { text } if text.contains('\n'));
+        if let Some(c) = self.ctl.as_mut().filter(|_| returns) {
+            c.know.agreed.clear();
+        }
         if result.is_err() {
             self.repeats.forget_intent(&planned.action);
             if let Some(key) = &repeat_key {
@@ -2441,6 +2433,7 @@ impl Agent {
                     After::Interrupt,
                 )
             }
+            Err(e) if e.is::<NotDone>() || e.is::<Ask>() => (e.to_string(), After::Continue),
             Err(e) => {
                 self.shared.push_feed(FeedKind::Error, format!("{desc} failed: {e:#}"));
                 (format!("error: {e:#}"), After::Continue)
@@ -2459,9 +2452,10 @@ impl Agent {
         if at.as_ref().is_some_and(|(f, ..)| !ax::takes_text(&f.role)) {
             return Ok((place::NO_BOX.into(), After::Continue));
         }
-        let first = self.kept.placed_in.take().filter(|(b, _)| at.as_ref().is_some_and(|(now, ..)| place::same_box(b, now)));
+        let first = self.kept.placed_in.clone().filter(|(b, _)| at.as_ref().is_some_and(|(now, ..)| place::same_box(b, now)));
         *self.shared.placed.lock() = Some(place::Placed::No);
-        self.note_typed();
+        self.kept.went_on = false;
+        self.ctl_mut()?.know.wrote = place::given(&text);
         let mut on = place::Focused::new(self.ctl_mut()?);
         let (placed, lost) = (place::put_once(&mut on, &text, first.as_ref().map(|(_, was)| was.as_deref())), on.lost);
         let lost = self.clipboard_lost(lost);
@@ -2497,16 +2491,18 @@ impl Agent {
     }
 
     /// At the end of a task: a text that the model cleared or wrote over after it was put in is not placed, and one it
-    /// wrote beside is not alone. A box that cannot be read, or the focus on another one, says nothing about it.
+    /// wrote beside is not alone. When the box cannot be read again after more steps, it is not known to be there.
     fn recheck_placed(&self) {
-        if let (Some(text), Some((at, was))) = (&self.kept.exact, &self.kept.placed_in)
-            && let Some((now, Some(held), _)) = ax::focused()
-            && place::same_box(at, &now)
-        {
-            let placed = place::stands(was.as_deref(), &held, text);
-            log::info!("exact text at the end of the task: {placed:?}");
-            *self.shared.placed.lock() = Some(placed);
-        }
+        let (Some(text), Some((at, was))) = (&self.kept.exact, &self.kept.placed_in) else { return };
+        let focused = ax::focused().filter(|(now, ..)| place::same_box(at, now)).and_then(|(_, held, _)| held);
+        let mut last = self.shared.placed.lock();
+        let placed = match focused.or_else(|| ax::held_in(at)) {
+            Some(held) => place::stands(was.as_deref(), &held, text),
+            None if self.kept.went_on && last.is_some_and(place::Placed::ok) => place::Placed::Unsure,
+            None => return,
+        };
+        log::info!("exact text at the end of the task: {placed:?}");
+        *last = Some(placed);
     }
 
     fn perform(&mut self, action: &Action) -> Result<(String, After)> {
@@ -2614,23 +2610,8 @@ impl Agent {
                     },
                 };
                 self.refused_click = None;
-                // The button the click really lands on: "Post" even when the
-                // model called it "the blue button", or "Reply" after typing.
-                if board.is_none() && !self.confirmed && self.confirm_sends() {
-                    // By its name, and never a text box: a click into a box named \u{201c}Comment\u{201d} after typing
-                    // posts nothing, and it waited for an OK no one gave (probe on the mini, 2026-12-21).
-                    let lands_on = match &check {
-                        ax::Check::Hit(e) | ax::Check::Moved { to: e, .. } | ax::Check::Wrong { under: e } if !ax::takes_text(&e.role) => {
-                            Some((e.role.as_str(), ax::state_of(e.label.trim()).0))
-                        }
-                        ax::Check::Hit(_) | ax::Check::Moved { .. } | ax::Check::Wrong { .. } | ax::Check::Unknown => None,
-                    };
-                    if let Some((_, l)) = lands_on.filter(|(role, l)| guard::risky_on(role, l) || self.posts_typed(l))
-                        && let Some(msg) = self.confirm_here(&action.describe(), &format!("Click \u{201c}{l}\u{201d}"))?
-                    {
-                        return ok(&msg);
-                    }
-                }
+                self.ctl_mut()?.know.said = target.as_deref().map(|t| ax::state_of(t.trim()).0.to_string()).unwrap_or_default();
+                let mut by_press = None;
                 if board.is_none() && hold.is_none() && *clicks == 1 && button_from(button) == enigo::Button::Left {
                     let known = match &check {
                         ax::Check::Hit(e) | ax::Check::Moved { to: e, .. } => Some(e),
@@ -2645,34 +2626,36 @@ impl Agent {
                         log::info!("click: {} was pressed a moment ago; using the pointer this time", known.map(|e| e.describe()).unwrap_or_default());
                         self.last_press = None;
                     }
-                    if let Some(e) = known.filter(|_| !again)
-                        && self.shared.config.read().behavior.background_clicks
-                    {
-                        self.ctl_mut()?.free_at(sx, sy)?;
+                    by_press = known.filter(|_| !again && self.shared.config.read().behavior.background_clicks).cloned();
+                }
+                let pressed = self.gated(|a| {
+                    if let Some(e) = &by_press {
                         let t = Instant::now();
-                        match ax::press(e) {
+                        match a.ctl_mut()?.press(e)? {
                             Ok(()) => {
                                 log::info!(
                                     "click: pressed {} through Accessibility in {} ms, pointer not moved",
                                     e.describe(),
                                     t.elapsed().as_millis()
                                 );
-                                self.ripple(sx, sy);
-                                self.last_clicked = Some((sx, sy));
-                                self.shared.agent_acted.store(true, Ordering::SeqCst);
-                                self.last_press = Some((e.clone(), Instant::now()));
-                                self.last_via = Some("press");
-                                return ok(&format!("{said} {PRESSED}"));
+                                return Ok(true);
                             }
                             Err(why) => log::info!("click: background press of {} skipped ({why}); using the pointer", e.describe()),
                         }
                     }
-                }
-                self.last_via = Some("pointer");
-                self.clear_way(sx, sy);
+                    a.clear_way(sx, sy);
+                    a.ctl_mut()?.click_holding(sx, sy, button_from(button), *clicks, hold.as_deref())?;
+                    Ok(false)
+                })?;
                 self.ripple(sx, sy);
                 self.last_clicked = Some((sx, sy));
-                self.ctl_mut()?.click_holding(sx, sy, button_from(button), *clicks, hold.as_deref())?;
+                if let Some(e) = by_press.filter(|_| pressed) {
+                    self.shared.agent_acted.store(true, Ordering::SeqCst);
+                    self.last_press = Some((e, Instant::now()));
+                    self.last_via = Some("press");
+                    return ok(&format!("{said} {PRESSED}"));
+                }
+                self.last_via = Some("pointer");
                 ok(&match hold {
                     Some(h) => format!("{said} with {h} held"),
                     None => said,
@@ -2723,9 +2706,11 @@ impl Agent {
             Action::Drag { x1, y1, x2, y2 } => {
                 let a = self.to_screen(*x1, *y1);
                 let b = self.to_screen(*x2, *y2);
-                self.clear_way(a.0, a.1);
-                self.clear_way(b.0, b.1);
-                self.ctl_mut()?.drag(a, b)?;
+                self.gated(|on| {
+                    on.clear_way(a.0, a.1);
+                    on.clear_way(b.0, b.1);
+                    on.ctl_mut()?.drag(a, b)
+                })?;
                 ok("ok")
             }
             Action::Scroll { x, y, dx, dy } => {
@@ -2737,51 +2722,44 @@ impl Agent {
             }
             Action::Type { text } => {
                 self.focus_for_keys()?;
+                let to = self.ctl_mut()?.look(None);
                 // In a message box Return sends: only a line break at the end of the text is meant as one.
-                let (chat, page) = if text.contains('\n') {
-                    let (at, app) = (ax::focused(), app_here());
-                    let focus = at.as_ref().map(|(f, held, _)| (f.role.as_str(), ax::field_name(f, held.as_deref())));
-                    let unread = at.is_none() && app.as_deref().is_some_and(crate::apps::is_browser);
-                    (unread || guard::message_box(focus, app.as_deref()), unread || ax::focus_in_page())
-                } else {
-                    (false, false)
-                };
+                let chat = text.contains('\n') && to.sends_typed();
                 let (draft, end) = place::draft(text);
-                let send = chat && end;
-                let why = if send && self.confirm_sends() {
-                    log::info!("guard: a line break at the end of a message sends it: confirm first");
-                    Some(format!("Type and send \u{201c}{}\u{201d}", crate::tools::ellipsize(text.trim(), 60)))
-                } else if text.contains([' ', '\n']) {
-                    // Typed while a button has the focus, a space presses it.
-                    self.send_key_reason("space")
-                } else {
-                    None
-                };
-                if let Some(why) = why {
-                    if let Some(msg) = self.confirm_here(&action.describe(), &why)? {
-                        return ok(&msg);
-                    }
-                    self.focus_for_keys()?;
-                }
-                self.ctl_mut()?.check_keys()?;
-                if let Some(now) = ax::set_when(text) {
-                    self.note_typed();
+                self.ctl_mut()?.know.wrote = draft.to_string();
+                if text.contains(|c: char| c.is_ascii_digit())
+                    && let Some(now) = self.gated(|a| a.ctl_mut()?.enter(text, ax::set_when))?
+                {
                     return ok(&format!("ok; the field now holds \u{201c}{now}\u{201d}"));
                 }
-                self.note_typed();
-                if place::soft(text, chat, page) {
-                    let mut on = place::Focused::new(self.ctl_mut()?);
-                    let (there, lost) = (place::message(&mut on, draft, send), on.lost);
+                let unsent = |e: anyhow::Error| match e.downcast::<NotDone>() {
+                    Ok(n) => NotDone(n.0 + IN_THE_BOX).into(),
+                    Err(e) => e,
+                };
+                if place::soft(text, chat, to.page) {
+                    let (there, lost) = self.gated(|a| {
+                        let mut on = place::Focused::new(a.ctl_mut()?);
+                        place::message(&mut on, draft).map(|there| (there, on.lost))
+                    })?;
                     let lost = self.clipboard_lost(lost);
-                    let said = match (send, there?) {
-                        (true, true) => "ok; typed it and pressed Return".into(),
+                    let said = match (chat && end, there) {
+                        (true, true) => {
+                            self.press_key("enter").map_err(unsent)?;
+                            "ok; typed it and pressed Return".into()
+                        }
                         (true, false) => "typed, but not sent: the box does not hold the text as you wrote it. Look at it first.".into(),
                         _ => typed_result(draft),
                     };
                     return ok(&format!("{said}{lost}"));
                 }
-                if !ax::insert(text) {
-                    self.ctl_mut()?.type_text(text)?;
+                // Not into a terminal, where a line break in it would run.
+                let native = to.role == "AXTextArea" && !to.page && to.command().is_none();
+                if !native || self.gated(|a| a.ctl_mut()?.enter(text, |t| ax::insert(t).then_some(())))?.is_none() {
+                    let mut rest = text.as_str();
+                    while !rest.is_empty() {
+                        let begun = rest.len() < text.len();
+                        self.gated(|a| a.ctl_mut()?.type_next(&mut rest)).map_err(|e| if begun { unsent(e) } else { e })?;
+                    }
                 }
                 ok(&typed_result(text))
             }
@@ -2790,14 +2768,8 @@ impl Agent {
                 // knows (it often means another app).
                 let quits = pressed(combo) == pressed("cmd+q");
                 self.focus_for_keys()?;
-                if let Some(why) = self.send_key_reason(combo) {
-                    if let Some(msg) = self.confirm_here(&action.describe(), &why)? {
-                        return ok(&msg);
-                    }
-                    self.focus_for_keys()?;
-                }
                 let front = if quits { crate::apps::front() } else { None };
-                self.ctl_mut()?.key_combo(combo)?;
+                self.press_key(combo)?;
                 match front {
                     Some(app) => ok(&format!("ok; that quit {app}, the app in front. To quit a named app use quit_app.")),
                     None => ok(&key_result()),
@@ -3138,9 +3110,10 @@ impl Agent {
     /// A command this point does not handle runs after the task (a task from another app gets its own run then).
     fn defer(&mut self, cmd: AgentCmd) {
         if let AgentCmd::FromApp(t, _) = &cmd {
-            self.shared.push_feed(FeedKind::System, format!("Another app's task waits until this one ends: {t}"));
+            self.shared.push_feed(FeedKind::System, format!("Another app's task waits until this one ends: {}", place::told(t)));
+        } else {
+            log::info!("agent: {cmd:?} deferred until the task ends");
         }
-        log::info!("agent: {cmd:?} deferred until the task ends");
         self.later.push_back(cmd);
     }
 
@@ -3224,13 +3197,15 @@ impl Agent {
             self.shared.push_feed(FeedKind::System, format!("Not run (no owner here): {reason}"));
             return ReviewOutcome::NoOwner(no_owner(None));
         }
-        // Another app answers by the words alone (`review` on the bridge), so the same words get a count.
-        let mut words = desc.to_string();
+        // Another app answers by the words alone (`review` on the bridge), so no two questions have the same: they say
+        // when, also after a new start of this app, and a second one in that second gets a count.
+        let at = chrono::Local::now().format("%H:%M:%S");
+        let mut words = format!("{desc} ({at})");
         for n in 2.. {
             if self.questions.insert(words.clone()) {
                 break;
             }
-            words = format!("{desc} ({n})");
+            words = format!("{desc} ({at}, {n})");
         }
         let review = Review {
             id: crate::shared::next_review(),
@@ -3259,6 +3234,10 @@ impl Agent {
             }
             match self.rx.recv_timeout(Duration::from_millis(30)) {
                 // “Continue” on a countdown is a yes to what it says, not to a sending found after it.
+                Ok(AgentCmd::ApproveReview(id)) if id == review.id && !review.takes(Instant::now()) => {
+                    log::info!("review {id}: a yes {} ms after it began, no effect", review.started.elapsed().as_millis());
+                    self.shared.push_feed(FeedKind::System, crate::shared::TOO_SOON);
+                }
                 Ok(AgentCmd::ApproveReview(id)) if id == review.id => return if waits { ReviewOutcome::Approved } else { ReviewOutcome::Passed },
                 Ok(AgentCmd::CancelReview(id)) if id == review.id => return ReviewOutcome::Cancelled,
                 Ok(late @ (AgentCmd::ApproveReview(_) | AgentCmd::CancelReview(_))) => {
@@ -3283,19 +3262,6 @@ impl Agent {
             }
         }
     }
-}
-
-/// A window's title without its counters: “(3) Inbox” and “(4) Inbox” are one window.
-fn uncounted(title: &str) -> String {
-    let mut parts = title.split('(');
-    let mut out = parts.next().unwrap_or_default().to_string();
-    for p in parts {
-        match p.split_once(')').filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '+')) {
-            Some((_, rest)) => out.push_str(rest),
-            None => out.extend(["(", p]),
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The app in front, as the guard knows it.

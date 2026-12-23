@@ -636,12 +636,14 @@ impl Agent {
                                     reclick.record(target, p, changed, Instant::now());
                                     if !changed {
                                         log::info!("live: click at ({:.0}, {:.0}) changed nothing", p.0, p.1);
-                                        output.push_str(
+                                        output.push_str(if self.confirmed {
+                                            super::hands::ONCE
+                                        } else {
                                             "; but the screen barely changed in 2.5 seconds. Fine if it was a \
                                              small change (a text box getting the cursor: type next; a \
                                              checkbox); otherwise the click probably missed, so check the \
-                                             newest frame before trying again.",
-                                        );
+                                             newest frame before trying again."
+                                        });
                                     }
                                 } else if opens && !changed {
                                     output.push_str(

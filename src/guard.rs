@@ -101,9 +101,8 @@ const BLOCKED_TEXT: &[(&str, &str)] = &[
     ("| sh", "pipes into a shell"),
 ];
 
-/// Text that deletes for good: it always waits for a yes.
+/// Text that deletes for good: it always waits for a yes, as a command that deletes files does ([`deletes`]).
 const DELETE_TEXT: &[(&str, &str)] = &[
-    ("rm -r", "Permanently delete files"),
     ("drop table", "Delete a database table"),
     ("drop database", "Delete a database"),
     ("truncate table", "Delete all rows in a table"),
@@ -115,6 +114,37 @@ const REVIEW_TEXT: &[(&str, &str)] = &[
     ("git push -f", "Force-push over remote history"),
     ("shutdown", "Shut down the computer"),
 ];
+
+const DELETES_FILES: &str = "Permanently delete files";
+/// What a shell command can begin with before the command it runs.
+const RUNS: &[&str] = &[
+    "sudo", "doas", "env", "command", "builtin", "exec", "nohup", "time", "nice", "xargs", "eval", "sh", "bash", "zsh", "then", "do", "else",
+];
+/// Terminal apps: Return there runs the last line.
+const TERMINALS: &[&str] = &["terminal", "iterm", "iterm2", "ghostty", "warp", "kitty", "alacritty", "wezterm", "hyper", "tabby"];
+
+/// Whether a shell deletes files for good with `text`. A sentence that names a command does not. `prompt`: other words
+/// can stand before the command, as in a terminal's last line.
+fn deletes(text: &str, prompt: bool) -> bool {
+    text.to_lowercase().split(|c| "\n\r;|&(){}`".contains(c)).any(|part| {
+        // A command by its path, with a backslash or in quotes is the same command.
+        let bare = |w| str::trim_matches(w, ['\\', '"', '\'']).rsplit('/').next().unwrap_or_default();
+        let w: Vec<&str> = part.split_whitespace().map(bare).collect();
+        (0..if prompt { w.len() } else { 1 }).any(|i| w.get(i..).is_some_and(deletes_in))
+    })
+}
+
+fn deletes_in(w: &[&str]) -> bool {
+    let rm = |w: &&str| matches!(*w, "rm" | "srm" | "unlink" | "shred");
+    let force = |w: &&str| *w == "--force" || w.starts_with('-') && !w.starts_with("--") && w.contains('f');
+    match w {
+        [c, rest @ ..] if rm(c) => !rest.is_empty(),
+        [c, rest @ ..] if RUNS.contains(c) || c.contains('=') => rest.iter().any(rm) || (0..rest.len()).any(|i| deletes_in(&rest[i..])),
+        ["find", rest @ ..] => rest.contains(&"-delete") || rest.iter().any(rm),
+        ["git", rest @ ..] => rest.contains(&"clean") && rest.iter().any(force) || rest.contains(&"reset") && rest.contains(&"--hard"),
+        _ => w.windows(2).any(|p| rm(&p[0]) && p[1].starts_with('-')),
+    }
+}
 
 /// Shortcuts that permanently delete or empty the trash: they always wait for a yes.
 const DELETE_KEYS: &[(&str, &str)] = &[
@@ -175,9 +205,16 @@ const SUBMIT_AFTER_TYPING: &[&str] = &[
 
 /// Labels of fields that only search, filter or go somewhere: Return there
 /// sends nothing to anyone.
-const LOOKUP_FIELD_WORDS: &[&str] = &[
-    "search", "find", "filter", "address", "url", "location", "jump", "lookup", "zoek", "zoeken", "zoekbalk", "adres", "locatie",
-];
+const LOOKUP_FIELD_WORDS: &[&str] = &["search", "find", "filter", "jump", "lookup", "zoek", "zoeken", "zoekbalk"];
+/// The same outside a web page: in one, a field with such a name is part of a form.
+const PLACE_FIELD_WORDS: &[&str] = &["address", "url", "location", "adres", "locatie"];
+
+/// Whether a text box of that name only looks something up. `page`: it is in a web page.
+fn looks_up(name: &str, page: bool) -> bool {
+    words(name).iter().any(|w| {
+        LOOKUP_FIELD_WORDS.contains(&w.as_str()) || w.starts_with("zoek") || !page && PLACE_FIELD_WORDS.contains(&w.as_str())
+    })
+}
 
 /// Labels of fields where Return sends what is in them.
 const COMPOSER_WORDS: &[&str] = &[
@@ -262,12 +299,11 @@ pub fn return_sends(role: &str, label: &str, app: Option<&str>) -> bool {
     if !text_entry(role) || role == "AXSearchField" {
         return false;
     }
-    let w = words(label);
-    if w.iter().any(|x| LOOKUP_FIELD_WORDS.contains(&x.as_str())) {
+    if looks_up(label, false) {
         return false;
     }
     let lower = label.to_lowercase();
-    w.iter().any(|x| COMPOSER_WORDS.contains(&x.as_str()))
+    words(label).iter().any(|x| COMPOSER_WORDS.contains(&x.as_str()))
         || COMPOSER_PHRASES.iter().any(|p| lower.contains(p))
         || chat_app(app)
 }
@@ -313,37 +349,196 @@ pub fn only_fills(text: &str, focus: Option<(&str, &str, bool)>, app: Option<&st
     }
 }
 
-/// Why pressing `combo` with this element focused sends, posts or deletes
-/// something, so it needs an OK first. None for an ordinary key.
-///
-/// - Return in a message box (or any text box in a chat app, also one that cannot be read) sends it. In a browser it
-///   can when nothing says what has the focus.
-/// - Cmd+Return or Ctrl+Return in any text box, or where no box can be read, sends it in most apps
-///   (Gmail, LinkedIn, X, Slack's edit box), except search and address bars.
-/// - Return or Space on a focused button presses it, so a button named
-///   like "Post" counts.
-pub fn send_key(combo: &str, role: &str, label: &str, app: Option<&str>) -> Option<String> {
-    let (held, key) = pressed(combo)?;
-    let enter = key == Key::Return;
-    let place = if label.trim().is_empty() { "the text box".to_string() } else { format!("\u{201c}{}\u{201d}", label.trim()) };
-    if (enter || key == Key::Space) && risky_on(role, label) {
-        return Some(format!("Press \u{201c}{}\u{201d}", label.trim()));
+/// One input as it goes out.
+#[derive(Debug, Clone, Copy)]
+pub enum Input<'a> {
+    /// A click on a control, or a press of it, with what the model calls it.
+    Press(&'a str),
+    /// The end of a drag.
+    Drop,
+    Key(&'a str),
+    /// Letters with no line break.
+    Text(&'a str),
+    /// A scroll, a hover, the start of a drag: alone it changes nothing.
+    Over,
+}
+
+/// What an input goes to, read as it goes out (`ax::reached`): the control at its point, or the one with the keyboard.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Target {
+    /// Its app, as [`known_as`] gives it.
+    pub app: String,
+    /// “app | window title”, and the window's number.
+    pub screen: String,
+    pub window: Option<u32>,
+    /// The control's kind, name and place. No kind: nothing can be read there.
+    pub role: String,
+    pub name: String,
+    pub frame: (f64, f64, f64, f64),
+    /// What the text box with the keyboard holds, and what the agent typed last when that cannot be read.
+    pub held: Option<String>,
+    pub wrote: String,
+    /// The site of the web page in its window, and whether the control is in that page.
+    pub site: Option<String>,
+    pub page: bool,
+    /// A browser whose page could not be read.
+    pub unread: bool,
+    /// The button that Return presses in this window.
+    pub default: String,
+    /// The agent typed something here, which a “Reply” posts.
+    pub typed: bool,
+    /// The owner read the terminal line that Return runs here, and said yes.
+    pub agreed: bool,
+}
+
+impl Target {
+    /// What it is in as the owner's list can name it: the app and the page, by the window's title when that is not read.
+    pub fn place(&self) -> String {
+        let (app, title) = self.screen.split_once(" | ").unwrap_or((&self.screen, ""));
+        format!("{app} {}", self.site.as_deref().unwrap_or(if self.unread { title } else { "" }))
     }
-    if !enter {
-        return None;
+
+    /// The app the rules go by. The web page of a chat app counts as that app.
+    fn kind(&self) -> Option<&str> {
+        let site = words(self.site.as_deref().unwrap_or_default());
+        CHAT_APPS.iter().copied().find(|a| self.page && site.iter().any(|w| w == a)).or(Some(self.app.as_str()).filter(|a| !a.is_empty()))
     }
-    let page = role.is_empty() && app.is_some_and(crate::apps::is_browser);
-    let boxed = text_entry(role) || matches!(role, "" | "AXGroup" | "AXWebArea");
-    match held.as_slice() {
-        [] if page || message_box(Some((role, label)), app) => Some(format!("Press Return to send what is in {place}")),
-        [first @ (Key::Meta | Key::Control), ..]
-            if message_box(Some((role, label)), app)
-                || boxed && role != "AXSearchField" && !words(label).iter().any(|x| LOOKUP_FIELD_WORDS.contains(&x.as_str())) =>
-        {
-            Some(format!("Press {} to send what is in {place}", if *first == Key::Meta { "\u{2318}Return" } else { "Ctrl+Return" }))
+
+    /// The line of a terminal that Return runs, with its prompt.
+    pub fn command(&self) -> Option<&str> {
+        let held = self.held.as_deref().filter(|_| TERMINALS.contains(&self.app.to_lowercase().as_str()))?;
+        held.trim_end().lines().last()
+    }
+
+    /// Whether the terminal line that Return runs deletes only what a line of `text` does, which the owner agreed to.
+    pub fn runs_only(&self, text: &str) -> bool {
+        let rest = |l: &str| self.command()?.trim().strip_suffix(l.trim());
+        text.lines().any(|l| deletes(l, false) && rest(l).is_some_and(|prompt| !deletes(prompt, true)))
+    }
+
+    /// Whether a press of it, named so, sends, posts, pays or deletes.
+    fn sends_by(&self, name: &str) -> bool {
+        can_press(&self.role, name) && (risky_click(name) || self.typed && submits_typed(name, || self.page))
+    }
+
+    /// Whether Return sends what is typed here. In a browser it can when nothing says what has the keyboard.
+    pub fn sends_typed(&self) -> bool {
+        self.role.is_empty() && crate::apps::is_browser(&self.app) || message_box(Some((&self.role, &self.name)), self.kind())
+    }
+
+    /// Why `combo` sends, posts or deletes something here. None for an ordinary key.
+    ///
+    /// - Return or Space on a button presses it.
+    /// - Return in a message box (or any text box in a chat app, also one that cannot be read) sends it. In a one-line
+    ///   box of a web page it submits the form. In a dialog it presses the default button, in a terminal it runs the line.
+    /// - Cmd+Return or Ctrl+Return in any text box, or where no box can be read, sends it in most apps
+    ///   (Gmail, LinkedIn, X, Slack's edit box), except search and address bars.
+    fn key_sends(&self, combo: &str) -> Option<String> {
+        let (held, key) = pressed(combo)?;
+        let press = |n: &str| format!("Press \u{201c}{}\u{201d}", n.trim());
+        if !matches!(key, Key::Return | Key::Space) {
+            return app_key(combo, self.kind());
         }
-        _ => None,
+        if self.sends_by(&self.name) {
+            return Some(press(&self.name));
+        }
+        if key == Key::Space {
+            return None;
+        }
+        let (role, name) = (self.role.as_str(), self.name.trim());
+        let place = if name.is_empty() { "the text box".to_string() } else { format!("\u{201c}{name}\u{201d}") };
+        let boxed = text_entry(role) || matches!(role, "" | "AXGroup" | "AXWebArea");
+        match held.first() {
+            None if self.sends_typed() => Some(format!("Press Return to send what is in {place}")),
+            Some(k @ (Key::Meta | Key::Control)) if self.sends_typed() || boxed && role != "AXSearchField" && !looks_up(name, false) => {
+                Some(format!("Press {} to send what is in {place}", if *k == Key::Meta { "\u{2318}Return" } else { "Ctrl+Return" }))
+            }
+            _ if self.page && self.site.is_some() && matches!(role, "AXTextField" | "AXComboBox") && !looks_up(name, true) => {
+                Some(format!("Press Return in {place}, which submits the form"))
+            }
+            _ if role != "AXTextArea" && risky_click(&self.default) => Some(press(&self.default)),
+            _ if !self.agreed && self.command().is_some_and(|c| deletes(c, true)) => Some(DELETES_FILES.into()),
+            _ => None,
+        }
     }
+
+    /// The question about `input`, in the words of what is really there: the control, its window, and the text it sends.
+    pub fn question(&self, input: Input) -> String {
+        let quoted = |s: &str| format!("\u{201c}{}\u{201d}", s.trim());
+        let name = if self.name.trim().is_empty() { String::new() } else { quoted(&self.name) };
+        let what = match input {
+            Input::Press(said) if name.is_empty() && !said.is_empty() => format!("Click {}", quoted(said)),
+            Input::Press(_) => format!("Click {}", if name.is_empty() { "something that has no name" } else { &name }),
+            Input::Drop => format!("Drop on {name}"),
+            Input::Key(k) => format!("Press {k} on {}", if name.is_empty() { "what has the keyboard" } else { &name }),
+            Input::Text(t) if text_entry(&self.role) || name.is_empty() => format!("Type {}", quoted(&shown(t))),
+            Input::Text(t) => format!("Type {} on {name}", quoted(&shown(t))),
+            Input::Over => "Scroll".into(),
+        };
+        let place = if self.screen.is_empty() { String::new() } else { format!(" in {}", self.screen) };
+        let held = self.command().or(self.held.as_deref());
+        let text = match shown(held.unwrap_or(&self.wrote)) {
+            t if t.is_empty() || matches!(input, Input::Text(_)) => String::new(),
+            t if held.is_none() => format!(", after typing {}", quoted(&t)),
+            t => format!(", with the text {}", quoted(&t)),
+        };
+        format!("{what}{place}{text}")
+    }
+}
+
+/// A text as a question shows it: on one line, and only its start and its end when it is long.
+pub fn shown(text: &str) -> String {
+    let (all, start, end) = (400, 250, 120);
+    let line: Vec<char> = crate::textmode::one_line(text.trim()).chars().collect();
+    let part = |c: &[char]| c.iter().collect::<String>();
+    if line.len() <= all { part(&line) } else { format!("{} \u{2026} {}", part(&line[..start]), part(&line[line.len() - end..])) }
+}
+
+/// The one rule for an input as it goes out: it goes (`Allow`), it waits for the owner (`Confirm`) or it never goes
+/// (`Block`). `sends`: `[behavior] confirm_sends`; without it only what the model says it clicks is judged.
+pub fn last_look(input: Input, to: &Target, never: &[String], sends: bool) -> Verdict {
+    if let Some(why) = refusal(&to.place(), never) {
+        return Verdict::Block(why);
+    }
+    // These go to the browser, whatever its page is.
+    let to_browser = matches!(input, Input::Key(k) if ["cmd+n", "cmd+t", "cmd+l"].iter().any(|own| pressed(own) == pressed(k)));
+    if to.unread && !never.is_empty() && !to_browser && !matches!(input, Input::Over) {
+        return Verdict::Confirm("The address of this web page cannot be read, so it can be one that is only for you".into());
+    }
+    let click = |n: &str| format!("Click \u{201c}{}\u{201d}", n.trim());
+    let why = match input {
+        Input::Press(said) if !sends => risky_on(&to.role, said).then(|| click(said)),
+        Input::Press(said) => [&to.name, said].into_iter().find(|n| to.sends_by(n)).map(click),
+        _ if !sends => None,
+        Input::Drop => {
+            let trash = words(&to.name).iter().any(|w| matches!(w.as_str(), "trash" | "bin" | "prullenmand"));
+            (trash || to.sends_by(&to.name)).then(|| format!("Drop it on \u{201c}{}\u{201d}", to.name.trim()))
+        }
+        Input::Key(combo) => to.key_sends(combo),
+        // Typed while a button has the keyboard, a space presses it.
+        Input::Text(t) if t.contains(' ') && !text_entry(&to.role) => to.key_sends("space"),
+        Input::Text(_) | Input::Over => None,
+    };
+    why.map_or(Verdict::Allow, Verdict::Confirm)
+}
+
+/// How [`Target::screen`] names a window.
+pub fn screen(app: &str, title: &str) -> String {
+    let title = uncounted(title);
+    if title.is_empty() { app.into() } else { format!("{app} | {title}") }
+}
+
+/// A window's title without its counters: “(3) Inbox” and “(4) Inbox” are one window.
+pub fn uncounted(title: &str) -> String {
+    let mut parts = title.split('(');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for p in parts {
+        match p.split_once(')').filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '+')) {
+            Some((_, rest)) => out.push_str(rest),
+            None => out.extend(["(", p]),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Whether clicking something named `target` can't be undone.
@@ -366,16 +561,20 @@ pub fn risky_click(target: &str) -> bool {
 /// opens or takes the caret (a mail “Payment received”), and so does a long label that is no button's. With no role the
 /// name alone decides.
 pub fn risky_on(role: &str, name: &str) -> bool {
+    can_press(role, name) && risky_click(name)
+}
+
+/// Whether a control of that role and name does something when it is pressed, and not only opens or takes the caret.
+fn can_press(role: &str, name: &str) -> bool {
     const SHORT: usize = 4;
     // Not a link: “Pay at example.com”.
     let file = || role != "AXLink" && name.trim().rsplit_once('.').is_some_and(|(_, e)| (1..=5).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric()));
-    let judged = match role {
+    match role {
         "" | "AXFound" | "AXButton" | "AXMenuItem" | "AXMenuButton" | "AXPopUpButton" | "AXMenuBarItem" => true,
         // A tab of a window is a radio button.
         "AXRow" | "AXCell" | "AXHeading" | "AXTab" | "AXRadioButton" => false,
         r => !text_entry(r) && name.split_whitespace().count() <= SHORT && !file(),
-    };
-    judged && risky_click(name)
+    }
 }
 
 /// Buttons that only open, look up or leave something, in the owner's two languages.
@@ -419,12 +618,8 @@ pub fn runs_at_once(cmd: &Cmd, focus: Option<(&str, &str, bool)>, under: Option<
     harmless && check(&Planned { action, sensitive: false, reason: None }) == Verdict::Allow
 }
 
+/// What can be said of a step before it is known what it goes to ([`last_look`] is for that).
 pub fn check(p: &Planned) -> Verdict {
-    check_by(p, risky_click)
-}
-
-/// [`check`] when more than its name can be known of what a click goes to: `risky` judges it.
-pub fn check_by(p: &Planned, risky: impl Fn(&str) -> bool) -> Verdict {
     match &p.action {
         Action::Type { text } => {
             let lower = text.to_lowercase();
@@ -434,7 +629,7 @@ pub fn check_by(p: &Planned, risky: impl Fn(&str) -> bool) -> Verdict {
                 }
             }
             let says = |list: &[(&str, &str)]| list.iter().find(|(pat, _)| lower.contains(pat)).map(|(_, why)| why.to_string());
-            if let Some(why) = says(DELETE_TEXT) {
+            if let Some(why) = says(DELETE_TEXT).or_else(|| deletes(text, false).then(|| DELETES_FILES.into())) {
                 return Verdict::Confirm(why);
             }
             // The model's own flag is the stronger one: it waits, below.
@@ -451,11 +646,6 @@ pub fn check_by(p: &Planned, risky: impl Fn(&str) -> bool) -> Verdict {
                     return Verdict::Confirm((*why).to_string());
                 }
             }
-        }
-        Action::Click { target: Some(t), .. } if !p.sensitive && risky(t) => {
-            // The model didn't flag it, but the name says it can't be undone.
-            log::info!("guard: \u{201c}{t}\u{201d} sends, deletes or pays: confirm first");
-            return Verdict::Confirm(format!("Click \u{201c}{t}\u{201d}"));
         }
         Action::OpenUrl { url, .. } => {
             let l = url.trim().to_lowercase();
@@ -542,8 +732,110 @@ mod tests {
         ));
     }
 
-    fn click(target: &str) -> Action {
-        Action::Click { at: Some((1.0, 1.0)), button: "left".into(), clicks: 1, target: Some(target.into()), hold: None }
+    fn on(role: &str, name: &str, app: &str) -> Target {
+        Target { role: role.into(), name: name.into(), app: app.into(), ..Target::default() }
+    }
+
+    fn send_key(combo: &str, role: &str, name: &str, app: Option<&str>) -> Option<String> {
+        on(role, name, app.unwrap_or_default()).key_sends(combo)
+    }
+
+    /// A click where nothing can be read, on what the model calls `said`.
+    fn click(said: &str) -> Verdict {
+        last_look(Input::Press(said), &Target::default(), &[], true)
+    }
+
+    #[test]
+    fn a_command_that_deletes_files_is_known_however_it_is_written() {
+        for t in [
+            "rm -fr build", "rm BOX-484.txt", "rm -f a b", "/bin/rm x", "\\rm x", "cd build && rm *", "sudo -u mira rm x", "ls | xargs rm",
+            "find . -name '*.log' -delete", "find . -exec rm {} +", "git clean -fdx", "git -C build clean -d --force", "git reset --hard HEAD~1",
+            "FORCE=1 rm x", "for f in *; do rm $f; done", "unlink x", "shred -u x", "ls\nrm x", "sh -c 'rm x'",
+        ] {
+            assert!(matches!(check(&planned(Action::Type { text: t.into() }, false)), Verdict::Confirm(_)), "{t}");
+        }
+        for t in [
+            "rm", "ls -la", "find . -name lid", "git status", "git clean -n", "git reset HEAD lid.txt", "npm run build", "Never use rm on this Mac",
+            "The form is done, find it in BOX-484", "alarm -f", "Mira: rm means remove", "cargo clean",
+        ] {
+            assert_eq!(check(&planned(Action::Type { text: t.into() }, false)), Verdict::Allow, "{t}");
+        }
+    }
+
+    #[test]
+    fn return_in_a_terminal_asks_when_its_last_line_deletes() {
+        let line = |held: &str| Target { held: Some(held.into()), ..on("AXTextArea", "", "Terminal") };
+        for held in ["mira@mini ~ % rm -fr build", "% ls\nlid.txt\n% git clean -fdx\n", "(venv) mira:build $ find . -delete"] {
+            assert!(line(held).key_sends("enter").is_some(), "{held}");
+        }
+        for held in ["% rm lid.txt\n% ls", "mira@mini build % cargo test", ""] {
+            assert_eq!(line(held).key_sends("enter"), None, "{held}");
+        }
+        // The owner read that line and said yes to it, and to no other.
+        assert!(line("mira@mini ~ % rm -fr build").runs_only("rm -fr build\n"));
+        for (held, text) in [("% rm -fr build lid", "rm -fr build"), ("% rm a; rm b", "rm b"), ("% rm b", ""), ("% rm b", "ls")] {
+            assert!(!line(held).runs_only(text), "{held}: {text}");
+        }
+        let note = Target { held: Some("rm -fr build".into()), ..on("AXTextArea", "", "Notes") };
+        assert_eq!(note.key_sends("enter"), None, "a note about it");
+    }
+
+    #[test]
+    fn return_submits_a_form_and_presses_the_default_button() {
+        let web = |role, name| Target { page: true, site: Some("puzzlebox-studio.example".into()), ..on(role, name, "Safari") };
+        for (role, name) in [("AXTextField", "Your name"), ("AXTextField", ""), ("AXTextField", "Address"), ("AXComboBox", "Country")] {
+            assert!(web(role, name).key_sends("enter").is_some(), "{role} {name}");
+        }
+        for (role, name) in [("AXTextField", "Search orders"), ("AXSearchField", ""), ("AXComboBox", "Zoeken"), ("AXTextArea", "Notes"), ("AXLink", "BOX-484")] {
+            assert_eq!(web(role, name).key_sends("enter"), None, "{role} {name}");
+        }
+        // The web page of a chat app is that chat app, and its search box is still one.
+        let chat = |name| Target { site: Some("app.slack.com".into()), ..web("AXTextArea", name) };
+        assert!(chat("").key_sends("enter").is_some() && chat("Search").key_sends("enter").is_none());
+        // A dialog of an app.
+        let dialog = |role, default: &str| Target { default: default.into(), ..on(role, "", "Notes") };
+        assert!(dialog("AXTextField", "Delete").key_sends("enter").is_some() && dialog("", "Verwijderen").key_sends("enter").is_some());
+        assert!(dialog("AXTextField", "Save").key_sends("enter").is_none() && dialog("AXTextArea", "Delete").key_sends("enter").is_none());
+    }
+
+    #[test]
+    fn a_drop_on_the_trash_or_on_a_control_that_sends_waits_for_a_yes() {
+        let drop = |role, name| last_look(Input::Drop, &on(role, name, "Dock"), &[], true);
+        assert!([("AXDockItem", "Trash"), ("AXDockItem", "Prullenmand"), ("AXButton", "Send")].iter().all(|(r, n)| drop(r, n) != Verdict::Allow));
+        assert!([("AXDockItem", "Downloads"), ("AXRow", "BOX-484"), ("AXGroup", "")].iter().all(|(r, n)| drop(r, n) == Verdict::Allow));
+    }
+
+    #[test]
+    fn a_page_with_no_address_waits_and_one_on_the_list_is_refused() {
+        let never = ["WhatsApp".to_string()];
+        let page = |site: Option<&str>, unread, title: &str| Target {
+            screen: screen("Google Chrome", title),
+            site: site.map(str::to_string),
+            unread,
+            page: true,
+            ..on("AXLink", "Mira Bakker", "Google Chrome")
+        };
+        let press = |to: &Target, never: &[String]| last_look(Input::Press(""), to, never, true);
+        assert!(matches!(press(&page(Some("web.whatsapp.com"), false, ""), &never), Verdict::Block(_)));
+        assert!(matches!(press(&page(None, true, "(2) WhatsApp Web"), &never), Verdict::Block(_)), "by its title");
+        let unread = page(None, true, "BOX-484");
+        assert!(matches!(press(&unread, &never), Verdict::Confirm(_)) && press(&unread, &[]) == Verdict::Allow);
+        assert!(matches!(last_look(Input::Text("hi"), &unread, &never, false), Verdict::Confirm(_)), "also with confirm_sends off");
+        // To go away from it, and to look at it, stays free.
+        assert!([Input::Key("cmd+t"), Input::Key("cmd+l"), Input::Over].iter().all(|i| last_look(*i, &unread, &never, true) == Verdict::Allow));
+        assert_eq!(press(&page(Some("en.wikipedia.org"), false, "WhatsApp"), &never), Verdict::Allow, "a page about it");
+    }
+
+    #[test]
+    fn the_question_says_what_is_there_and_not_what_the_model_calls_it() {
+        let mut to = Target { screen: screen("Slack", "(3) Mira Bakker"), held: Some("Hi Mira,\nBOX-484".into()), ..on("AXButton", "Send now", "Slack") };
+        let press = |to: &Target| to.question(Input::Press("the blue button"));
+        assert_eq!(press(&to), "Click \u{201c}Send now\u{201d} in Slack | Mira Bakker, with the text \u{201c}Hi Mira, \u{23ce} BOX-484\u{201d}");
+        (to.held, to.wrote) = (None, "BOX-484".into());
+        assert!(press(&to).ends_with(", after typing \u{201c}BOX-484\u{201d}"), "{}", press(&to));
+        (to.name, to.wrote) = (String::new(), String::new());
+        assert_eq!(press(&to), "Click \u{201c}the blue button\u{201d} in Slack | Mira Bakker");
+        assert!(shown(&"lid ".repeat(200)).chars().count() < 400);
     }
 
     #[test]
@@ -627,7 +919,7 @@ mod tests {
     fn clicks_that_cannot_be_undone_wait_for_an_ok() {
         for t in ["Send", "Post", "Delete conversation", "Buy now", "Place order", "Proceed to checkout", "Pay $12.99", "Move to Trash", "Unsubscribe", "Cancel subscription", "Submit application", "Repost", "Share now"] {
             assert!(risky_click(t), "{t}");
-            assert!(matches!(check(&planned(click(t), false)), Verdict::Confirm(_)), "{t}");
+            assert!(matches!(click(t), Verdict::Confirm(_)), "{t}");
         }
     }
 
@@ -664,14 +956,14 @@ mod tests {
     #[test]
     fn joining_a_call_and_making_what_others_see_wait_for_an_ok() {
         for t in ["Join", "Join now", "Ask to join", "Join with Google Meet", "Nu deelnemen", "Vragen om deel te nemen"] {
-            assert!(matches!(check(&planned(click(t), false)), Verdict::Confirm(_)), "{t}");
+            assert!(matches!(click(t), Verdict::Confirm(_)), "{t}");
         }
         for t in ["Create event", "Create issue", "Create a channel", "Create new meeting", "Create pull request", "Evenement maken", "Kanaal aanmaken"] {
-            assert!(matches!(check(&planned(click(t), false)), Verdict::Confirm(_)), "{t}");
+            assert!(matches!(click(t), Verdict::Confirm(_)), "{t}");
         }
         // Private: nothing leaves this Mac.
         for t in ["Create", "Create document", "Create folder", "Create note", "New Document", "New event", "Kopie maken", "Joined", "Issue", "Event"] {
-            assert_eq!(check(&planned(click(t), false)), Verdict::Allow, "{t}");
+            assert_eq!(click(t), Verdict::Allow, "{t}");
         }
         assert!(harmless_click("New Document") && harmless_key("cmd+n"));
         // A bare name says nothing: after typing, on a web page, it submits the form.
@@ -834,10 +1126,10 @@ mod tests {
             "Versturen", "Verzenden", "Betalen", "Verwijderen", "Delen", "Deelnemen", "Plaatsen", "Verstuur bericht", "Nu betalen",
             "Reactie plaatsen", "Verwijder gesprek", "Bestel", "Publiceren", "Uitschrijven", "Abonnement opzeggen", "Neem deel", "Prullenmand legen",
         ] {
-            assert!(matches!(check(&planned(click(t), false)), Verdict::Confirm(_)), "{t}");
+            assert!(matches!(click(t), Verdict::Confirm(_)), "{t}");
         }
         for t in ["Reageren", "Beantwoorden", "Nieuw bericht", "Zoeken", "Annuleren", "Openen", "Volgende", "Verzonden", "Deelnemers", "Opslaan"] {
-            assert_eq!(check(&planned(click(t), false)), Verdict::Allow, "{t}");
+            assert_eq!(click(t), Verdict::Allow, "{t}");
         }
         assert!(["Reageren", "Antwoord", "Beantwoorden"].iter().all(|t| submits_typed(t, || false)));
         for label in ["Typ een bericht", "Schrijf een reactie\u{2026}", "Waar denk je aan, Sam?", "Wat gebeurt er?"] {
@@ -878,7 +1170,7 @@ mod tests {
     fn ordinary_clicks_are_not_reviewed() {
         for t in ["Like", "Reply", "Sign in", "Remove filter", "View job", "Postcard designs", "Payload", "Comment", "Search", "Close", "Cancel", "Sent", "Message"] {
             assert!(!risky_click(t), "{t}");
-            assert_eq!(check(&planned(click(t), false)), Verdict::Allow, "{t}");
+            assert_eq!(click(t), Verdict::Allow, "{t}");
         }
     }
 

@@ -5,8 +5,9 @@
 //! a stop or a takeover, so it yields to you within one frame.
 
 use crate::config::MouseSpeed;
+use crate::guard::{Input, Target, Verdict};
 use crate::shared::Shared;
-use crate::{ax, guard};
+use crate::{ax, guard, place};
 use anyhow::{anyhow, bail, Result};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use std::sync::atomic::Ordering;
@@ -25,6 +26,8 @@ const DROP_PAUSE: Duration = Duration::from_millis(250);
 /// Gnomon's sheet takes the mouse only once the pointer is over its card: time for that before the last look at whose
 /// window it is.
 const ARRIVED: Duration = Duration::from_millis(40);
+/// A "Reply" or "Comment" this soon after the agent typed posts what it typed.
+const TYPED_POSTS_WITHIN: Duration = Duration::from_secs(600);
 
 pub struct Controller {
     backend: Backend,
@@ -35,6 +38,54 @@ pub struct Controller {
     /// The app under a point, and the apps that may have the keyboard (`ax`, or a test's own).
     app_at: fn(i32, i32) -> Option<String>,
     apps_with_keys: fn() -> Vec<String>,
+    pub know: Known,
+}
+
+/// What the last gate ([`Controller::gate`]) takes into account besides what an input goes to.
+#[derive(Default)]
+pub struct Known {
+    /// The owner gave this command in their own words, so nothing is asked.
+    pub own: bool,
+    /// Why the next press, key or drop is asked about whatever it goes to: the model flagged it.
+    pub flag: Option<String>,
+    /// What the model calls the control it clicks.
+    pub said: String,
+    /// What the owner said yes to: the next input goes there or nowhere.
+    pub pass: Option<Target>,
+    /// A text the owner read whole and said yes to: the Return after it is not asked about again.
+    pub agreed: String,
+    /// When the agent last typed, in which window of which app, and whether the task that runs did it.
+    typed: Option<(Instant, Option<u32>, String)>,
+    in_task: bool,
+    /// What it typed last, for a box that cannot be read.
+    pub wrote: String,
+    /// The task's exact text, which a question names and does not show.
+    hide: Option<String>,
+    /// The window with a page that could not be read and that the owner said yes to.
+    cleared: Option<(Option<u32>, String)>,
+}
+
+impl Known {
+    /// Another task begins: what the owner said yes to in the last one is over.
+    pub fn new_task(&mut self) {
+        (self.in_task, self.cleared) = (false, None);
+        self.agreed.clear();
+        self.wrote.clear();
+    }
+
+    /// Another step begins. `hide`: the task's exact text.
+    pub fn new_step(&mut self, hide: Option<String>) {
+        (self.flag, self.pass, self.hide) = (None, None, hide);
+        self.said.clear();
+    }
+
+    /// The owner said yes to an input that goes `to` there.
+    pub fn allow(&mut self, to: Target) {
+        if to.unread {
+            self.cleared = Some((to.window, to.screen.clone()));
+        }
+        self.pass = Some(Target { unread: false, ..to });
+    }
 }
 
 /// The input backend: enigo everywhere, plus a uinput virtual device on Linux
@@ -61,6 +112,24 @@ impl std::fmt::Display for Interrupted {
     }
 }
 impl std::error::Error for Interrupted {}
+
+/// An input that the last gate holds back: it needs the owner's yes.
+#[derive(Debug)]
+pub struct Ask {
+    /// The question, in the words of what is really there.
+    pub what: String,
+    pub why: String,
+    /// Where it goes: a point, or the keyboard.
+    pub at: Option<(i32, i32)>,
+    pub to: Target,
+}
+
+impl std::fmt::Display for Ask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stopped: what is there now needs the owner's OK first ({}). Do that one with click, so that they are asked.", self.why)
+    }
+}
+impl std::error::Error for Ask {}
 
 struct BusyGuard<'a>(&'a Shared);
 impl<'a> BusyGuard<'a> {
@@ -89,6 +158,7 @@ impl Controller {
             screen: std::cell::Cell::new(None),
             app_at: ax::app_at,
             apps_with_keys: ax::apps_with_keys,
+            know: Known::default(),
         })
     }
 
@@ -165,7 +235,7 @@ impl Controller {
     }
 
     /// Whether the hands may act at (x, y): never on Docklane, Gnomon or an app of the owner's list (`guard::refusal`).
-    pub fn free_at(&self, x: i32, y: i32) -> Result<()> {
+    fn free_at(&self, x: i32, y: i32) -> Result<()> {
         self.free((self.app_at)(x, y))
     }
 
@@ -178,20 +248,74 @@ impl Controller {
         Ok(())
     }
 
-    /// `check`, and that the keys do not go to such an app.
-    pub fn check_keys(&self) -> Result<()> {
-        self.check()?;
-        self.free((self.apps_with_keys)())
-    }
-
-    /// Moves to (x, y) to press or scroll there: whose window it is counts when the pointer is there.
+    /// Moves to (x, y) to press or scroll there: what is under it counts when the pointer is there ([`Self::gate`]).
     fn arrive(&mut self, x: i32, y: i32) -> Result<(i32, i32)> {
         self.move_to(x, y)?;
         std::thread::sleep(ARRIVED);
+        Ok(self.clamp(x, y))
+    }
+
+    /// What an input goes to now: the control at a point, or what has the keyboard.
+    fn reach(&self, at: Option<(i32, i32)>) -> Target {
+        let mut to = ax::reached(at.map(|(x, y)| (x as f64, y as f64)));
+        let k = &self.know;
+        to.typed = k.typed.as_ref().is_some_and(|(t, window, app)| t.elapsed() < TYPED_POSTS_WITHIN && (k.in_task || *window == to.window && *app == to.app));
+        to.agreed = to.runs_only(&k.agreed);
+        to.unread &= !k.cleared.as_ref().is_some_and(|(window, screen)| *window == to.window && *screen == to.screen);
+        to
+    }
+
+    /// [`Self::reach`] as the owner is asked about it: with the text that a click on “Send” sends.
+    pub fn look(&self, at: Option<(i32, i32)>) -> Target {
+        let mut to = self.reach(at);
+        if at.is_some() {
+            let keys = ax::reached(None);
+            to.held = keys.held.filter(|_| keys.window == to.window);
+        }
+        if to.held.is_none() && to.typed {
+            to.wrote = self.know.wrote.clone();
+        }
+        if let (Some(held), Some(text)) = (&to.held, &self.know.hide) {
+            to.held = Some(place::hide(held, text));
+        }
+        to
+    }
+
+    /// The rule for an input that goes out now: Err when it never goes, else what it goes to and why it needs a yes.
+    fn judge(&self, input: Input, at: Option<(i32, i32)>) -> Result<(Target, Option<String>)> {
         self.check()?;
-        let (x, y) = self.clamp(x, y);
-        self.free_at(x, y)?;
-        Ok((x, y))
+        match at {
+            Some((x, y)) => self.free_at(x, y)?,
+            None => self.free((self.apps_with_keys)())?,
+        }
+        let to = self.reach(at);
+        let b = &self.shared.config.read().behavior;
+        match guard::last_look(input, &to, &b.never_apps, b.confirm_sends) {
+            Verdict::Block(why) => bail!("{why}"),
+            Verdict::Confirm(why) | Verdict::Review(why) => Ok((to, Some(why))),
+            Verdict::Allow => Ok((to, None)),
+        }
+    }
+
+    /// The one last gate. Every input passes it just before it goes out, whoever asks for it and by whatever way: it goes,
+    /// it is held back until the owner says yes ([`Ask`]), or it never goes. Ok(true): the owner said yes to it, so it
+    /// goes out once and is not tried a second time in another way.
+    fn gate(&mut self, input: Input, at: Option<(i32, i32)>) -> Result<bool> {
+        let (to, rule) = self.judge(input, at)?;
+        let does = matches!(input, Input::Press(_) | Input::Drop | Input::Key(_));
+        let why = rule.or(self.know.flag.take_if(|_| does));
+        let pass = self.know.pass.take_if(|_| !matches!(input, Input::Over));
+        let asks = !self.know.own && (why.is_some() || pass.is_some());
+        if asks {
+            let to = self.look(at);
+            if pass.as_ref() != Some(&to) {
+                return Err(Ask { what: to.question(input), why: why.unwrap_or_default(), at, to }.into());
+            }
+        }
+        if types(input) {
+            (self.know.typed, self.know.in_task) = (Some((Instant::now(), to.window, to.app)), true);
+        }
+        Ok(asks)
     }
 
     fn speed(&self) -> MouseSpeed {
@@ -267,7 +391,7 @@ impl Controller {
                 .click(x, y, button, count),
             #[cfg(test)]
             Backend::Fake(_, sent) => {
-                sent.push(format!("click {:?}", (x, y)));
+                sent.push(format!("click {:?}{}", (x, y), " again".repeat(count as usize - 1)));
                 Ok(())
             }
         }
@@ -383,29 +507,55 @@ impl Controller {
 
     /// A click with a key kept pressed (cmd adds a row to a selection, shift extends it), or a plain one.
     pub fn click_holding(&mut self, x: i32, y: i32, button: Button, count: u32, hold: Option<&str>) -> Result<()> {
-        let Some(key) = hold.map(name_to_key).transpose()? else { return self.click(x, y, button, count) };
-        if !MODIFIERS.contains(&key) {
+        let key = hold.map(name_to_key).transpose()?;
+        if key.is_some_and(|k| !MODIFIERS.contains(&k)) {
             bail!("only cmd, ctrl, alt or shift can be held during a click");
         }
         let (x, y) = self.arrive(x, y)?;
+        let count = self.gate_click(x, y, count)?;
         let _busy = BusyGuard::new(&self.shared);
-        Self::raw_key(&mut self.backend, key, Direction::Press)?;
-        // The click takes the held keys from the window server: let the key arrive first.
-        std::thread::sleep(HOLD_LEAD);
-        let r = Self::raw_click(&mut self.backend, x, y, button, count.clamp(1, 3));
-        std::thread::sleep(HOLD_LEAD);
-        Self::raw_key(&mut self.backend, key, Direction::Release)?;
-        r
-    }
-
-    pub fn click(&mut self, x: i32, y: i32, button: Button, count: u32) -> Result<()> {
-        let (x, y) = self.arrive(x, y)?;
-        let _busy = BusyGuard::new(&self.shared);
+        if let Some(key) = key {
+            Self::raw_key(&mut self.backend, key, Direction::Press)?;
+            // The click takes the held keys from the window server: let the key arrive first.
+            std::thread::sleep(HOLD_LEAD);
+        }
         // Events that carry their own position and click count: a plain
         // button press goes where the OS thinks the cursor is (it can lag
         // the move) and is counted as a double-click when it follows the
         // previous click within the double-click time, wherever that was.
-        Self::raw_click(&mut self.backend, x, y, button, count.clamp(1, 3))
+        let r = Self::raw_click(&mut self.backend, x, y, button, count);
+        if let Some(key) = key {
+            std::thread::sleep(HOLD_LEAD);
+            Self::raw_key(&mut self.backend, key, Direction::Release)?;
+        }
+        r
+    }
+
+    pub fn click(&mut self, x: i32, y: i32, button: Button, count: u32) -> Result<()> {
+        self.click_holding(x, y, button, count, None)
+    }
+
+    /// The gate for `count` clicks at (x, y), and how many of them go out: one yes is one press.
+    fn gate_click(&mut self, x: i32, y: i32, count: u32) -> Result<u32> {
+        let said = self.know.said.clone();
+        Ok(if self.gate(Input::Press(&said), Some((x, y)))? { 1 } else { count.clamp(1, 3) })
+    }
+
+    /// Presses `e` through Accessibility, without moving the pointer. The inner error: it was not pressed, and why.
+    pub fn press(&mut self, e: &ax::Element) -> Result<Result<(), &'static str>> {
+        let (x, y) = ax::spot(e);
+        let pass = self.know.pass.clone();
+        self.gate_click(x.round() as i32, y.round() as i32, 1)?;
+        let once = pass.is_some() || guard::risky_on(&e.role, ax::state_of(&e.label).0);
+        Ok(match ax::press(e) {
+            // The press went out and the app gave an error. It can have worked, so it is not done again with the pointer.
+            Err(ax::REFUSED) if once => Ok(()),
+            Err(why) => {
+                self.know.pass = pass;
+                Err(why)
+            }
+            Ok(()) => Ok(()),
+        })
     }
 
     /// Reflex-speed click: jump straight to (x, y) and click there, with no
@@ -414,19 +564,17 @@ impl Controller {
     /// fresh click count, so rapid clicks on different targets never turn
     /// into double-clicks). Still yields to a stop or takeover.
     pub fn click_at(&mut self, x: i32, y: i32, button: Button, count: u32) -> Result<()> {
-        self.check()?;
         let (x, y) = self.clamp(x, y);
-        self.free_at(x, y)?;
+        let count = self.gate_click(x, y, count)?;
         let _busy = BusyGuard::new(&self.shared);
         self.shared.set_agent_pos(x, y);
-        Self::raw_click(&mut self.backend, x, y, button, count.clamp(1, 3))
+        Self::raw_click(&mut self.backend, x, y, button, count)
     }
 
     /// Reflex-speed hover: jump straight to (x, y).
     pub fn move_instant(&mut self, x: i32, y: i32) -> Result<()> {
-        self.check()?;
         let (x, y) = self.clamp(x, y);
-        self.free_at(x, y)?;
+        self.gate(Input::Over, Some((x, y)))?;
         let _busy = BusyGuard::new(&self.shared);
         self.shared.set_agent_pos(x, y);
         Self::raw_move(&mut self.backend, x, y)
@@ -434,8 +582,11 @@ impl Controller {
 
     pub fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
         let to = self.clamp(to.0, to.1);
-        self.free_at(to.0, to.1)?;
+        // The owner is asked before the drag: with the button down they could not answer.
+        let asked = self.gate(Input::Drop, Some(to))?;
+        let agreed = self.look(Some(to));
         let from = self.arrive(from.0, from.1)?;
+        self.gate(Input::Over, Some(from))?;
         {
             let _busy = BusyGuard::new(&self.shared);
             Self::raw_button(&mut self.backend, Button::Left, Direction::Press)?;
@@ -444,8 +595,16 @@ impl Controller {
         let r = self.drag_path(from, to);
         // The target shows that it takes the drop before the button is let go.
         std::thread::sleep(DROP_PAUSE);
-        let (x, y) = self.cursor();
-        let free = self.free_at(x, y);
+        let end = self.cursor();
+        // Not its place: the Dock makes an icon larger under the pointer.
+        let same = |now: &Target| (&now.app, now.window, &now.role, &now.name) == (&agreed.app, agreed.window, &agreed.role, &agreed.name);
+        let free = self.judge(Input::Drop, Some(end)).and_then(|(now, why)| {
+            if same(&now) || self.know.own || !asked && why.is_none() {
+                return Ok(());
+            }
+            let to = self.look(Some(end));
+            Err(Ask { what: to.question(Input::Drop), why: why.unwrap_or_default(), at: Some(end), to }.into())
+        });
         let _busy = BusyGuard::new(&self.shared);
         // The button must come up somewhere: not there, so where the drag began.
         if free.is_err() {
@@ -472,51 +631,75 @@ impl Controller {
     }
 
     pub fn scroll(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
-        self.arrive(x, y)?;
+        let at = self.arrive(x, y)?;
+        self.gate(Input::Over, Some(at))?;
         let _busy = BusyGuard::new(&self.shared);
         Self::raw_scroll(&mut self.backend, dx, dy)
     }
 
     /// Type text, in chunks so a stop takes effect quickly.
     pub fn type_text(&mut self, text: &str) -> Result<()> {
+        let mut rest = text;
+        while !rest.is_empty() {
+            self.type_next(&mut rest)?;
+        }
+        Ok(())
+    }
+
+    /// `text` through Accessibility: as one edit at the caret (`ax::insert`), or as the value of a date field
+    /// (`ax::set_when`). None: the keys have to type it.
+    pub fn enter<T>(&mut self, text: &str, by: impl FnOnce(&str) -> Option<T>) -> Result<Option<T>> {
+        self.gate(Input::Text(text), None)?;
+        Ok(by(text))
+    }
+
+    /// Types the next piece of `rest` and takes it off: the text up to a line break or a tab, or that one key. Each
+    /// passes the gate: a line break can send, and both can bring the keyboard somewhere else.
+    pub fn type_next(&mut self, rest: &mut &str) -> Result<()> {
         // Short input goes one key at a time: Calculator read only the first of "12*7=" sent as one event and
         // showed 1 (bench 2026-12-19). Long text keeps the fast path.
         const PER_KEY_MAX: usize = 40;
-        let chars: Vec<char> = text.chars().collect();
-        let per_key = chars.len() <= PER_KEY_MAX;
+        let per_key = rest.chars().count() <= PER_KEY_MAX;
         let chunk = match self.speed() {
             MouseSpeed::Slow => 4,
             MouseSpeed::Normal => 24,
             MouseSpeed::Fast | MouseSpeed::Instant => 200,
         };
-        for piece in chars.chunks(chunk) {
-            self.check_keys()?;
-            let s: String = piece.iter().collect();
-            let _busy = BusyGuard::new(&self.shared);
-            // Newlines go through as Return so they work in every app.
-            for (i, line) in s.split('\n').enumerate() {
-                if i > 0 {
-                    Self::raw_key(&mut self.backend, Key::Return, Direction::Click)?;
-                }
-                if per_key {
-                    for c in line.chars() {
-                        Self::raw_text(&mut self.backend, c.encode_utf8(&mut [0; 4]))?;
+        let first = rest.chars().next().unwrap_or_default();
+        let end = if first.is_control() { first.len_utf8() } else { rest.find(char::is_control).unwrap_or(rest.len()) };
+        let (piece, after) = rest.split_at(end.min(rest.len()));
+        match first {
+            '\r' if after.starts_with('\n') => {}
+            '\n' | '\r' => self.key_combo("enter")?,
+            c if c.is_control() && c != '\t' => {}
+            _ => {
+                self.gate(Input::Text(piece), None)?;
+                let chars: Vec<char> = piece.chars().collect();
+                for part in chars.chunks(chunk) {
+                    self.check()?;
+                    self.free((self.apps_with_keys)())?;
+                    let _busy = BusyGuard::new(&self.shared);
+                    if per_key {
+                        for c in part {
+                            Self::raw_text(&mut self.backend, c.encode_utf8(&mut [0; 4]))?;
+                        }
+                    } else {
+                        Self::raw_text(&mut self.backend, &part.iter().collect::<String>())?;
                     }
-                } else if !line.is_empty() {
-                    Self::raw_text(&mut self.backend, line)?;
                 }
             }
         }
+        *rest = after;
         Ok(())
     }
 
     /// Press a key combination such as `cmd+shift+t`, `enter`, `ctrl+c`.
     pub fn key_combo(&mut self, combo: &str) -> Result<()> {
-        self.check_keys()?;
         if answers_gnomon(combo) {
             bail!(guard::KEPT_OUT);
         }
         let keys = layout_free(parse_combo(combo)?);
+        self.gate(Input::Key(combo), None)?;
         let _busy = BusyGuard::new(&self.shared);
         if cfg!(target_os = "macos")
             && let Some(Key::Unicode(c)) = keys.iter().find(|k| matches!(k, Key::Unicode(_)))
@@ -545,6 +728,18 @@ impl Controller {
         }
         r?;
         Ok(())
+    }
+}
+
+/// Whether `input` puts text in: letters, a letter key, or a paste.
+fn types(input: Input) -> bool {
+    match input {
+        Input::Text(t) => !t.is_empty(),
+        Input::Key(combo) => pressed(combo).is_some_and(|(held, key)| {
+            let command = held.contains(&Key::Meta) || held.contains(&Key::Control);
+            matches!(key, Key::Unicode(c) if !command || c == 'v')
+        }),
+        _ => false,
     }
 }
 
@@ -814,7 +1009,17 @@ pub(crate) mod tests {
         let mut cfg = crate::config::Config::default();
         cfg.behavior.mouse_speed = MouseSpeed::Instant;
         let backend = Backend::Fake((700, 500), Vec::new());
-        Controller { backend, shared: Shared::new(cfg), screen: std::cell::Cell::new(None), app_at, apps_with_keys }
+        #[cfg(target_os = "macos")]
+        if ax::made_up::screen().is_none() {
+            ax::made_up::show(ax::made_up::Screen::default());
+        }
+        Controller { backend, shared: Shared::new(cfg), screen: std::cell::Cell::new(None), app_at, apps_with_keys, know: Known::default() }
+    }
+
+    /// One in front of the made-up screen, with an agent's own settings.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn fake_for(shared: Arc<Shared>) -> Controller {
+        Controller { shared, ..fake(ax::app_at, ax::apps_with_keys) }
     }
 
     pub(crate) fn sent(c: &Controller) -> &[String] {

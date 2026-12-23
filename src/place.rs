@@ -40,6 +40,31 @@ impl std::fmt::Debug for Exact {
 /// What begins the line on the text, after the task's own words.
 pub const READY: &str = "\nThe text is ready:";
 
+/// A task as the feed, the transcript and the status show it: with nothing of the text.
+pub fn told(task: &str) -> &str {
+    task.split(READY).next().unwrap_or(task)
+}
+
+/// How the text itself is named there.
+pub fn given(text: &str) -> String {
+    format!("[the given text, {} letters]", text.chars().count())
+}
+
+/// What a box holds, with `text` only named. The box can have other line breaks, spaces and quotes.
+pub fn hide(held: &str, text: &str) -> String {
+    let letters = |s: &str| s.char_indices().filter(|(_, c)| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}')).collect::<Vec<_>>();
+    let plain = |c| match c {
+        '\u{2018}' | '\u{2019}' => '\'',
+        '\u{201c}' | '\u{201d}' => '"',
+        c => c,
+    };
+    let (h, t) = (letters(held), letters(text));
+    let at = (!t.is_empty()).then(|| h.windows(t.len()).position(|w| w.iter().zip(&t).all(|(a, b)| plain(a.1) == plain(b.1)))).flatten();
+    let Some(i) = at else { return held.to_string() };
+    let (end, last) = h[i + t.len() - 1];
+    format!("{}{}{}", &held[..h[i].0], given(text), hide(&held[end + last.len_utf8()..], text))
+}
+
 /// The start of the text on one line, without the marks that frame it in the prompt.
 pub fn start(text: &str) -> String {
     let line = text.replace(['\u{201c}', '\u{201d}', '[', ']'], "").split_whitespace().collect::<Vec<_>>().join(" ");
@@ -96,6 +121,8 @@ pub enum Placed {
     Among,
     /// The box holds it and nothing else.
     Alone,
+    /// It was there, but the task went on and the box cannot be read again.
+    Unsure,
 }
 
 impl Placed {
@@ -109,6 +136,7 @@ impl Placed {
         match self {
             Placed::Quotes => Some("the text is in the box, but the app changed its quotes"),
             Placed::Among => Some("there is other text in the box too"),
+            Placed::Unsure => Some("the text was put in the box, but the box could not be read again at the end"),
             Placed::No | Placed::Alone => None,
         }
     }
@@ -167,7 +195,7 @@ pub trait TextBox {
     /// What it holds; None when that cannot be read.
     fn held(&mut self) -> Option<String>;
     /// `text` at the caret as one edit, through Accessibility. False: not taken.
-    fn insert(&mut self, text: &str) -> bool;
+    fn insert(&mut self, text: &str) -> Result<bool>;
     /// Whether the clipboard can be given back as it was after a paste.
     fn lends(&self) -> bool;
     /// The same from the clipboard. False: there is none.
@@ -176,8 +204,6 @@ pub trait TextBox {
     fn keys(&mut self, line: &str) -> Result<()>;
     /// A line break that sends nothing.
     fn soft_break(&mut self) -> Result<()>;
-    /// Return, which sends.
-    fn send(&mut self) -> Result<()>;
     fn pause(&mut self) {}
 }
 
@@ -201,7 +227,7 @@ pub fn put(b: &mut impl TextBox, text: &str) -> Result<Placed> {
     // Keys come before a paste that would lose what the owner copied, but not blind: only what the box holds shows that
     // a line break did not send.
     let blind = was.is_none() && text.trim_end().contains('\n');
-    if b.insert(text) || (b.lends() || blind) && b.paste(text)? {
+    if b.insert(text)? || (b.lends() || blind) && b.paste(text)? {
         // Taken: never a second time by keys, also when the box reads as before. The text can still come.
         return Ok(read(b));
     }
@@ -246,18 +272,12 @@ pub fn soft(text: &str, chat: bool, page: bool) -> bool {
 }
 
 /// Types a [`draft`] into a message box: its line breaks go in as text, never as Return. False: the box does not hold
-/// it as it was written, and then it is not sent.
-pub fn message(b: &mut impl TextBox, draft: &str, send: bool) -> Result<bool> {
-    let there = if draft.contains('\n') {
-        put(b, draft)? != Placed::No
-    } else {
-        b.keys(draft)?;
-        true
-    };
-    if send && there {
-        b.send()?;
+/// it as it was written, and then it must not be sent.
+pub fn message(b: &mut impl TextBox, draft: &str) -> Result<bool> {
+    if draft.contains('\n') {
+        return Ok(put(b, draft)? != Placed::No);
     }
-    Ok(there)
+    b.keys(draft).map(|()| true)
 }
 
 /// What the model is told after the placeholder was typed. `read`: the box could be read back.
@@ -289,9 +309,8 @@ impl TextBox for Focused<'_> {
         ax::focused().filter(|(e, _, secure)| ax::takes_text(&e.role) && !secure)?.1
     }
 
-    fn insert(&mut self, text: &str) -> bool {
-        // Refused: the paste after this says why.
-        self.ctl.check_keys().is_ok() && ax::insert(text)
+    fn insert(&mut self, text: &str) -> Result<bool> {
+        self.ctl.enter(text, |t| ax::insert(t).then_some(())).map(|r| r.is_some())
     }
 
     fn lends(&self) -> bool {
@@ -322,10 +341,6 @@ impl TextBox for Focused<'_> {
 
     fn soft_break(&mut self) -> Result<()> {
         self.ctl.key_combo("shift+enter")
-    }
-
-    fn send(&mut self) -> Result<()> {
-        self.ctl.key_combo("enter")
     }
 
     fn pause(&mut self) {
@@ -375,12 +390,12 @@ mod clip {
 
     /// What `pb` held comes back after `put` and `paste`, also when `put` failed, but only where it is [`free`].
     pub(super) fn lend_on<T>(pb: &NSPasteboard, put: impl FnOnce(&NSPasteboard) -> bool, paste: impl FnOnce() -> T) -> Option<T> {
-        let old = if free(pb) { copies(pb) } else { Vec::new() };
+        let old = free(pb).then(|| copies(pb));
         let taken = put(pb);
         let ours = pb.changeCount();
         let r = taken.then(paste);
-        // Not over something the owner copied in the meantime.
-        if !old.is_empty() && pb.changeCount() == ours {
+        // Not over something the owner copied in the meantime. An empty one is made empty again.
+        if let Some(old) = old.filter(|_| pb.changeCount() == ours) {
             write(pb, old);
         }
         r
@@ -442,11 +457,11 @@ mod tests {
         fn held(&mut self) -> Option<String> {
             self.held.clone()
         }
-        fn insert(&mut self, text: &str) -> bool {
+        fn insert(&mut self, text: &str) -> Result<bool> {
             if self.takes.0 {
                 self.add("insert", text);
             }
-            self.takes.0
+            Ok(self.takes.0)
         }
         fn lends(&self) -> bool {
             self.lends
@@ -466,10 +481,6 @@ mod tests {
             if self.sends {
                 self.held = Some(String::new());
             }
-            Ok(())
-        }
-        fn send(&mut self) -> Result<()> {
-            self.did.push("return".into());
             Ok(())
         }
     }
@@ -498,23 +509,29 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_with_line_breaks_is_not_sent_and_one_at_the_end_sends_all_of_it_once() {
+    fn a_draft_goes_in_whole_with_no_return_in_it() {
         assert_eq!(draft("Hi Mira,\nBOX-484 is done"), ("Hi Mira,\nBOX-484 is done", false), "no send: no question");
         assert_eq!(draft("on my way\n"), ("on my way", true));
-        let run = |text: &str, mut b: Fake| {
-            let (d, send) = draft(text);
-            (message(&mut b, d, send).unwrap(), b.did)
-        };
+        let run = |text: &str, mut b: Fake| (message(&mut b, draft(text).0).unwrap(), b.did);
         for (insert, paste) in [(true, false), (false, true), (false, false)] {
-            let (there, did) = run("Hi Mira,\nBOX-484 is done", fake(insert, paste));
-            assert!(there && !did.contains(&"return".to_string()), "{did:?}");
             let (there, did) = run("Hi Mira,\nBOX-484 is done\n", fake(insert, paste));
-            assert!(there && did.iter().position(|d| d == "return") == Some(did.len() - 1), "{did:?}");
+            assert!(there && did.iter().all(|d| !d.starts_with("keys") || !d.contains('\n')), "{did:?}");
         }
-        assert_eq!(run("on my way\n", fake(true, true)).1, ["keys on my way", "return"]);
-        // Half of it in the box: not sent.
+        assert_eq!(run("on my way\n", fake(true, true)).1, ["keys on my way"]);
+        // Half of it in the box: that is said, so that it is not sent.
         let (there, did) = run("Hi Mira,\nBOX-484 is done\n", Fake { app: |t| t.replace("done", ""), ..fake(false, true) });
         assert!(!there && did.len() == 1, "{did:?}");
+    }
+
+    #[test]
+    fn a_text_is_named_and_not_shown_wherever_it_stands() {
+        let named = given(TEXT);
+        assert_eq!(named, format!("[the given text, {} letters]", TEXT.chars().count()));
+        assert_eq!(hide(TEXT, TEXT), format!("{named}\n"));
+        let other = format!("Draft: {} Bye", TEXT.trim().replace('\n', " \u{2028}").replacen('"', "\u{201c}", 1));
+        assert_eq!(hide(&other, TEXT), format!("Draft: {named} Bye"));
+        assert_eq!((hide("other words", TEXT), hide("words", "")), ("other words".into(), "words".into()));
+        assert_eq!(told(&ask("put it in the note", "", TEXT)), "put it in the note");
     }
 
     #[test]
@@ -558,7 +575,7 @@ mod tests {
         }
         assert!(!Placed::Quotes.ok() && Placed::Quotes.note().is_some());
         // The model's own message is sent all the same.
-        assert!(message(&mut Fake { app: curly, ..fake(false, true) }, TEXT, true).unwrap());
+        assert!(message(&mut Fake { app: curly, ..fake(false, true) }, TEXT).unwrap());
     }
 
     #[test]
@@ -708,6 +725,10 @@ mod tests {
         // The text did not get on it, and the owner's was off it already.
         assert_eq!(clip::lend_on(&pb, |pb| !put(pb), || ()), None);
         assert_eq!(read().as_deref(), Some("a copied line"));
+        // Nothing was on it: the text does not stay there.
+        pb.clearContents();
+        assert_eq!(clip::lend_on(&pb, put, read), Some(Some(TEXT.to_string())));
+        assert_eq!(read(), None);
         // SAFETY: takes nothing and gives nothing back; `pb` is not used after it.
         let () = unsafe { objc2::msg_send![&pb, releaseGlobally] };
     }

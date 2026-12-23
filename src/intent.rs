@@ -6,9 +6,10 @@
 //! new direction.
 
 use crate::agent::AgentCmd;
-use crate::shared::{FeedKind, Shared, Status};
+use crate::shared::{FeedKind, Shared, Status, TOO_SOON};
 use crossbeam_channel::Sender;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Intent {
@@ -162,6 +163,11 @@ pub fn classify(text: &str, reviewing: bool, paused: bool) -> Option<Intent> {
 /// Act on `text` if it is a control command for the current task or reply.
 /// Returns true when it was handled (and must not be sent to the model).
 pub fn handle(shared: &Shared, agent: &Sender<AgentCmd>, text: &str) -> bool {
+    spoken(shared, agent, text, Instant::now())
+}
+
+/// [`handle`] for a phrase that began at `began`: a yes that began before a question is not for it.
+pub fn spoken(shared: &Shared, agent: &Sender<AgentCmd>, text: &str, began: Instant) -> bool {
     let running = shared.running.load(Ordering::SeqCst);
     let chatting = shared.chatting.load(Ordering::SeqCst);
     if !running && !chatting {
@@ -169,7 +175,7 @@ pub fn handle(shared: &Shared, agent: &Sender<AgentCmd>, text: &str) -> bool {
     }
     let status = shared.status();
     let review = match &status {
-        Status::Review(r) => Some(r.id),
+        Status::Review(r) => Some(r),
         _ => None,
     };
     let paused = matches!(status, Status::Paused);
@@ -195,10 +201,14 @@ pub fn handle(shared: &Shared, agent: &Sender<AgentCmd>, text: &str) -> bool {
             let _ = agent.send(AgentCmd::Resume);
         }
         Intent::Yes => {
-            let _ = agent.send(AgentCmd::ApproveReview(review.unwrap_or_default()));
+            if let Some(r) = review.filter(|r| r.takes(began)) {
+                let _ = agent.send(AgentCmd::ApproveReview(r.id));
+            } else {
+                shared.push_feed(FeedKind::System, TOO_SOON);
+            }
         }
         Intent::No => {
-            let _ = agent.send(AgentCmd::CancelReview(review.unwrap_or_default()));
+            let _ = agent.send(AgentCmd::CancelReview(review.map_or(0, |r| r.id)));
         }
     }
     shared.push_feed(FeedKind::User, text.trim().to_string());
@@ -233,6 +243,24 @@ mod tests {
         assert_eq!(classify("No, don\u{2019}t.", true, false), Some(Intent::No));
         assert_eq!(classify("stop", true, false), Some(Intent::No));
         assert_eq!(classify("yes", false, false), None);
+    }
+
+    #[test]
+    fn a_yes_counts_only_when_it_began_after_the_question_could_be_read() {
+        use crate::shared::{Review, SOON};
+        let shared = Shared::new(crate::config::Config::default());
+        shared.running.store(true, Ordering::SeqCst);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let started = Instant::now() - SOON * 3;
+        let (description, reason) = ("Click \u{201c}Pay\u{201d}".to_string(), String::new());
+        shared.set_status(Status::Review(Review { id: 7, description, reason, started, duration: SOON, waits: true }));
+        // The phrase began before the question or with it, and ended long after.
+        for began in [started - SOON, started, started + SOON / 2] {
+            assert!(spoken(&shared, &tx, "yes", began) && rx.try_recv().is_err(), "{:?}", started.elapsed());
+        }
+        assert!(spoken(&shared, &tx, "no", started) && matches!(rx.try_recv(), Ok(AgentCmd::CancelReview(7))), "a no always counts");
+        assert!(spoken(&shared, &tx, "yes", started + SOON) && matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(7))));
+        assert!(handle(&shared, &tx, "yes") && matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(7))), "typed");
     }
 
     #[test]

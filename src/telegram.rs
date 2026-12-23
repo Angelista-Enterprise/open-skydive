@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use crate::agent::AgentCmd;
 use crate::capture::LiveFeed;
 use crate::config::Config;
-use crate::shared::{FeedKind, Shared, Status};
+use crate::shared::{FeedKind, Review, Shared, Status, TOO_SOON};
 
 const API: &str = "https://api.telegram.org";
 /// Long-poll wait, seconds.
@@ -351,15 +351,15 @@ fn now_unix() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// What a tap on a review's button says (`approve 17`). None when question 17 is not the one that is `waiting` now: the
-/// buttons of an older one stay in the chat for a moment.
-fn review_answer(data: &str, waiting: Option<u64>) -> Option<AgentCmd> {
-    let (say, id) = data.split_once(' ')?;
-    let id = id.parse().ok().filter(|id| Some(*id) == waiting)?;
-    match say {
-        "approve" => Some(AgentCmd::ApproveReview(id)),
-        "cancel" => Some(AgentCmd::CancelReview(id)),
-        _ => None,
+/// What a tap on a review's button says (`approve 17`). Err, with what the user is told, when question 17 is not the one
+/// that is `waiting` now (the buttons of an older one stay in the chat for a moment), or for a yes that comes too soon.
+fn review_answer(data: &str, waiting: Option<&Review>) -> Result<AgentCmd, &'static str> {
+    let (say, id) = data.split_once(' ').unwrap_or_default();
+    match waiting.filter(|r| id.parse() == Ok(r.id)) {
+        Some(r) if say == "approve" && !r.takes(Instant::now()) => Err(TOO_SOON),
+        Some(r) if say == "approve" => Ok(AgentCmd::ApproveReview(r.id)),
+        Some(r) if say == "cancel" => Ok(AgentCmd::CancelReview(r.id)),
+        _ => Err("That step isn't waiting any more"),
     }
 }
 
@@ -371,17 +371,17 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, feed: &LiveFeed, s: &mut Se
             return;
         }
         let waiting = match shared.status() {
-            Status::Review(r) => Some(r.id),
+            Status::Review(r) => Some(r),
             _ => None,
         };
-        let answer = cb["data"].as_str().and_then(|d| review_answer(d, waiting));
+        let answer = review_answer(cb["data"].as_str().unwrap_or_default(), waiting.as_ref());
         let note = match &answer {
-            Some(AgentCmd::ApproveReview(_)) => "Approved",
-            Some(_) => "Cancelled",
-            None => "That step isn't waiting any more",
+            Ok(AgentCmd::ApproveReview(_)) => "Approved",
+            Ok(_) => "Cancelled",
+            Err(why) => why,
         };
         log::info!("telegram: review: {note}");
-        if let Some(cmd) = answer {
+        if let Ok(cmd) = answer {
             let _ = agent.send(cmd);
         }
         let _ = s.bot.call("answerCallbackQuery", &json!({"callback_query_id": cb["id"], "text": note}));
@@ -766,12 +766,18 @@ mod tests {
     }
 
     #[test]
-    fn a_tap_on_an_older_question_answers_nothing() {
-        assert!(matches!(review_answer("approve 17", Some(17)), Some(AgentCmd::ApproveReview(17))));
-        assert!(matches!(review_answer("cancel 17", Some(17)), Some(AgentCmd::CancelReview(17))));
-        for (data, waiting) in [("approve 16", Some(17)), ("approve 17", None), ("approve", Some(17)), ("approve x", Some(17)), ("yes 17", Some(17))] {
-            assert!(review_answer(data, waiting).is_none(), "{data} {waiting:?}");
+    fn a_tap_on_an_older_question_or_too_soon_answers_nothing() {
+        let asked = |started| Review { id: 17, description: String::new(), reason: String::new(), started, duration: Duration::ZERO, waits: true };
+        let read = asked(Instant::now() - Duration::from_secs(2));
+        assert!(matches!(review_answer("approve 17", Some(&read)), Ok(AgentCmd::ApproveReview(17))));
+        assert!(matches!(review_answer("cancel 17", Some(&read)), Ok(AgentCmd::CancelReview(17))));
+        for (data, waiting) in [("approve 16", Some(&read)), ("approve 17", None), ("approve", Some(&read)), ("approve x", Some(&read)), ("yes 17", Some(&read))] {
+            assert!(review_answer(data, waiting).is_err(), "{data} {waiting:?}");
         }
+        // The button took the place of another one just now.
+        let new = asked(Instant::now());
+        assert_eq!(review_answer("approve 17", Some(&new)).err(), Some(TOO_SOON));
+        assert!(review_answer("cancel 17", Some(&new)).is_ok());
     }
 
     #[test]

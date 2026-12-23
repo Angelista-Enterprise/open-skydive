@@ -170,7 +170,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             let done = APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst);
             *last = Some((std::time::Instant::now(), done));
             drop(last);
-            shared.push_feed(crate::shared::FeedKind::System, format!("From another app: {text}"));
+            shared.push_feed(crate::shared::FeedKind::System, format!("From another app: {}", crate::place::told(&text)));
             *shared.placed.lock() = exact.map(|_| crate::place::Placed::No);
             *shared.window.lock() = None;
             let _ = agent.send(AgentCmd::FromApp(text, exact.map(|e| crate::place::Exact(e.into()))));
@@ -229,6 +229,9 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             };
             match shared.status() {
                 Status::Review(r) if req.get("what").and_then(Value::as_str) == Some(r.description.as_str()) => {
+                    if allow && !r.takes(std::time::Instant::now()) {
+                        return json!({"error": crate::shared::TOO_SOON});
+                    }
                     let _ = agent.send(if allow { AgentCmd::ApproveReview(r.id) } else { AgentCmd::CancelReview(r.id) });
                     json!({"ok": true})
                 }
@@ -463,6 +466,7 @@ mod tests {
         let Ok(AgentCmd::FromApp(task, Some(exact))) = rx.try_recv() else { panic!("no task with its text") };
         assert_eq!(exact.0, text);
         assert!(task.starts_with("open Slack\n(draft it for Mira Bakker)\n") && !task.contains("hinge"), "{task}");
+        assert!(shared.ui.lock().feed.iter().all(|f| !f.text.contains("Hi Mira")), "{:?}", shared.ui.lock().feed);
         assert_eq!(status()["placed"], false, "not before it is read back");
         use crate::place::Placed;
         for (is, placed, note) in [(Placed::Quotes, false, true), (Placed::Among, true, true), (Placed::Alone, true, false)] {
@@ -523,18 +527,20 @@ mod tests {
         let shared = crate::shared::Shared::new(cfg);
         let (tx, rx) = crossbeam_channel::unbounded();
         let answer = |what: &str, allow: bool| handle(&shared, &tx, &json!({"op": "review", "what": what, "allow": allow}));
-        let ask = |id: u64, what: &str| {
+        let now = std::time::Instant::now();
+        let read = now - std::time::Duration::from_secs(2);
+        let ask = |id: u64, what: &str, started| {
             shared.set_status(Status::Review(crate::shared::Review {
                 id,
                 description: what.into(),
                 reason: "sends a message".into(),
-                started: std::time::Instant::now(),
+                started,
                 duration: std::time::Duration::ZERO,
                 waits: true,
             }))
         };
         assert!(answer("Click Send", true)["error"].is_string(), "nothing waits");
-        ask(7, "Click Send");
+        ask(7, "Click Send", read);
         assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"what": "Click Send", "why": "sends a message"}));
         assert!(answer("Click Delete", true)["error"].is_string(), "a yes to another review");
         assert!(handle(&shared, &tx, &json!({"op": "review", "what": "Click Send"}))["error"].is_string(), "no answer in it");
@@ -545,10 +551,16 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::CancelReview(7))));
 
         // The next click on Send is another question, with its own words (`Agent::review`): a late yes is not for it.
-        ask(8, "Click Send (2)");
+        ask(8, "Click Send (2)", read);
         assert!(answer("Click Send", true)["error"].is_string() && rx.try_recv().is_err(), "nothing reached the agent");
         assert_eq!(answer("Click Send (2)", true)["ok"], true);
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(8))));
+
+        // A yes in the first moment is one to something else; a no always counts.
+        ask(9, "Click Pay", std::time::Instant::now());
+        assert_eq!(answer("Click Pay", true), json!({"error": crate::shared::TOO_SOON}));
+        assert!(rx.try_recv().is_err(), "nothing reached the agent");
+        assert_eq!(answer("Click Pay", false)["ok"], true);
         assert!(request_for("skydive_review", &json!({})).is_none(), "no model can approve");
     }
 

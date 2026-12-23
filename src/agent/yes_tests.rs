@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::ax::made_up::{show, Screen};
-use crate::control::tests::{fake, sent};
+use crate::control::tests::{fake_for, sent};
 use serde_json::json;
 use std::sync::atomic::AtomicBool;
 
@@ -27,12 +27,13 @@ fn agent(on: Screen) -> (Agent, Sender<AgentCmd>) {
     show(on);
     let mut cfg = Config::default();
     cfg.privacy.save_transcripts = false;
+    cfg.behavior.mouse_speed = crate::config::MouseSpeed::Instant;
     cfg.behavior.review_seconds = 0.1;
     cfg.behavior.owner_wait_secs = 1.0;
     let shared = Shared::new(cfg);
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut a = Agent::new(shared.clone(), LiveFeed::start(shared), Arc::new(Usage::load()), rx);
-    a.ctl = Some(fake(|_, _| None, Vec::new));
+    a.ctl = Some(fake_for(a.shared.clone()));
     (a, tx)
 }
 
@@ -41,16 +42,22 @@ fn agent(on: Screen) -> (Agent, Sender<AgentCmd>) {
 fn with_owner<T>(a: &mut Agent, tx: &Sender<AgentCmd>, yes: Option<bool>, act: impl FnOnce(&mut Agent) -> T) -> (T, Vec<Review>) {
     let (shared, tx, over) = (a.shared.clone(), tx.clone(), Arc::new(AtomicBool::new(false)));
     let ends = over.clone();
+    // The status can still show the last question.
+    let before = if let Status::Review(r) = shared.status() { r.id } else { 0 };
     let owner = std::thread::spawn(move || {
-        let mut seen: Vec<Review> = Vec::new();
+        let (mut seen, mut answered): (Vec<Review>, u64) = (Vec::new(), 0);
         while !ends.load(Ordering::SeqCst) {
             if let Status::Review(r) = shared.status()
-                && seen.last().is_none_or(|l| l.id != r.id)
+                && r.id != before
             {
-                if let Some(yes) = yes.filter(|_| r.waits) {
+                // They read it first.
+                if let Some(yes) = yes.filter(|_| r.waits && r.id != answered && r.takes(Instant::now())) {
                     tx.send(if yes { AgentCmd::ApproveReview(r.id) } else { AgentCmd::CancelReview(r.id) }).unwrap();
+                    answered = r.id;
                 }
-                seen.push(r);
+                if seen.last().is_none_or(|l| l.id != r.id) {
+                    seen.push(r);
+                }
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -69,6 +76,35 @@ fn hands(a: &Agent) -> Vec<String> {
     a.ctl.as_ref().map(|c| sent(c).to_vec()).unwrap_or_default()
 }
 
+/// The keys and clicks among them: not the letters that only fill a box.
+fn did(a: &Agent) -> Vec<String> {
+    hands(a).into_iter().filter(|h| h.contains("Click") || h.starts_with("click ")).collect()
+}
+
+fn el(role: &str, label: &str) -> Option<ax::Element> {
+    Some(ax::Element { role: role.into(), label: label.into(), frame: (480.0, 480.0, 80.0, 30.0) })
+}
+
+/// A web page with the keyboard in that control.
+fn page(url: &'static str, role: &str, label: &str) -> Screen {
+    let focus = boxed(role, label, "");
+    Screen { app: "Safari", bundle: "com.apple.Safari", window: 5, title: "BOX-484".into(), page: Some(url), focus, ..Screen::default() }
+}
+
+const SHOP: &str = "https://puzzlebox-studio.example/box";
+
+fn key(k: &str) -> ToolCall {
+    call("key", json!({"combo": k}))
+}
+
+fn typed(t: &str) -> ToolCall {
+    call("type_text", json!({"text": t}))
+}
+
+fn click() -> ToolCall {
+    call("click", json!({"x": 500, "y": 500}))
+}
+
 #[test]
 fn a_countdown_is_no_yes_and_the_sending_after_it_still_asks() {
     // “shutdown” counts down as a command; then the line break sends it to Mira.
@@ -77,12 +113,13 @@ fn a_countdown_is_no_yes_and_the_sending_after_it_still_asks() {
     let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&text));
     assert!(said.starts_with("not run: "), "{said}");
     assert_eq!(asked.iter().map(|r| r.waits).collect::<Vec<_>>(), [false, true], "a countdown, then the question");
-    assert!(hands(&a).is_empty() && !a.confirmed, "{:?}", hands(&a));
+    assert!(said.ends_with(IN_THE_BOX) && did(&a).is_empty() && !a.confirmed, "{said} {:?}", hands(&a));
 
     // A yes to the question itself: typed and sent, and not asked a third time.
     let (mut a, tx) = agent(slack());
     let ((said, _), asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&text));
     assert!(said.contains("pressed Return") && asked.len() == 2 && a.confirmed, "{said} {asked:?}");
+    assert_eq!(did(&a), ["Return Click"]);
 }
 
 #[test]
@@ -114,14 +151,35 @@ fn a_review_takes_only_the_answer_with_its_own_number() {
 #[test]
 fn no_two_questions_have_the_same_words() {
     let (mut a, tx) = agent(slack());
-    let mut words = Vec::new();
-    // The third one is what a control named like a count would give; a countdown is a question too.
-    for (what, waits) in [("Click Send", true), ("Click Send", false), ("Click Send (2)", true), ("Click Send", true), ("Click Post", true)] {
-        let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.review(what, "sends", waits));
-        words.push(asked[0].description.clone());
+    let mut words = std::collections::HashSet::new();
+    // More than one in the same second, and a countdown is a question too.
+    for waits in [true, false, true, true, true] {
+        let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.review("Click Send", "sends", waits));
+        let said = asked[0].description.clone();
+        // A yes from before a new start of the app: neither the words nor the number begin again.
+        let at = said.strip_prefix("Click Send (").and_then(|t| t.get(..8)).unwrap_or_default();
+        assert!(chrono::NaiveTime::parse_from_str(at, "%H:%M:%S").is_ok(), "{said}");
+        assert!(asked[0].id > 1_790_000_000_000, "{}", asked[0].id);
+        assert!(words.insert(said), "{words:?}");
         a.reset();
     }
-    assert_eq!(words, ["Click Send", "Click Send (2)", "Click Send (2) (2)", "Click Send (3)", "Click Post"]);
+}
+
+#[test]
+fn a_yes_in_the_first_moment_of_a_question_does_nothing() {
+    let (mut a, tx) = agent(slack());
+    let shared = a.shared.clone();
+    let quick = std::thread::spawn(move || {
+        while !matches!(shared.status(), Status::Review(_)) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let Status::Review(r) = shared.status() else { return };
+        tx.send(AgentCmd::ApproveReview(r.id)).unwrap();
+    });
+    let said = a.execute_inner(&key("enter")).0;
+    quick.join().unwrap();
+    assert!(said.starts_with("not run: ") && hands(&a).is_empty(), "{said}");
+    assert!(a.shared.ui.lock().feed.iter().any(|f| f.text == crate::shared::TOO_SOON));
 }
 
 #[test]
@@ -148,15 +206,13 @@ fn a_review_says_whether_the_owner_said_yes() {
 fn waits(on: &Screen, tool: &ToolCall) -> bool {
     let (mut a, tx) = agent(on.clone());
     let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(tool));
-    assert_eq!(asked.is_empty(), !hands(&a).is_empty(), "{tool:?}: {said}");
+    assert_eq!(asked.is_empty(), !did(&a).is_empty(), "{tool:?}: {said}");
     asked.iter().any(|r| r.waits)
 }
 
 #[test]
 fn a_key_that_sends_or_deletes_waits_for_a_yes_where_no_box_can_be_read() {
     let on = |app, bundle, focus| Screen { app, bundle, window: 7, title: "BOX-484".into(), focus, ..Screen::default() };
-    let key = |k: &str| call("key", json!({"combo": k}));
-    let typed = |t: &str| call("type_text", json!({"text": t}));
     let safari = |focus| on("Safari", "com.apple.Safari", focus);
     for step in [key("enter"), key("cmd+enter"), key("ctrl+enter"), typed("BOX-484 is done\n")] {
         assert!(waits(&safari(None), &step), "{step:?}");
@@ -184,8 +240,8 @@ fn the_hands_do_nothing_in_an_app_or_page_of_the_owner_s_list() {
             assert!(said.starts_with("refused: the user never lets you touch WhatsApp") && asked.is_empty(), "{step:?}: {said}");
             assert!(hands(&a).is_empty(), "{step:?}: {:?}", hands(&a));
             a.shared.config.write().behavior.never_apps.clear();
-            a.execute_inner(step);
-            assert!(!hands(&a).is_empty(), "{step:?}: the owner emptied the list");
+            let said = a.execute_inner(step).0;
+            assert!(!hands(&a).is_empty(), "{step:?}: the owner emptied the list: {said}");
         }
         // A command that needs no model.
         let (mut a, _tx) = agent(on.clone());
@@ -248,30 +304,226 @@ fn a_listed_row_or_tab_with_a_risky_word_is_clicked_with_no_question() {
 fn a_counter_in_the_title_does_not_cost_the_owner_s_yes() {
     let titled = |title: &str| {
         let (a, _tx) = agent(Screen { title: title.into(), ..slack() });
-        a.sees()
+        a.ctl.as_ref().map(|c| c.look(None))
     };
     assert_eq!(titled("(3) Inbox"), titled("(4) Inbox"));
     assert_eq!(titled("Inbox"), titled("Inbox (99+)"));
     assert_ne!(titled("Mira Bakker"), titled("puzzlebox-studio"));
     assert_ne!(titled("BOX (lid)"), titled("BOX (hinge)"));
-    assert_eq!(uncounted("Slack | (2) BOX-484 (lid"), "Slack | BOX-484 (lid");
+    assert_eq!(guard::uncounted("Slack | (2) BOX-484 (lid"), "Slack | BOX-484 (lid");
 }
 
 #[test]
 fn text_of_an_earlier_task_counts_only_in_the_window_it_was_typed_in() {
-    let page = |window| Screen { app: "Safari", bundle: "com.apple.Safari", window, focus: boxed("AXTextField", "Name", ""), ..Screen::default() };
-    let (mut a, _tx) = agent(page(5));
+    let on = |window| Screen { window, under: el("AXButton", "Reply"), ..page(SHOP, "AXTextArea", "Text") };
+    let (mut a, tx) = agent(on(5));
     let new = |a: &mut Agent| a.begin(&AgentCmd::FromApp("click Reply".into(), None));
+    let asks = |a: &mut Agent| !with_owner(a, &tx, Some(false), |a| a.execute_inner(&click())).1.is_empty();
     new(&mut a);
-    assert!(!a.posts_typed("Reply"), "nothing typed");
-    a.execute_inner(&call("type_text", json!({"text": "BOX-484 is done"})));
-    assert!(a.posts_typed("Reply"));
-    show(page(6));
-    assert!(a.posts_typed("Reply"), "one task, more windows: the button can be in a dialog");
+    assert!(!asks(&mut a), "nothing typed");
+    a.execute_inner(&typed("BOX-484 is done"));
+    assert!(asks(&mut a));
+    show(on(6));
+    assert!(asks(&mut a), "one task, more windows: the button can be in a dialog");
     new(&mut a);
-    assert!(!a.posts_typed("Reply"), "the next task, in another window");
-    show(page(5));
-    assert!(a.posts_typed("Reply"), "back where the draft waits");
+    assert!(!asks(&mut a), "the next task, in another window");
+    show(on(5));
+    assert!(asks(&mut a), "back where the draft waits");
+}
+
+#[test]
+fn a_draft_is_not_posted_by_the_keyboard_without_a_yes() {
+    let keys = [key("enter"), key("space"), typed("a b")];
+    for name in ["Reply", "Comment", "Reageren"] {
+        for step in &keys {
+            let on = page(SHOP, "AXButton", name);
+            assert!(!with_owner(&mut agent(on.clone()).0, &agent(on.clone()).1, None, |a| a.execute_inner(step)).1.iter().any(|r| r.waits), "{name}: nothing typed");
+            // The model typed a comment and went to the button with Tab.
+            let (mut a, tx) = agent(page(SHOP, "AXTextArea", "Text"));
+            a.execute_inner(&typed("BOX-484 is done"));
+            a.execute_inner(&key("tab"));
+            show(on);
+            let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(step));
+            assert!(said.starts_with("not run: ") && asked[0].waits && asked[0].description.contains(name), "{name}: {said} {asked:?}");
+            assert_eq!(did(&a), ["Tab Click"], "{name}");
+        }
+    }
+}
+
+#[test]
+fn return_asks_in_a_web_form_and_not_where_it_looks_something_up() {
+    for step in [key("enter"), typed("Mira Bakker\n")] {
+        assert!(waits(&page(SHOP, "AXTextField", "Your name"), &step), "{step:?}");
+        for (role, name) in [("AXTextField", "Search the shop"), ("AXSearchField", ""), ("AXTextArea", "Text")] {
+            assert!(!waits(&page(SHOP, role, name), &step), "{step:?} in {role} {name}");
+        }
+        // The browser's own bar is no part of the page.
+        assert!(!waits(&Screen { page: None, ..page(SHOP, "AXTextField", "Address and search bar") }, &step), "{step:?}");
+        assert!(!waits(&Screen { app: "Notes", bundle: "com.apple.Notes", ..page("", "AXTextArea", "") }, &step), "{step:?} in a note");
+    }
+    let dialog = Screen { app: "Notes", bundle: "com.apple.Notes", default: "Delete", ..Screen::default() };
+    assert!(waits(&dialog, &key("enter")) && !waits(&Screen { default: "Save", ..dialog }, &key("enter")));
+}
+
+#[test]
+fn the_window_under_the_point_counts_and_not_the_one_in_front() {
+    let notes = Screen { app: "Notes", bundle: "com.apple.Notes", window: 1, focus: boxed("AXTextArea", "", ""), ..Screen::default() };
+    let beside = |url| Screen { beside: Some(Box::new(Screen { under: el("AXLink", "Mira Bakker"), ..page(url, "AXTextArea", "") })), ..notes.clone() };
+    let steps = [click(), call("scroll", json!({"x": 500, "y": 500, "dy": 3})), call("drag", json!({"x1": 500, "y1": 500, "x2": 600, "y2": 500}))];
+    for step in &steps {
+        let (mut a, tx) = agent(beside("https://web.whatsapp.com/"));
+        let ((said, _), asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(step));
+        assert!(said.starts_with("refused: ") && asked.is_empty() && hands(&a).is_empty(), "{step:?}: {said} {:?}", hands(&a));
+        let (mut a, _tx) = agent(beside(SHOP));
+        a.execute_inner(step);
+        assert!(!hands(&a).is_empty(), "{step:?} on another page");
+    }
+    // By the ways that go straight to the hands: a reflex, and the owner's own words.
+    let (mut a, _tx) = agent(beside("https://web.whatsapp.com/"));
+    let c = a.ctl.as_mut().unwrap();
+    assert!([c.click_at(500, 500, enigo::Button::Left, 1), c.move_instant(500, 500)].iter().all(|r| r.as_ref().is_err_and(|e| e.to_string().contains("WhatsApp"))));
+    assert!(a.instant("click", false) && hands(&a).is_empty(), "{:?}", hands(&a));
+}
+
+#[test]
+fn a_page_whose_address_cannot_be_read_asks_once() {
+    let on = |window, role| Screen { window, page: None, unread: true, under: el("AXLink", "BOX-484"), ..page("", role, "Text") };
+    let (mut a, tx) = agent(on(5, "AXTextArea"));
+    let mut asks = |step: &ToolCall| with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(step)).1.len();
+    assert_eq!(asks(&click()), 1);
+    assert_eq!([asks(&click()), asks(&typed("hello Mira")), asks(&key("tab"))], [0; 3], "the owner said yes to this window");
+    show(on(6, "AXTextArea"));
+    assert_eq!(asks(&typed("hello Mira")), 1, "another window");
+    assert_eq!(did(&a).len(), 3, "{:?}", hands(&a));
+    // The yes was to the page, not to a send in it.
+    show(Screen { under: el("AXButton", "Send"), ..on(6, "AXTextArea") });
+    assert_eq!(with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&click())).1.len(), 1);
+    a.begin(&AgentCmd::FromApp("look again".into(), None));
+    assert_eq!(with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&key("tab"))).1.len(), 1, "the next task");
+}
+
+#[test]
+fn a_reflex_stops_at_what_needs_a_yes() {
+    let on = |label| Screen { app: "Game", bundle: "com.example.game", under: el("AXButton", label), ..Screen::default() };
+    let (mut a, _tx) = agent(on("Buy 100 coins"));
+    // What `reflex::run` calls for each target it finds by its colour.
+    let mut hit = || a.ctl.as_mut().unwrap().click_at(500, 500, enigo::Button::Left, 1);
+    let why = hit().unwrap_err();
+    assert!(why.is::<Ask>() && why.to_string().starts_with("stopped: "), "{why}");
+    show(on("Tile"));
+    hit().unwrap();
+    assert_eq!(hands(&a), ["click (500, 500)"]);
+}
+
+#[test]
+fn the_owner_reads_the_real_button_and_the_whole_draft() {
+    let on = Screen { under: el("AXButton", "Send now"), focus: boxed("AXTextArea", "Message to Mira Bakker", "Old draft: BOX-12."), ..slack() };
+    let flagged = call("click", json!({"x": 500, "y": 500, "sensitive": true, "reason": "Open the chat"}));
+    for step in [click(), flagged, key("enter"), typed("BOX-484 is done\n")] {
+        let (mut a, tx) = agent(on.clone());
+        let (_, asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&step));
+        let said = &asked[0].description;
+        assert!(asked.len() == 1 && said.contains("Slack | Mira Bakker") && said.contains("Old draft: BOX-12."), "{step:?}: {asked:?}");
+        assert!(step.name != "click" || said.contains("Send now"), "{said}");
+        assert_eq!(did(&a).len(), 1, "{step:?}");
+    }
+}
+
+#[test]
+fn a_yes_is_for_what_was_there_and_for_nothing_else() {
+    let on = |label| Screen { under: el("AXButton", label), ..slack() };
+    let (mut a, tx) = agent(on("Send"));
+    let mut tries = 0;
+    let (r, asked) = with_owner(&mut a, &tx, Some(true), |a| {
+        a.gated(|a| {
+            tries += 1;
+            if tries == 2 {
+                show(on("Delete chat"));
+            }
+            a.ctl_mut()?.click(500, 500, enigo::Button::Left, 1)
+        })
+    });
+    assert_eq!((r.unwrap_err().to_string().as_str(), asked.len(), hands(&a).len()), (MOVED, 1, 0));
+    // And it is used up: the next click asks again.
+    show(on("Send"));
+    for _ in 0..2 {
+        assert_eq!(with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&click())).1.len(), 1);
+    }
+    assert_eq!(did(&a).len(), 2);
+}
+
+#[test]
+fn what_the_owner_said_yes_to_goes_out_once() {
+    let run = |label: &str, tool: ToolCall| {
+        let on = el("AXButton", label);
+        let (mut a, tx) = agent(Screen { app: "Shop", bundle: "com.example.shop", under: on.clone(), presses: true, ..Screen::default() });
+        a.listed = on.into_iter().collect();
+        a.seen = Some(crate::answer::Seen { list: a.read_list().0, around: crate::textmode::Around::read(ax::screen_key(None)) });
+        let ((said, _), _) = with_owner(&mut a, &tx, Some(true), |a| a.act(&tool, false));
+        assert!(said.starts_with(crate::answer::NO_EFFECT), "{said}");
+        (did(&a), said.contains(hands::ONCE), a.want_look)
+    };
+    let one = |label: &str| call("click", json!({"id": 1, "target": label}));
+    // Pressed through Accessibility, and the screen shows nothing yet.
+    assert_eq!(run("Pay \u{20ac}12", one("Pay \u{20ac}12")), (vec![], true, true));
+    assert_eq!(run("Next", one("Next")), (vec!["click (520, 495)".to_string()], false, false), "an ordinary one is clicked after it");
+    // A double click presses twice.
+    let twice = |label: &str| call("click", json!({"id": 1, "target": label, "clicks": 2}));
+    assert_eq!(run("Pay", twice("Pay")).0, ["click (520, 495)"]);
+    assert_eq!(run("BOX-484", twice("BOX-484")).0, ["click (520, 495) again"]);
+}
+
+#[test]
+fn a_command_that_deletes_asks_once_before_return_runs_it() {
+    let on = |line: &str| Screen { app: "Terminal", bundle: "com.apple.Terminal", focus: boxed("AXTextArea", "", line), ..Screen::default() };
+    for line in ["% rm -fr build", "% ls\n% git clean -fdx", "% find . -delete"] {
+        assert!(waits(&on(line), &key("enter")), "{line}");
+    }
+    assert!(!waits(&on("% cargo test"), &key("enter")));
+    for t in ["rm -fr build\n", "rm BOX-484.txt\n", "git clean -fdx\n"] {
+        let (mut a, tx) = agent(on("% "));
+        let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&typed(t)));
+        assert!(said.starts_with("not run: ") && asked.len() == 1 && hands(&a).is_empty(), "{t}: {said}");
+        // The line stands there when Return goes out: the owner read it.
+        let (mut a, tx) = agent(on(&format!("% {}", t.trim())));
+        let (_, asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&typed(t)));
+        assert_eq!((asked.len(), did(&a)), (1, vec!["Return Click".to_string()]), "{t}");
+        // Once: the same line later is another delete.
+        assert_eq!(with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&key("enter"))).1.len(), 1, "{t}");
+    }
+}
+
+#[test]
+fn the_owner_s_own_words_are_the_yes() {
+    let (mut a, tx) = agent(Screen { under: el("AXButton", "Send"), ..slack() });
+    let (_, asked) = with_owner(&mut a, &tx, None, |a| assert!(a.instant("press enter", false) && a.instant("click", false)));
+    assert!(asked.is_empty() && did(&a).len() == 2, "{asked:?} {:?}", hands(&a));
+    // Not for what the model does after it.
+    assert_eq!(with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&key("enter"))).1.len(), 1);
+}
+
+#[test]
+fn with_confirm_sends_off_a_send_only_counts_down() {
+    let (mut a, tx) = agent(Screen { under: el("AXButton", "Send"), ..slack() });
+    a.shared.config.write().behavior.confirm_sends = false;
+    let send = call("click", json!({"x": 500, "y": 500, "target": "Send"}));
+    let (_, asked) = with_owner(&mut a, &tx, None, |a| [a.execute_inner(&send), a.execute_inner(&key("enter"))]);
+    assert!(asked.len() == 1 && !asked[0].waits && did(&a).len() == 2, "{asked:?} {:?}", hands(&a));
+}
+
+#[test]
+fn the_exact_text_is_in_no_status_feed_or_question() {
+    let text = "Hi Mira, BOX-484 is ready";
+    let (mut a, tx) = agent(Screen { focus: boxed("AXTextArea", "Message to Mira Bakker", text), ..slack() });
+    a.begin(&AgentCmd::FromApp(place::ask("send it to Mira", "", text), Some(place::Exact(text.into()))));
+    let (_, asked) = with_owner(&mut a, &tx, Some(true), |a| [a.execute_inner(&typed("EXACT_TEXT")), a.execute_inner(&key("enter"))]);
+    let given = place::given(text);
+    assert!(asked.len() == 1 && asked[0].description.contains(&given), "{asked:?}");
+    a.defer(AgentCmd::FromApp(place::ask("send it to Mira", "", text), Some(place::Exact(text.into()))));
+    let ui = a.shared.ui.lock();
+    let feed: Vec<&str> = ui.feed.iter().map(|f| f.text.as_str()).collect();
+    assert!(feed.iter().any(|f| f.contains(&given)) && feed.iter().any(|f| f.ends_with("send it to Mira")), "{feed:?}");
+    assert!(!feed.iter().chain([&asked[0].description.as_str()]).any(|f| f.contains("Hi Mira") || f.contains("is ready")), "{feed:?}");
 }
 
 #[test]
@@ -296,6 +548,24 @@ fn the_window_told_is_the_one_the_exact_text_is_in() {
         show(note(41, held));
         a.recheck_placed();
         assert_eq!(told(&a).1, Some(is), "{held}");
+    }
+    // The model cleared the box and went to another one, or the box cannot be read any more.
+    let lid = |held: &str| boxed("AXTextArea", "", held).map(|(e, ..)| (e, held.to_string()));
+    let away = |idle| Screen { focus: el("AXTextField", "Search").map(|e| (e, Some(String::new()), false)), idle, ..note(41, "") };
+    for (on, went_on, is) in [
+        (away(lid("")), false, Placed::No),
+        (away(lid("the lid")), true, Placed::Alone),
+        (away(None), true, Placed::Unsure),
+        (away(None), false, Placed::Alone),
+    ] {
+        show(on);
+        *a.shared.placed.lock() = Some(Placed::Alone);
+        a.kept.went_on = false;
+        if went_on {
+            a.execute_inner(&key("tab"));
+        }
+        a.recheck_placed();
+        assert_eq!(told(&a).1, Some(is), "{went_on}");
     }
     // The next task works where it works.
     a.begin(&AgentCmd::FromApp("open Safari".into(), None));

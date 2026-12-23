@@ -7,7 +7,7 @@
 //! macOS only and return nothing elsewhere.
 
 /// One element of another app's interface.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Element {
     /// AXButton, AXLink, AXTextField, ...
     pub role: String,
@@ -123,6 +123,9 @@ pub fn pressable(role: &str) -> bool {
     PRESSABLE.contains(&role)
 }
 
+/// Why a press that went out counts as not done: the app gave an error for it.
+pub const REFUSED: &str = "the press was refused";
+
 /// Said after a disabled control's label (and its state).
 const DISABLED: &str = " (disabled)";
 /// A state longer than this is part of a name with a colon in it (`Note: read this first`), not a state.
@@ -160,7 +163,7 @@ pub fn state_of(label: &str) -> (&str, String) {
     (name, st)
 }
 
-/// A focused control's name for the send guards (`guard::send_key`, `return_sends`): its name without its state, and
+/// A focused control's name for the send guards (`guard::Target`, `return_sends`): its name without its state, and
 /// never what a text box holds. A box with no name is listed by what it holds (`mac::name`): its name is empty, so a
 /// reminder that reads "Send the invoice" is not a message box. `held` is the box's value.
 pub fn field_name<'a>(e: &'a Element, held: Option<&str>) -> &'a str {
@@ -661,9 +664,8 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focus_in_page, focused, full_screen, insert,
-    labelled_near, named_on_screen, on_top, page_address, press, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list,
-    window_title,
+    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, labelled_near,
+    named_on_screen, on_top, press, reached, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list, window_title,
 };
 #[cfg(not(target_os = "macos"))]
 pub fn window_list() -> (Vec<Element>, bool) {
@@ -816,6 +818,10 @@ pub fn focused() -> Option<(Element, Option<String>, bool)> {
     None
 }
 #[cfg(not(target_os = "macos"))]
+pub fn held_in(_: &Element) -> Option<String> {
+    None
+}
+#[cfg(not(target_os = "macos"))]
 pub fn trusted() -> bool {
     false
 }
@@ -840,10 +846,6 @@ pub fn uncover(_: &Element) -> Result<(), String> {
 }
 #[cfg(not(target_os = "macos"))]
 pub fn insert(_: &str) -> bool {
-    false
-}
-#[cfg(not(target_os = "macos"))]
-pub fn focus_in_page() -> bool {
     false
 }
 #[cfg(not(target_os = "macos"))]
@@ -883,8 +885,8 @@ pub fn web_area() -> Option<(f64, f64, f64, f64)> {
     None
 }
 #[cfg(not(target_os = "macos"))]
-pub fn page_address() -> Option<String> {
-    None
+pub fn reached(_: Option<(f64, f64)>) -> crate::guard::Target {
+    crate::guard::Target::default()
 }
 #[cfg(not(target_os = "macos"))]
 pub fn can_press(_: &Element) -> bool {
@@ -899,6 +901,7 @@ pub fn full_screen() -> bool {
 #[cfg(all(test, target_os = "macos"))]
 pub mod made_up {
     use super::Element;
+    use crate::guard::{self, Target};
     use std::cell::RefCell;
 
     #[derive(Clone, Default)]
@@ -911,8 +914,43 @@ pub mod made_up {
         pub focus: Option<(Element, Option<String>, bool)>,
         /// What is under every point.
         pub under: Option<Element>,
-        /// The address of the web page in front.
+        /// The address of the web page in front, or that it cannot be read.
         pub page: Option<&'static str>,
+        pub unread: bool,
+        /// The button that Return presses in its dialog.
+        pub default: &'static str,
+        /// Whether a press through Accessibility works.
+        pub presses: bool,
+        /// Another window, not the one in front, that is under every point.
+        pub beside: Option<Box<Screen>>,
+        /// A text box without the keyboard.
+        pub idle: Option<(Element, String)>,
+    }
+
+    impl Screen {
+        /// The window under every point.
+        pub fn at_point(self) -> Screen {
+            self.beside.clone().map_or(self, |b| *b)
+        }
+
+        pub fn reached(self, at: Option<(f64, f64)>) -> Target {
+            let s = if at.is_some() { self.at_point() } else { self };
+            let (e, held, _) = if at.is_some() { s.under.map(|e| (e, None, false)) } else { s.focus }.unwrap_or_default();
+            Target {
+                app: guard::known_as(Some(s.app.into()), Some(s.bundle.into())).unwrap_or_default(),
+                screen: guard::screen(s.app, &s.title),
+                window: Some(s.window),
+                name: super::field_name(&e, held.as_deref()).into(),
+                role: e.role,
+                frame: e.frame,
+                held,
+                site: s.page.and_then(|u| crate::links::sites(u).into_iter().next()),
+                page: s.page.is_some() || s.unread,
+                unread: s.unread,
+                default: s.default.into(),
+                ..Target::default()
+            }
+        }
     }
 
     thread_local!(static SCREEN: RefCell<Option<Screen>> = const { RefCell::new(None) });
@@ -1415,16 +1453,94 @@ mod mac {
         if unsafe { AXUIElementGetPid(app.0, &mut pid) } == 0 && pid > 0 && wake(pid) {
             std::thread::sleep(Duration::from_millis(150));
         }
-        let f = attr(app.0, "AXFocusedUIElement")?;
-        let e = element(f.0).or_else(|| {
-            let role = role_of(f.0);
-            Some(Element { label: label(f.0, &role), role, frame: (0.0, 0.0, 0.0, 0.0) })
-        })?;
-        let secure = attr_string(f.0, "AXSubrole").as_deref() == Some("AXSecureTextField");
+        Some(read(attr(app.0, "AXFocusedUIElement")?.0))
+    }
+
+    /// A control, its text, and whether it is a password field.
+    fn read(f: CFTypeRef) -> (Element, Option<String>, bool) {
+        let e = element(f).unwrap_or_else(|| {
+            let role = role_of(f);
+            Element { label: label(f, &role), role, frame: (0.0, 0.0, 0.0, 0.0) }
+        });
+        let secure = attr_string(f, "AXSubrole").as_deref() == Some("AXSecureTextField");
         // The raw value, whitespace kept for the caller to normalise.
-        let when = date_field(f.0).map(|(at, date)| said_when(at, date));
-        let value = when.or_else(|| attr(f.0, "AXValue").and_then(|v| if super::takes_text(&e.role) { text_of(v.0) } else { string_of(v.0) }));
-        Some((e, value, secure))
+        let when = date_field(f).map(|(at, date)| said_when(at, date));
+        let value = when.or_else(|| attr(f, "AXValue").and_then(|v| if super::takes_text(&e.role) { text_of(v.0) } else { string_of(v.0) }));
+        (e, value, secure)
+    }
+
+    /// What the text box `target` holds, wherever the keyboard is.
+    pub fn held_in(target: &Element) -> Option<String> {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return s.idle.filter(|(e, _)| crate::place::same_box(target, e)).map(|(_, held)| held);
+        }
+        let (x, y) = target.center();
+        let mut cur = hit(x, y)?;
+        for _ in 0..6 {
+            let (e, held, secure) = read(cur.0);
+            if crate::place::same_box(target, &e) {
+                return held.filter(|_| !secure);
+            }
+            cur = attr(cur.0, "AXParent")?;
+        }
+        None
+    }
+
+    /// What an input goes to now: the control under a point, or the one with the keyboard. The last gate judges this
+    /// (`Controller::gate`), so nothing here is kept from an earlier look.
+    pub fn reached(at: Option<(f64, f64)>) -> crate::guard::Target {
+        use crate::guard;
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return s.reached(at);
+        }
+        let pid = match at {
+            Some((x, y)) => pid_at(x, y),
+            None => focused_app().and_then(|a| pid_of(a.0)),
+        };
+        let Some(pid) = pid else { return guard::Target::default() };
+        // SAFETY: a plain constructor; the new reference is owned.
+        let app = Owned(unsafe { AXUIElementCreateApplication(pid) });
+        let e = match at {
+            // A window that lets clicks through can be over the one that takes them, and so can our own bar.
+            Some((x, y)) => hit(x, y).filter(|h| pid_of(h.0) == Some(pid)).or_else(|| hit_in(&app, x, y)).map(|h| holder(&h)),
+            None => {
+                wake(pid);
+                attr(app.0, "AXFocusedUIElement")
+            }
+        };
+        let win = e.as_ref().and_then(|e| attr(e.0, "AXWindow").or_else(|| attr(e.0, "AXTopLevelUIElement")));
+        let win = win.or_else(|| at.is_none().then(|| attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"))).flatten());
+        let (control, held, secure) = e.as_ref().map(|e| read(e.0)).unwrap_or_default();
+        let held = held.filter(|_| super::takes_text(&control.role) && !secure);
+
+        let name = attr_string(app.0, "AXTitle").unwrap_or_default();
+        let browser = crate::apps::is_browser(&name);
+        let inside = e.as_ref().and_then(|e| page_of(e.0));
+        let page = inside.is_some();
+        let url = inside.or_else(|| win.as_ref().filter(|_| browser).and_then(web_page_in)).and_then(|p| page_url(&p));
+        let button = || {
+            let sheet = win.as_ref().and_then(sheet_of);
+            let dialog = e.as_ref().and_then(|e| attr(e.0, "AXTopLevelUIElement"));
+            let button = [&dialog, &sheet, &win].into_iter().flatten().find_map(|w| attr(w.0, "AXDefaultButton"))?;
+            Some(self::name(button.0, "AXButton"))
+        };
+        guard::Target {
+            screen: guard::screen(&name, &win.as_ref().and_then(|w| attr_string(w.0, "AXTitle")).unwrap_or_default()),
+            app: guard::known_as(Some(name), crate::apps::bundle_of(pid)).unwrap_or_default(),
+            window: win.as_ref().and_then(|w| window_id(w.0)),
+            name: super::field_name(&control, held.as_deref()).into(),
+            // A button or a box outside the page is the browser's own.
+            unread: browser && url.is_none() && (page || !actionable(&control.role)),
+            site: url.and_then(|u| crate::links::sites(&u).into_iter().next()),
+            page,
+            default: at.is_none().then(button).flatten().unwrap_or_default(),
+            role: control.role,
+            frame: control.frame,
+            held,
+            ..guard::Target::default()
+        }
     }
 
     fn raw_at(x: f64, y: f64) -> Option<Owned> {
@@ -1432,10 +1548,14 @@ mod mac {
         if super::made_up::screen().is_some() {
             return None;
         }
-        let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
-        unsafe { AXUIElementSetMessagingTimeout(sys.0, 0.25) };
+        hit_in(&Owned(unsafe { AXUIElementCreateSystemWide() }), x, y)
+    }
+
+    /// The deepest element at the point in `whole`: an app, or the whole system.
+    fn hit_in(whole: &Owned, x: f64, y: f64) -> Option<Owned> {
+        unsafe { AXUIElementSetMessagingTimeout(whole.0, 0.25) };
         let mut out: CFTypeRef = std::ptr::null();
-        let err = unsafe { AXUIElementCopyElementAtPosition(sys.0, x as f32, y as f32, &mut out) };
+        let err = unsafe { AXUIElementCopyElementAtPosition(whole.0, x as f32, y as f32, &mut out) };
         (err == 0 && !out.is_null()).then_some(Owned(out))
     }
 
@@ -1472,6 +1592,10 @@ mod mac {
         if !super::pressable(&target.role) {
             return Err("not a button or link");
         }
+        #[cfg(test)]
+        if super::made_up::screen().is_some_and(|s| s.presses) {
+            return Ok(());
+        }
         let (cx, cy) = super::spot(target);
         let h = hit(cx, cy).ok_or("nothing there")?;
         if kept_out(&h) {
@@ -1490,7 +1614,7 @@ mod mac {
                 let name = cfstr("AXPress");
                 return match unsafe { AXUIElementPerformAction(cur.0, name.0) } {
                     0 => Ok(()),
-                    _ => Err("the press was refused"),
+                    _ => Err(super::REFUSED),
                 };
             }
             match attr(cur.0, "AXParent") {
@@ -1569,8 +1693,12 @@ mod mac {
     pub fn app_at(x: i32, y: i32) -> Option<String> {
         #[cfg(test)]
         if let Some(s) = super::made_up::screen() {
-            return Some(s.bundle.into());
+            return Some(s.at_point().bundle.into());
         }
+        crate::apps::bundle_of(pid_at(x as f64, y as f64)?)
+    }
+
+    fn pid_at(x: f64, y: f64) -> Option<i32> {
         #[link(name = "AppKit", kind = "framework")]
         unsafe extern "C" {
             fn NSApplicationLoad() -> bool;
@@ -1578,7 +1706,7 @@ mod mac {
         // SAFETY: plain calls without pointers.
         let high = unsafe { CGDisplayPixelsHigh(CGMainDisplayID()) } as f64;
         // AppKit counts from the bottom; the middle of the pixel.
-        let p = objc2_foundation::NSPoint::new(x as f64 + 0.5, high - y as f64 - 0.5);
+        let p = objc2_foundation::NSPoint::new(x + 0.5, high - y - 0.5);
         // SAFETY: a class method that takes a point and a number and returns a number.
         let under = |w: isize| -> isize { unsafe { objc2::msg_send![objc2::class!(NSWindow), windowNumberAtPoint: p, belowWindowWithWindowNumber: w] } };
         let mut win = under(0);
@@ -1593,7 +1721,7 @@ mod mac {
             let pid = u32::try_from(win).ok().filter(|w| *w > 0).and_then(owner)?;
             if pid != std::process::id() as i32 {
                 // The menu bar is the system's own window: there the icon under the point says whose it is.
-                return crate::apps::bundle_of(pid).or_else(|| crate::apps::bundle_of(pid_of(raw_at(x as f64, y as f64)?.0)?));
+                return if crate::apps::bundle_of(pid).is_some() { Some(pid) } else { pid_of(raw_at(x, y)?.0) };
             }
             win = under(win);
         }
@@ -1683,9 +1811,19 @@ mod mac {
         }) || was.is_none()
     }
 
-    /// Whether the focus is inside a web page.
-    pub fn focus_in_page() -> bool {
-        focused_app().and_then(|a| attr(a.0, "AXFocusedUIElement")).is_some_and(|f| in_page(f.0))
+    /// The outermost web page that holds `e`: a frame in it can have another address.
+    fn page_of(e: CFTypeRef) -> Option<Owned> {
+        let (mut cur, mut page) = (retained(e), None);
+        for _ in 0..200 {
+            if attr_string(cur.0, "AXRole").as_deref() == Some("AXWebArea") {
+                page = Some(retained(cur.0));
+            }
+            match attr(cur.0, "AXParent") {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        page
     }
 
     /// Whether `e` is inside a web page.
@@ -1708,22 +1846,24 @@ mod mac {
     pub fn element_at(x: f64, y: f64) -> Option<Element> {
         #[cfg(test)]
         if let Some(s) = super::made_up::screen() {
-            return s.under;
+            return s.at_point().under;
         }
-        let h = hit(x, y)?;
-        let deepest = element(h.0);
+        element(holder(&hit(x, y)?).0)
+    }
+
+    /// The button, link or field that holds `h`, or `h` itself.
+    fn holder(h: &Owned) -> Owned {
         let mut cur = retained(h.0);
         for _ in 0..5 {
-            let role = role_of(cur.0);
-            if actionable(&role) {
-                return element(cur.0);
+            if actionable(&role_of(cur.0)) {
+                return cur;
             }
             match attr(cur.0, "AXParent") {
                 Some(p) => cur = p,
                 None => break,
             }
         }
-        deepest
+        retained(h.0)
     }
 
     /// Elements within `radius` of `p` whose label names `target`, in the
@@ -1902,23 +2042,16 @@ mod mac {
     /// The frame of the web page in the front window (its AXWebArea), in
     /// screen points: where a browser's viewport is.
     pub fn web_area() -> Option<(f64, f64, f64, f64)> {
-        frame(web_page()?.0).filter(|f| f.2 > 50.0 && f.3 > 50.0)
+        frame(web_page_in(&front_window()?)?.0).filter(|f| f.2 > 50.0 && f.3 > 50.0)
     }
 
-    /// The address of the page in the front window of a browser.
-    pub fn page_address() -> Option<String> {
-        #[cfg(test)]
-        if let Some(s) = super::made_up::screen() {
-            return s.page.map(String::from);
-        }
-        attr_string(focused_app()?.0, "AXTitle").filter(|n| crate::apps::is_browser(n))?;
-        let url = attr(web_page()?.0, "AXURL")?;
+    fn page_url(page: &Owned) -> Option<String> {
+        let url = attr(page.0, "AXURL")?;
         // SAFETY: reads the type of a live reference before reading it as a URL; its string lives as long as `url`.
         unsafe { if CFGetTypeID(url.0) == CFURLGetTypeID() { string_of(CFURLGetString(url.0)) } else { string_of(url.0) } }
     }
 
-    fn web_page() -> Option<Owned> {
-        let win = front_window()?;
+    fn web_page_in(win: &Owned) -> Option<Owned> {
         let deadline = Instant::now() + Duration::from_millis(250);
         // Breadth first: the page sits a few levels down, under the toolbar.
         let mut queue = std::collections::VecDeque::from([retained(win.0)]);
@@ -1936,11 +2069,15 @@ mod mac {
         None
     }
 
+    fn sheet_of(win: &Owned) -> Option<Owned> {
+        children(win.0).into_iter().find(|k| attr_string(k.0, "AXRole").as_deref() == Some("AXSheet"))
+    }
+
     /// The dialog, sheet or alert in front, if any: its title and its labelled controls and texts (the list's own
     /// walk, inside it only).
     pub fn front_modal() -> Option<(String, Vec<Element>)> {
         let win = front_window()?;
-        let sheet = children(win.0).into_iter().find(|k| attr_string(k.0, "AXRole").as_deref() == Some("AXSheet"));
+        let sheet = sheet_of(&win);
         // SAFETY: reads a CoreFoundation constant; CFBoolean values are singletons, so the pointers compare.
         let modal = attr(win.0, "AXModal").is_some_and(|v| v.0 == unsafe { kCFBooleanTrue });
         let dialog = matches!(attr_string(win.0, "AXSubrole").as_deref(), Some("AXDialog" | "AXSystemDialog"));

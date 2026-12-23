@@ -14,6 +14,9 @@ const ANSWER_SETTLE: Duration = Duration::from_millis(700);
 /// How long an action that shows nothing yet gets before it is said to have done nothing.
 const LATE: Duration = Duration::from_millis(500);
 
+/// Added when what the owner said yes to shows no change: it can have paid or sent all the same.
+pub(super) const ONCE: &str = "It went out once and no change is seen yet. Do not do it again: look at the screen first.";
+
 struct Eyes<'a>(&'a mut Agent);
 
 impl Hands for Eyes<'_> {
@@ -80,7 +83,11 @@ impl Agent {
             return raw;
         }
         let before = self.seen.clone().unwrap_or_default();
-        let (o, text, after) = answer::answer(&raw, &before, &mut Eyes(self), call.name == "type_text");
+        let (o, mut text, after) = answer::answer(&raw, &before, &mut Eyes(self), call.name == "type_text");
+        if self.confirmed && o == answer::Outcome::NoEffect {
+            text = format!("{text}\n{ONCE}");
+            self.want_look = !super::blind(&self.shared.config.read());
+        }
         if let Some(a) = after {
             self.seen = Some(a);
         }

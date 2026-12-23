@@ -34,11 +34,17 @@ impl Status {
     }
 }
 
-/// The number of a new question to the owner: a yes carries it, so that a late one never answers the next question.
+/// The number of a new question to the owner: a yes carries it, so that a late one never answers the next question. It
+/// goes on from the clock, so a new run of the app gives none a second time.
 pub fn next_review() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_max(chrono::Utc::now().timestamp_millis().max(0) as u64, Ordering::SeqCst);
     LAST.fetch_add(1, Ordering::SeqCst) + 1
 }
+
+/// A yes this soon after a question began was meant for something else: no one has read it yet.
+pub const SOON: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 1000 });
+pub const TOO_SOON: &str = "That yes came before the question could be read. Read it, then answer again.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Review {
@@ -69,6 +75,10 @@ impl Review {
     /// The approve button's word.
     pub fn go(&self) -> &'static str {
         if self.waits { "Approve" } else { "Continue" }
+    }
+    /// Whether a yes given `at` that moment is one to this question. A no always is.
+    pub fn takes(&self, at: Instant) -> bool {
+        !self.waits || at.saturating_duration_since(self.started) >= SOON
     }
     pub fn remaining(&self) -> Duration {
         self.duration.saturating_sub(self.started.elapsed())
