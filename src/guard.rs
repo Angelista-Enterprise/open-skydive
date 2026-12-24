@@ -342,7 +342,7 @@ pub fn submits_typed(target: &str, page: impl FnOnce() -> bool) -> bool {
         || ([CREATE_WORDS, SAVE_WORDS].concat().contains(&target.trim().to_lowercase().as_str()) && page())
 }
 
-fn text_entry(role: &str) -> bool {
+pub fn text_entry(role: &str) -> bool {
     matches!(role, "AXTextArea" | "AXTextField" | "AXComboBox" | "AXSearchField")
 }
 

@@ -727,3 +727,60 @@ for line in sys.stdin:
     assert_eq!(run("yes__browser_click", send, Some(true)), ("snapshot clicke2 typee1 snapshot clicke3".into(), 1));
     hub.sync(&[]);
 }
+
+/// The same with the real server of Playwright, a hidden Chrome with an empty profile, and a page of this test.
+#[test]
+#[ignore = "needs Chrome and node: PLAYWRIGHT_MCP=/path/to/@playwright/mcp/cli.js"]
+fn the_gate_reads_the_answers_of_the_real_browser_server() {
+    use std::io::{Read, Write};
+    const HTML: &str = "<title>BOX-484</title><input type=search aria-label=Search><input aria-label=Name><textarea aria-label=Text></textarea>\
+        <button>Reply</button><button onclick=\"document.title='sent'\"><b>Send</b></button><button><svg width=9 height=9></svg></button><a href=/next>Next</a>";
+    let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let home = format!("http://{}/", site.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut s in site.incoming().flatten() {
+            let _ = s.read(&mut [0; 4096]);
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{HTML}", HTML.len());
+        }
+    });
+    let cli = std::env::var("PLAYWRIGHT_MCP").expect("PLAYWRIGHT_MCP");
+    let out = std::env::temp_dir().join("osd-playwright-mcp").display().to_string();
+    let args = [cli.as_str(), "--headless", "--isolated", "--browser", "chrome", "--output-dir", &out].map(String::from).to_vec();
+    let hub = mcp::Hub::global();
+    hub.sync(&[crate::config::McpServerConfig { name: "web".into(), command: Some("node".into()), args, ..Default::default() }]);
+    hub.wait_ready(Duration::from_secs(60));
+    let (mut a, tx) = agent(slack());
+    let mut run = |name: &str, args: serde_json::Value, yes| {
+        let ((said, _), asked) = with_owner(&mut a, &tx, yes, |a| a.execute_inner(&call(&format!("web__browser_{name}"), args)));
+        (said, asked.len())
+    };
+    assert_eq!(run("navigate", json!({"url": home}), None).1, 0);
+    let (page, asked) = run("snapshot", json!({}), None);
+    let at = |name: &str| {
+        let line = page.lines().find(|l| l.contains(name)).unwrap_or_else(|| panic!("{name}: {page}"));
+        json!({"element": "Next", "target": line.split_once("[ref=").unwrap().1.split_once(']').unwrap().0})
+    };
+    let text = |to: &str, text: &str, submit: bool| {
+        let mut args = at(to);
+        (args["text"], args["submit"]) = (json!(text), json!(submit));
+        args
+    };
+    // The page stays the same one here, so its marks do too.
+    assert_eq!((asked, run("click", at("Reply"), None).1), (0, 0), "nothing is typed");
+    let (said, asked) = run("click", at("Reply"), None);
+    assert!(said.contains("Read it again") && asked == 0, "{said}");
+    run("snapshot", json!({}), None);
+    assert_eq!(run("type", text("searchbox", "BOX-484", true), None).1, 0);
+    run("snapshot", json!({}), None);
+    assert_eq!(run("type", text("\"Text\"", "BOX-484 is done", false), None).1, 0);
+    assert_eq!(run("click", at("Reply"), Some(false)).1, 1);
+    assert_eq!(run("press_key", json!({"key": "Enter"}), Some(false)).1, 1);
+    let (said, asked) = run("click", at("Send"), Some(true));
+    assert!(said.contains("Page Title: sent") && asked == 1, "{said}");
+    run("snapshot", json!({}), None);
+    assert_eq!(run("click", at("- button ["), Some(false)).1, 1, "a picture only");
+    let (said, asked) = run("click", at("link"), None);
+    assert!(said.contains("/next") && asked == 0, "{said}");
+    run("close", json!({}), None);
+    hub.sync(&[]);
+}

@@ -27,6 +27,8 @@ const LOOKS: &[&str] = &[
 /// Tools that change only a note, a folder or a window of this Mac.
 const OWN: &[&str] = &["create_entities", "create_relations", "add_observations", "open_nodes", "create_directory", "browser_close"];
 
+const READ_AGAIN: &str = "not run: since you read this page it can be another one, and its marks too. Read it again (a snapshot), then use the new mark.";
+
 /// How many answers are kept: a control is looked up in the newest one that lists it.
 const ANSWERS: usize = 20;
 
@@ -59,6 +61,9 @@ impl Seen {
                 return (v, None);
             }
         }
+        if self.old_mark(&tool.server, args) {
+            return (Verdict::Block(READ_AGAIN.into()), None);
+        }
         let words = words(&tool.name);
         let risky = |w: &String| RISKY.iter().any(|r| w.starts_with(r) && w.len() <= r.len() + 2);
         let any = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
@@ -89,8 +94,9 @@ impl Seen {
             if let Input::Text(t) = input {
                 self.wrote = t.into();
             }
-            // A key or a drop can bring the keyboard somewhere else.
-            self.focus = matches!(input, Input::Text(_) | Input::Press(_)).then(|| (tool.server.clone(), at.clone(), to));
+            // Only a box keeps the keyboard: a button can open another page, and a key or a drop can go elsewhere.
+            let stays = matches!(input, Input::Text(_)) || matches!(input, Input::Press(_)) && guard::text_entry(&to.role);
+            self.focus = stays.then(|| (tool.server.clone(), at.clone(), to));
         }
         match answer {
             Some(text) => self.answers.push((tool.server.clone(), text.into())),
@@ -139,13 +145,27 @@ impl Seen {
         }
     }
 
+    /// The answers since the newest one that says what page it is, that one too: each click gives one, and after it a
+    /// mark can be another control, also at the same address.
+    fn newest(&self, server: &str) -> &[(String, String)] {
+        &self.answers[self.answers.iter().rposition(|(s, t)| s == server && page_url(t).is_some()).unwrap_or(0)..]
+    }
+
+    /// Whether a mark in the call is only in an answer from before that.
+    fn old_mark(&self, server: &str, args: &Value) -> bool {
+        strings("", args).iter().any(|(_, s)| {
+            let lists = |(of, t): &(String, String)| of == server && t.contains(&format!("[ref={s}]"));
+            self.answers.iter().any(lists) && !self.newest(server).iter().any(lists)
+        })
+    }
+
     /// The control that a call names by its mark (`e12`), as the newest answer that lists it writes it, then each button,
     /// link or menu item it is in. When that cannot be known it is one with `role` and no name, and the call waits: no
-    /// answer lists it, the page is another one now, or its mark is there twice (a page can hold such a line as its text).
+    /// answer lists it, or its mark is there twice (a page can hold such a line as its text).
     fn controls(&self, server: &str, at: &str, role: &str) -> Vec<Target> {
         let mark = format!("[ref={at}]");
-        let page = self.answers.iter().rev().find(|(s, t)| s == server && !at.is_empty() && t.contains(&mark));
-        let page = page.filter(|(_, t)| page_url(t).is_none_or(|u| self.url(server) == Some(u)) && t.matches(&mark).count() == 1);
+        let page = self.newest(server).iter().rev().find(|(s, t)| s == server && !at.is_empty() && t.contains(&mark));
+        let page = page.filter(|(_, t)| t.matches(&mark).count() == 1);
         let lines: Vec<&str> = page.map(|(_, t)| t.lines().collect()).unwrap_or_default();
         let mut found = Vec::new();
         if let Some((i, line)) = lines.iter().enumerate().find(|(_, l)| l.contains(&mark)) {
@@ -301,10 +321,17 @@ mod tests {
         assert!(waits(&seen, "browser_mouse_click_xy", json!({"x": 5, "y": 5})) && waits(&seen, "browser_drag", json!({"startTarget": "e13", "endTarget": "e4"})));
         let (_, what) = look(&seen, "browser_click", json!({"element": "the blue button", "target": "e4"}));
         assert_eq!(what.unwrap(), "Click \u{201c}Send\u{201d} in browser | puzzlebox-studio.example");
-        // It went to another page, and that one is not read yet.
+        // The next step of a form, at the same address: “Next” can be “Pay” now, and Return goes to what is there.
         let mut seen = seen;
-        seen.ran(&tool("browser_click"), &json!({"target": "e6"}), Some("- Page URL: https://puzzlebox-studio.example/pay\n- [Snapshot](page.yml)"));
-        assert!(waits(&seen, "browser_click", json!({"element": "Next", "target": "e6"})));
+        let next = json!({"element": "Next", "target": "e6"});
+        seen.ran(&tool("browser_click"), &next, Some("- Page URL: https://puzzlebox-studio.example/box\n- [Snapshot](page.yml)"));
+        assert_eq!(look(&seen, "browser_click", next.clone()).0, Verdict::Block(READ_AGAIN.into()));
+        assert!(waits(&seen, "browser_press_key", json!({"key": "Enter"})));
+        seen.ran(&tool("browser_snapshot"), &json!({}), Some(PAGE));
+        assert!(!waits(&seen, "browser_click", next.clone()));
+        // An answer that says nothing of a page leaves the marks as they are.
+        seen.ran(&tool("browser_type"), &json!({"target": "e3", "text": "BOX-484"}), Some("ok"));
+        assert_eq!(look(&seen, "browser_click", next).0, Verdict::Allow);
     }
 
     #[test]
