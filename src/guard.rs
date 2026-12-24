@@ -101,7 +101,7 @@ const BLOCKED_TEXT: &[(&str, &str)] = &[
     ("| sh", "pipes into a shell"),
 ];
 
-/// Text that deletes for good: it always waits for a yes, as a command that deletes files does ([`deletes`]).
+/// Text that deletes for good: it always waits for a yes, as a command that deletes files does ([`shell_asks`]).
 const DELETE_TEXT: &[(&str, &str)] = &[
     ("drop table", "Delete a database table"),
     ("drop database", "Delete a database"),
@@ -110,12 +110,11 @@ const DELETE_TEXT: &[(&str, &str)] = &[
 
 const REVIEW_TEXT: &[(&str, &str)] = &[
     ("sudo ", "Run a command as administrator"),
-    ("git push --force", "Force-push over remote history"),
-    ("git push -f", "Force-push over remote history"),
     ("shutdown", "Shut down the computer"),
 ];
 
 const DELETES_FILES: &str = "Permanently delete files";
+const SHARES_CODE: &str = "Push or publish it for others";
 /// What a shell command can begin with before the command it runs.
 const RUNS: &[&str] = &[
     "sudo", "doas", "env", "command", "builtin", "exec", "nohup", "time", "nice", "xargs", "eval", "sh", "bash", "zsh", "then", "do", "else",
@@ -123,27 +122,37 @@ const RUNS: &[&str] = &[
 /// Terminal apps: Return there runs the last line.
 const TERMINALS: &[&str] = &["terminal", "iterm", "iterm2", "ghostty", "warp", "kitty", "alacritty", "wezterm", "hyper", "tabby"];
 
-/// Whether a shell deletes files for good with `text`. A sentence that names a command does not. `prompt`: other words
-/// can stand before the command, as in a terminal's last line.
-fn deletes(text: &str, prompt: bool) -> bool {
-    text.to_lowercase().split(|c| "\n\r;|&(){}`".contains(c)).any(|part| {
+/// Why a shell waits for a yes to `text`: it deletes files for good, or shares something. A sentence that names a command
+/// does not. `prompt`: other words can stand before the command, as in a terminal's last line.
+fn shell_asks(text: &str, prompt: bool) -> Option<&'static str> {
+    text.to_lowercase().split(|c| "\n\r;|&(){}`".contains(c)).find_map(|part| {
         // A command by its path, with a backslash or in quotes is the same command.
         let bare = |w| str::trim_matches(w, ['\\', '"', '\'']).rsplit('/').next().unwrap_or_default();
-        let w: Vec<&str> = part.split_whitespace().map(bare).collect();
-        (0..if prompt { w.len() } else { 1 }).any(|i| w.get(i..).is_some_and(deletes_in))
+        let w: Vec<&str> = part.split_whitespace().map(|w| if w.contains('=') { w } else { bare(w) }).collect();
+        (0..if prompt { w.len() } else { 1 }).find_map(|i| command_asks(w.get(i..)?))
     })
 }
 
-fn deletes_in(w: &[&str]) -> bool {
+fn command_asks(w: &[&str]) -> Option<&'static str> {
     let rm = |w: &&str| matches!(*w, "rm" | "srm" | "unlink" | "shred");
     let force = |w: &&str| *w == "--force" || w.starts_with('-') && !w.starts_with("--") && w.contains('f');
-    match w {
+    let shares = match w {
+        // “push” can be a word of a commit message, and a stash stays here.
+        ["git", rest @ ..] => rest.iter().take_while(|w| !matches!(**w, "commit" | "stash")).any(|w| *w == "push"),
+        ["npm" | "pnpm" | "yarn" | "bun" | "cargo", rest @ ..] => rest.contains(&"publish"),
+        ["gh", rest @ ..] => rest.iter().any(|w| matches!(*w, "create" | "merge" | "comment" | "review" | "close" | "delete")),
+        _ => false,
+    };
+    let deletes = match w {
         [c, rest @ ..] if rm(c) => !rest.is_empty(),
-        [c, rest @ ..] if RUNS.contains(c) || c.contains('=') => rest.iter().any(rm) || (0..rest.len()).any(|i| deletes_in(&rest[i..])),
+        [c, rest @ ..] if RUNS.contains(c) || c.contains('=') => {
+            return if rest.iter().any(rm) { Some(DELETES_FILES) } else { (0..rest.len()).find_map(|i| command_asks(&rest[i..])) };
+        }
         ["find", rest @ ..] => rest.contains(&"-delete") || rest.iter().any(rm),
         ["git", rest @ ..] => rest.contains(&"clean") && rest.iter().any(force) || rest.contains(&"reset") && rest.contains(&"--hard"),
         _ => w.windows(2).any(|p| rm(&p[0]) && p[1].starts_with('-')),
-    }
+    };
+    if deletes { Some(DELETES_FILES) } else { shares.then_some(SHARES_CODE) }
 }
 
 /// Shortcuts that permanently delete or empty the trash: they always wait for a yes.
@@ -174,21 +183,27 @@ fn contains_bounded(hay: &str, pat: &str) -> bool {
 /// languages: a new English word needs its Dutch one.
 const RISKY_CLICK_WORDS: &[&str] = &[
     "send", "submit", "post", "publish", "tweet", "repost", "retweet", "delete", "erase", "trash", "permanently",
-    "buy", "purchase", "pay", "payment", "checkout", "transfer", "unsubscribe", "uninstall", "join",
+    "buy", "purchase", "pay", "payment", "checkout", "transfer", "unsubscribe", "uninstall", "join", "reserve", "subscribe", "donate",
     "versturen", "verstuur", "verzenden", "verzend", "sturen", "stuur", "indienen", "inzenden", "inleveren", "plaatsen", "plaats",
     "posten", "publiceren", "publiceer", "delen", "deel", "verwijderen", "verwijder", "wissen", "wis", "prullenmand", "definitief",
     "kopen", "koop", "bestellen", "bestel", "betalen", "betaal", "betaling", "afrekenen", "overmaken", "overboeken",
-    "overschrijven", "uitschrijven", "afmelden", "opzeggen", "deelnemen",
+    "overschrijven", "uitschrijven", "afmelden", "opzeggen", "deelnemen", "reserveren", "reserveer", "abonneren", "abonneer", "doneren",
+    "doneer",
 ];
 /// Two-word phrases with the same weight.
 const RISKY_CLICK_PHRASES: &[&str] = &[
     "place order", "place your order", "order now", "empty trash", "cancel subscription", "cancel membership",
     "cancel plan", "cancel account", "cancel order", "delete account", "close account", "check out",
-    "share now", "confirm purchase", "confirm payment",
+    "share now", "confirm purchase", "confirm payment", "confirm order", "confirm your order", "complete order", "complete your order",
+    "confirm booking", "complete booking", "complete your booking", "book now", "discard draft", "anyone with the link",
     "bestelling bevestigen", "bestelling afronden", "bestelling annuleren", "abonnement annuleren", "abonnement stopzetten", "account sluiten",
+    "bestelling voltooien", "boeking bevestigen", "boeking afronden", "boeking voltooien", "boek nu", "nu boeken", "concept weggooien",
+    "iedereen met de link",
 ];
 /// "Create" makes something other people see when the name says so ("Create event"); "Create document" does not.
 const CREATE_WORDS: &[&str] = &["create", "maken", "aanmaken", "maak"];
+/// The whole name of a button that posts what was typed on a web page (a comment in Jira), and only keeps it in an app.
+const SAVE_WORDS: &[&str] = &["save", "update", "add", "confirm", "ok", "opslaan", "bijwerken", "toevoegen", "bevestigen"];
 const SHARED_THINGS: &[&str] = &[
     "event", "meeting", "call", "invite", "invitation", "appointment", "issue", "ticket", "epic", "story", "channel", "group",
     "team", "room", "community", "thread", "discussion", "poll", "request", "repository", "repo", "release", "evenement",
@@ -281,11 +296,11 @@ fn words(s: &str) -> Vec<String> {
 }
 
 /// Whether clicking something named `target` posts what the agent just
-/// typed ("Reply", "Comment", "Share"). A bare "Create" does so on a web `page` (an issue, a channel), where the thing
-/// made is seen by others; in an app of this Mac it makes a file.
+/// typed ("Reply", "Comment", "Share"). A bare "Create" or "Save" does so on a web `page` (an issue, a comment), where
+/// others see it; in an app of this Mac it makes or keeps a file.
 pub fn submits_typed(target: &str, page: impl FnOnce() -> bool) -> bool {
     words(target).iter().any(|w| SUBMIT_AFTER_TYPING.contains(&w.as_str()))
-        || (CREATE_WORDS.contains(&target.trim().to_lowercase().as_str()) && page())
+        || ([CREATE_WORDS, SAVE_WORDS].concat().contains(&target.trim().to_lowercase().as_str()) && page())
 }
 
 fn text_entry(role: &str) -> bool {
@@ -410,10 +425,15 @@ impl Target {
         held.trim_end().lines().last()
     }
 
-    /// Whether the terminal line that Return runs deletes only what a line of `text` does, which the owner agreed to.
+    /// Whether what is typed here only looks something up or goes somewhere: a “Reply” does not post it.
+    pub fn searches(&self) -> bool {
+        self.role == "AXSearchField" || text_entry(&self.role) && looks_up(&self.name, self.page)
+    }
+
+    /// Whether the terminal line that Return runs asks only for what a line of `text` does, which the owner agreed to.
     pub fn runs_only(&self, text: &str) -> bool {
         let rest = |l: &str| self.command()?.trim().strip_suffix(l.trim());
-        text.lines().any(|l| deletes(l, false) && rest(l).is_some_and(|prompt| !deletes(prompt, true)))
+        text.lines().any(|l| shell_asks(l, false).is_some() && rest(l).is_some_and(|prompt| shell_asks(prompt, true).is_none()))
     }
 
     /// Whether a press of it, named so, sends, posts, pays or deletes.
@@ -431,13 +451,15 @@ impl Target {
     /// - Return or Space on a button presses it.
     /// - Return in a message box (or any text box in a chat app, also one that cannot be read) sends it. In a one-line
     ///   box of a web page it submits the form. In a dialog it presses the default button, in a terminal it runs the line.
+    /// - Delete or Backspace deletes what is selected, except in a text box.
     /// - Cmd+Return or Ctrl+Return in any text box, or where no box can be read, sends it in most apps
     ///   (Gmail, LinkedIn, X, Slack's edit box), except search and address bars.
     fn key_sends(&self, combo: &str) -> Option<String> {
         let (held, key) = pressed(combo)?;
         let press = |n: &str| format!("Press \u{201c}{}\u{201d}", n.trim());
         if !matches!(key, Key::Return | Key::Space) {
-            return app_key(combo, self.kind());
+            let deletes = matches!(key, Key::Backspace | Key::Delete) && !text_entry(&self.role);
+            return app_key(combo, self.kind()).or(deletes.then(|| "Delete what is selected".into()));
         }
         if self.sends_by(&self.name) {
             return Some(press(&self.name));
@@ -457,8 +479,7 @@ impl Target {
                 Some(format!("Press Return in {place}, which submits the form"))
             }
             _ if role != "AXTextArea" && risky_click(&self.default) => Some(press(&self.default)),
-            _ if !self.agreed && self.command().is_some_and(|c| deletes(c, true)) => Some(DELETES_FILES.into()),
-            _ => None,
+            _ => self.command().filter(|_| !self.agreed).and_then(|c| shell_asks(c, true)).map(String::from),
         }
     }
 
@@ -629,7 +650,7 @@ pub fn check(p: &Planned) -> Verdict {
                 }
             }
             let says = |list: &[(&str, &str)]| list.iter().find(|(pat, _)| lower.contains(pat)).map(|(_, why)| why.to_string());
-            if let Some(why) = says(DELETE_TEXT).or_else(|| deletes(text, false).then(|| DELETES_FILES.into())) {
+            if let Some(why) = says(DELETE_TEXT).or_else(|| shell_asks(text, false).map(String::from)) {
                 return Verdict::Confirm(why);
             }
             // The model's own flag is the stronger one: it waits, below.
@@ -721,7 +742,7 @@ mod tests {
         for k in ["Shift+Cmd+Backspace", "cmd+shift+delete", "cmd+option+backspace", "shift+delete"] {
             assert!(matches!(check(&planned(Action::Key { combo: k.into() }, false)), Verdict::Confirm(_)), "{k}");
         }
-        for t in ["The server shutdown is at 18:00\n", "sudo ls", "git push --force"] {
+        for t in ["The server shutdown is at 18:00\n", "sudo ls"] {
             assert!(matches!(typed(t, false), Verdict::Review(_)), "{t}");
             assert!(matches!(typed(t, true), Verdict::Confirm(_)), "{t}: the model says that it sends");
         }
@@ -750,13 +771,29 @@ mod tests {
         for t in [
             "rm -fr build", "rm BOX-484.txt", "rm -f a b", "/bin/rm x", "\\rm x", "cd build && rm *", "sudo -u mira rm x", "ls | xargs rm",
             "find . -name '*.log' -delete", "find . -exec rm {} +", "git clean -fdx", "git -C build clean -d --force", "git reset --hard HEAD~1",
-            "FORCE=1 rm x", "for f in *; do rm $f; done", "unlink x", "shred -u x", "ls\nrm x", "sh -c 'rm x'",
+            "FORCE=1 rm x", "LID=/tmp/lid rm x", "for f in *; do rm $f; done", "unlink x", "shred -u x", "ls\nrm x", "sh -c 'rm x'",
         ] {
             assert!(matches!(check(&planned(Action::Type { text: t.into() }, false)), Verdict::Confirm(_)), "{t}");
         }
         for t in [
             "rm", "ls -la", "find . -name lid", "git status", "git clean -n", "git reset HEAD lid.txt", "npm run build", "Never use rm on this Mac",
             "The form is done, find it in BOX-484", "alarm -f", "Mira: rm means remove", "cargo clean",
+        ] {
+            assert_eq!(check(&planned(Action::Type { text: t.into() }, false)), Verdict::Allow, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_pushes_or_publishes_waits_for_a_yes() {
+        for t in [
+            "git push", "git push --force", "git push -f origin lid", "git -C build push", "cd build && git push origin stash", "sudo git push",
+            "npm publish", "pnpm publish --access public", "cargo publish", "gh pr merge 484 --squash", "gh pr create --fill", "GH_REPO=a/b gh pr create",
+        ] {
+            assert_eq!(check(&planned(Action::Type { text: t.into() }, false)), Verdict::Confirm(SHARES_CODE.into()), "{t}");
+        }
+        for t in [
+            "git pull", "git commit -m 'push the lid'", "git stash push", "git log origin/main", "npm run build", "cargo build", "gh pr view 484",
+            "gh pr list", "Never git push on Friday",
         ] {
             assert_eq!(check(&planned(Action::Type { text: t.into() }, false)), Verdict::Allow, "{t}");
         }
@@ -920,6 +957,20 @@ mod tests {
         for t in ["Send", "Post", "Delete conversation", "Buy now", "Place order", "Proceed to checkout", "Pay $12.99", "Move to Trash", "Unsubscribe", "Cancel subscription", "Submit application", "Repost", "Share now"] {
             assert!(risky_click(t), "{t}");
             assert!(matches!(click(t), Verdict::Confirm(_)), "{t}");
+        }
+    }
+
+    #[test]
+    fn an_order_a_booking_and_a_public_link_wait_for_an_ok() {
+        for t in [
+            "Confirm order", "Complete your order", "Complete booking", "Book now", "Reserve", "Subscribe", "Donate", "Discard draft",
+            "Anyone with the link", "Bestelling voltooien", "Boeking bevestigen", "Nu boeken", "Reserveren", "Abonneren", "Doneer nu",
+            "Concept weggooien", "Iedereen met de link",
+        ] {
+            assert!(matches!(click(t), Verdict::Confirm(_)) && risky_on("AXButton", t), "{t}");
+        }
+        for t in ["Order history", "My orders", "Bookings", "Bestellingen", "Boek", "Reserved", "Subscribed", "Draft", "Copy link"] {
+            assert_eq!(click(t), Verdict::Allow, "{t}");
         }
     }
 

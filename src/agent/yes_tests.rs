@@ -220,7 +220,7 @@ fn a_key_that_sends_or_deletes_waits_for_a_yes_where_no_box_can_be_read() {
     let address = safari(boxed("AXTextField", "Address and search bar", ""));
     assert!(![key("enter"), key("cmd+enter"), typed("puzzlebox-studio\n")].iter().any(|s| waits(&address, s)));
     let notes = on("Notes", "com.apple.Notes", None);
-    assert!(waits(&notes, &key("cmd+enter")) && ![key("enter"), key("cmd+backspace"), key("cmd+shift+d")].iter().any(|s| waits(&notes, s)));
+    assert!(waits(&notes, &key("cmd+enter")) && ![key("enter"), key("cmd+shift+d")].iter().any(|s| waits(&notes, s)));
     // By the bundle id: the names are the Dutch ones.
     assert!(waits(&on("Berichten", "com.apple.MobileSMS", boxed("AXTextField", "", "hi")), &key("enter")));
     assert!(waits(&on("Mail", "com.apple.mail", boxed("AXTextField", "Subject", "")), &key("cmd+shift+d")));
@@ -347,6 +347,39 @@ fn a_draft_is_not_posted_by_the_keyboard_without_a_yes() {
             assert!(said.starts_with("not run: ") && asked[0].waits && asked[0].description.contains(name), "{name}: {said} {asked:?}");
             assert_eq!(did(&a), ["Tab Click"], "{name}");
         }
+    }
+}
+
+#[test]
+fn a_delete_key_outside_a_text_box_waits_for_a_yes() {
+    let on = |focus| Screen { app: "Reminders", bundle: "com.apple.reminders", focus, ..Screen::default() };
+    for k in ["backspace", "delete", "cmd+backspace", "option+delete"] {
+        for focus in [None, boxed("AXOutline", "Inbox", ""), boxed("AXWebArea", "", "")] {
+            assert!(waits(&on(focus.clone()), &key(k)), "{k} on {focus:?}");
+        }
+        for role in ["AXTextArea", "AXTextField", "AXSearchField"] {
+            assert!(!waits(&on(boxed(role, "Notes", "BOX-484")), &key(k)), "{k} in {role}");
+        }
+    }
+}
+
+#[test]
+fn a_save_on_a_web_page_waits_for_a_yes_after_typing() {
+    // How many questions a click on that button gives after `text` was typed in the box.
+    let asks = |on: &Screen, name: &str, text: Option<&str>| {
+        let (mut a, tx) = agent(Screen { under: el("AXButton", name), ..on.clone() });
+        if let Some(t) = text {
+            a.execute_inner(&typed(t));
+        }
+        with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&click())).1.len()
+    };
+    let (jira, note) = (page(SHOP, "AXTextArea", "Text"), Screen { app: "Notes", bundle: "com.apple.Notes", page: None, ..page(SHOP, "AXTextArea", "") });
+    for name in ["Save", "Update", "Add", "Confirm", "OK", "Opslaan", "Bijwerken", "Toevoegen", "Bevestigen"] {
+        assert_eq!([asks(&jira, name, Some("BOX-484")), asks(&jira, name, None), asks(&note, name, Some("BOX-484"))], [1, 0, 0], "{name}");
+    }
+    // What was looked up is no draft.
+    for (role, name) in [("AXTextField", "Search mail"), ("AXSearchField", "")] {
+        assert_eq!(["Reply", "Save"].map(|b| asks(&page(SHOP, role, name), b, Some("invoice Mira"))), [0, 0], "{role} {name}");
     }
 }
 
@@ -491,13 +524,13 @@ fn a_drop_on_the_trash_waits_for_a_yes() {
 }
 
 #[test]
-fn a_command_that_deletes_asks_once_before_return_runs_it() {
+fn a_command_that_deletes_or_pushes_asks_once_before_return_runs_it() {
     let on = |line: &str| Screen { app: "Terminal", bundle: "com.apple.Terminal", focus: boxed("AXTextArea", "", line), ..Screen::default() };
-    for line in ["% rm -fr build", "% ls\n% git clean -fdx", "% find . -delete"] {
+    for line in ["% rm -fr build", "% ls\n% git clean -fdx", "% find . -delete", "mira@mini build % git push", "% gh pr merge 484"] {
         assert!(waits(&on(line), &key("enter")), "{line}");
     }
     assert!(!waits(&on("% cargo test"), &key("enter")));
-    for t in ["rm -fr build\n", "rm BOX-484.txt\n", "git clean -fdx\n"] {
+    for t in ["rm -fr build\n", "rm BOX-484.txt\n", "git clean -fdx\n", "git push --force\n", "npm publish\n"] {
         let (mut a, tx) = agent(on("% "));
         let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&typed(t)));
         assert!(said.starts_with("not run: ") && asked.len() == 1 && hands(&a).is_empty(), "{t}: {said}");

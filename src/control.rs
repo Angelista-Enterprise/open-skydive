@@ -312,7 +312,7 @@ impl Controller {
                 return Err(Ask { what: to.question(input), why: why.unwrap_or_default(), at, to }.into());
             }
         }
-        if types(input) {
+        if types(input) && !to.searches() {
             (self.know.typed, self.know.in_task) = (Some((Instant::now(), to.window, to.app)), true);
         }
         Ok(asks)
