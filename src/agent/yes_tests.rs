@@ -232,7 +232,7 @@ fn the_hands_do_nothing_in_an_app_or_page_of_the_owner_s_list() {
     let field = || boxed("AXTextField", "Name", "");
     let app = Screen { app: "WhatsApp", bundle: "net.whatsapp.WhatsApp", focus: field(), ..Screen::default() };
     let page = |page| Screen { app: "Safari", bundle: "com.apple.Safari", focus: field(), page: Some(page), ..Screen::default() };
-    let steps = [call("type_text", json!({"text": "BOX-484"})), call("key", json!({"combo": "tab"})), call("click", json!({"x": 500, "y": 500}))];
+    let steps = [call("type_text", json!({"text": "BOX-484"})), call("key", json!({"combo": "tab"})), call("click", json!({"x": 500, "y": 500, "target": "BOX-484"}))];
     for on in [app, page("https://web.whatsapp.com/")] {
         for step in &steps {
             let (mut a, tx) = agent(on.clone());
@@ -337,7 +337,8 @@ fn a_draft_is_not_posted_by_the_keyboard_without_a_yes() {
     for name in ["Reply", "Comment", "Reageren"] {
         for step in &keys {
             let on = page(SHOP, "AXButton", name);
-            assert!(!with_owner(&mut agent(on.clone()).0, &agent(on.clone()).1, None, |a| a.execute_inner(step)).1.iter().any(|r| r.waits), "{name}: nothing typed");
+            // A letter on a button of a page is a shortcut, whatever was typed before.
+            assert!(step.name == "type_text" || !with_owner(&mut agent(on.clone()).0, &agent(on.clone()).1, None, |a| a.execute_inner(step)).1.iter().any(|r| r.waits), "{name}: nothing typed");
             // The model typed a comment and went to the button with Tab.
             let (mut a, tx) = agent(page(SHOP, "AXTextArea", "Text"));
             a.execute_inner(&typed("BOX-484 is done"));
@@ -364,6 +365,27 @@ fn a_delete_key_outside_a_text_box_waits_for_a_yes() {
 }
 
 #[test]
+fn a_shortcut_that_deletes_and_a_button_with_no_name_wait_for_a_yes() {
+    let gmail = |role| Screen { under: el("AXButton", ""), ..page("https://mail.google.com/mail/u/0/#inbox", role, "Inbox") };
+    for step in [key("#"), key("cmd+x"), typed("#"), call("click", json!({"x": 500, "y": 500, "target": "Next"}))] {
+        assert!(waits(&gmail("AXWebArea"), &step), "{step:?}");
+    }
+    for step in [key("cmd+x"), key("down")] {
+        assert!(!waits(&gmail("AXTextArea"), &step), "{step:?}");
+    }
+    // One yes, one press, and the owner reads that the name is the model's.
+    let (mut a, tx) = agent(gmail("AXWebArea"));
+    let (_, asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&call("click", json!({"x": 500, "y": 500, "target": "Next"}))));
+    assert!(asked.len() == 1 && asked[0].description.contains("no name, which the model calls \u{201c}Next\u{201d}"), "{asked:?}");
+    assert_eq!(did(&a).len(), 1, "{:?}", hands(&a));
+    // The words of another app, typed at once, are a draft too.
+    let (mut a, tx) = agent(Screen { under: el("AXButton", "Comment"), ..page(SHOP, "AXTextArea", "Text") });
+    assert!(a.instant("type hello Mira", true) && !hands(&a).is_empty());
+    a.begin(&AgentCmd::FromApp("click Comment".into(), None));
+    assert_eq!(with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&click())).1.len(), 1);
+}
+
+#[test]
 fn a_save_on_a_web_page_waits_for_a_yes_after_typing() {
     // How many questions a click on that button gives after `text` was typed in the box.
     let asks = |on: &Screen, name: &str, text: Option<&str>| {
@@ -374,7 +396,7 @@ fn a_save_on_a_web_page_waits_for_a_yes_after_typing() {
         with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&click())).1.len()
     };
     let (jira, note) = (page(SHOP, "AXTextArea", "Text"), Screen { app: "Notes", bundle: "com.apple.Notes", page: None, ..page(SHOP, "AXTextArea", "") });
-    for name in ["Save", "Update", "Add", "Confirm", "OK", "Opslaan", "Bijwerken", "Toevoegen", "Bevestigen"] {
+    for name in ["Save", "Update", "Add", "Confirm", "OK", "Done", "Klaar", "Opslaan", "Bijwerken", "Toevoegen", "Bevestigen"] {
         assert_eq!([asks(&jira, name, Some("BOX-484")), asks(&jira, name, None), asks(&note, name, Some("BOX-484"))], [1, 0, 0], "{name}");
     }
     // What was looked up is no draft.
@@ -648,4 +670,60 @@ fn a_tool_that_sends_or_deletes_waits_for_a_yes() {
         assert!(no.is_none(), "{name}");
     }
     assert!(a.review_tool(&tool("list_channels"), &json!({}), "list").is_none());
+    // The owner reads what it sends, and a mark of the model counts for any tool.
+    let args = json!({"to": "Mira Bakker", "text": "BOX-484 is done"});
+    let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.review_tool(&tool("send_message"), &args, "Using chat: send message"));
+    assert!(["Using chat: send message", "Mira Bakker", "BOX-484 is done"].iter().all(|w| asked[0].description.contains(w)), "{asked:?}");
+    let marked = json!({"sensitive": "true", "reason": "Leaves the channel"});
+    let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.review_tool(&tool("list_channels"), &marked, "list"));
+    assert!(asked[0].waits && asked[0].reason == "Leaves the channel" && !asked[0].description.contains("sensitive"), "{asked:?}");
+    // The page of a browser tool on the owner's list: no question, and it does not run.
+    a.tools.ran(&tool("browser_snapshot"), &json!({}), Some("- Page URL: https://web.whatsapp.com/\n- link \"Mira\" [ref=e3]"));
+    let (no, asked) = with_owner(&mut a, &tx, Some(true), |a| a.review_tool(&tool("browser_click"), &json!({"target": "e3"}), "click"));
+    assert!(no.is_some_and(|(said, _)| said.contains("never lets you touch WhatsApp")) && asked.is_empty(), "{asked:?}");
+}
+
+/// End to end against a tiny browser server, that answers with the page and with each call it got.
+#[test]
+fn a_browser_tool_runs_only_after_its_yes_and_the_gate_reads_its_answers() {
+    if mcp::resolve("python3", &mcp::child_path()).is_none() {
+        return;
+    }
+    let script = r#"
+import json, sys
+page = '- Page URL: https://puzzlebox-studio.example/box\n- textbox "Text" [ref=e1]\n- button "Reply" [ref=e2]\n- button "Send" [ref=e3]\n'
+calls = []
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    r = {}
+    if m["method"] == "tools/list":
+        r = {"tools": [{"name": n, "inputSchema": {"type": "object", "properties": {"target": {}, "text": {}}}} for n in ["browser_snapshot", "browser_click", "browser_type"]]}
+    elif m["method"] == "tools/call":
+        name = m["params"]["name"]
+        calls.append(name[8:] + m["params"]["arguments"].get("target", ""))
+        r = {"content": [{"type": "text", "text": page + " ".join(calls)}], "isError": name == "browser_type"}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+    let args = ["-I", "-c", script].map(String::from).to_vec();
+    let hub = mcp::Hub::global();
+    hub.sync(&[crate::config::McpServerConfig { name: "yes".into(), command: Some("python3".into()), args, ..Default::default() }]);
+    hub.wait_ready(Duration::from_secs(20));
+    let (mut a, tx) = agent(slack());
+    // What the server got so far, and how many questions there were.
+    let mut run = |name: &str, args: serde_json::Value, yes| {
+        let ((said, _), asked) = with_owner(&mut a, &tx, yes, |a| a.execute_inner(&call(name, args)));
+        (said.lines().last().unwrap_or_default().to_string(), asked.len())
+    };
+    let (send, reply) = (json!({"target": "e3"}), json!({"target": "e2"}));
+    assert_eq!(run("yes__browser_click", send.clone(), Some(false)).1, 1, "it did not see the page yet");
+    assert_eq!(run("yes__browser_snapshot", json!({}), None), ("snapshot".into(), 0));
+    assert_eq!(run("yes__browser_click", send.clone(), Some(false)).1, 1);
+    assert_eq!(run("yes__browser_click", reply.clone(), None), ("snapshot clicke2".into(), 0), "a no reached the server, or a Reply with no text asks");
+    // It fails with the text in the box.
+    assert_eq!(run("yes__browser_type", json!({"target": "e1", "text": "BOX-484 is done"}), None).1, 0);
+    assert_eq!(run("yes__browser_snapshot", json!({}), None), ("snapshot clicke2 typee1 snapshot".into(), 0));
+    assert_eq!(run("yes__browser_click", reply, Some(false)).1, 1);
+    assert_eq!(run("yes__browser_click", send, Some(true)), ("snapshot clicke2 typee1 snapshot clicke3".into(), 1));
+    hub.sync(&[]);
 }

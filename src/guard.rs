@@ -115,10 +115,22 @@ const REVIEW_TEXT: &[(&str, &str)] = &[
 
 const DELETES_FILES: &str = "Permanently delete files";
 const SHARES_CODE: &str = "Push or publish it for others";
+const SENDS_DATA: &str = "Send data to another computer";
+const RUNS_CODE: &str = "Run code that can send or delete";
 /// What a shell command can begin with before the command it runs.
 const RUNS: &[&str] = &[
     "sudo", "doas", "env", "command", "builtin", "exec", "nohup", "time", "nice", "xargs", "eval", "sh", "bash", "zsh", "then", "do", "else",
+    "ssh", "npx", "bunx", "caffeinate", "timeout", "watch",
 ];
+/// Programs of which a word after the name says what they do (`docker rm`, `npm run deploy`), and those words.
+const PROGRAMS: &[&str] = &[
+    "docker", "podman", "kubectl", "helm", "terraform", "tofu", "aws", "gcloud", "gsutil", "az", "brew", "defaults", "npm", "pnpm", "yarn", "bun",
+    "cargo", "vercel", "netlify", "flyctl", "heroku", "wrangler", "supabase", "firebase",
+];
+const DELETE_ARGS: &[&str] = &["delete", "destroy", "rm", "rmi", "rb", "prune", "purge", "uninstall", "unpublish", "remove"];
+const SHARE_ARGS: &[&str] = &["push", "publish", "deploy", "release", "upload", "apply"];
+/// What `gh` does without a change that others see.
+const GH_READS: &[&str] = &["view", "list", "status", "diff", "checks", "checkout", "clone", "browse", "search", "watch", "--help", "--version"];
 /// Terminal apps: Return there runs the last line.
 const TERMINALS: &[&str] = &["terminal", "iterm", "iterm2", "ghostty", "warp", "kitty", "alacritty", "wezterm", "hyper", "tabby"];
 
@@ -128,31 +140,53 @@ fn shell_asks(text: &str, prompt: bool) -> Option<&'static str> {
     text.to_lowercase().split(|c| "\n\r;|&(){}`".contains(c)).find_map(|part| {
         // A command by its path, with a backslash or in quotes is the same command.
         let bare = |w| str::trim_matches(w, ['\\', '"', '\'']).rsplit('/').next().unwrap_or_default();
-        let w: Vec<&str> = part.split_whitespace().map(|w| if w.contains('=') { w } else { bare(w) }).collect();
+        let w: Vec<&str> = part.split_whitespace().map(|w| if w.contains(['=', ':']) { w } else { bare(w) }).collect();
         (0..if prompt { w.len() } else { 1 }).find_map(|i| command_asks(w.get(i..)?))
     })
 }
 
 fn command_asks(w: &[&str]) -> Option<&'static str> {
-    let rm = |w: &&str| matches!(*w, "rm" | "srm" | "unlink" | "shred");
+    let (first, rest) = w.split_first()?;
+    let rm = |w: &&str| matches!(*w, "rm" | "srm" | "unlink" | "shred" | "dropdb");
     let force = |w: &&str| *w == "--force" || w.starts_with('-') && !w.starts_with("--") && w.contains('f');
-    let shares = match w {
-        // “push” can be a word of a commit message, and a stash stays here.
-        ["git", rest @ ..] => rest.iter().take_while(|w| !matches!(**w, "commit" | "stash")).any(|w| *w == "push"),
-        ["npm" | "pnpm" | "yarn" | "bun" | "cargo", rest @ ..] => rest.contains(&"publish"),
-        ["gh", rest @ ..] => rest.iter().any(|w| matches!(*w, "create" | "merge" | "comment" | "review" | "close" | "delete")),
-        _ => false,
-    };
-    let deletes = match w {
-        [c, rest @ ..] if rm(c) => !rest.is_empty(),
-        [c, rest @ ..] if RUNS.contains(c) || c.contains('=') => {
-            return if rest.iter().any(rm) { Some(DELETES_FILES) } else { (0..rest.len()).find_map(|i| command_asks(&rest[i..])) };
+    let has = |list: &[&str]| rest.iter().any(|w| list.contains(w) || w.split_once(':').is_some_and(|(task, _)| list.contains(&task)));
+    let starts = |list: &[&str]| rest.iter().any(|w| list.iter().any(|l| w.starts_with(l)));
+    let asks = |yes: bool, why| yes.then_some(why);
+    match *first {
+        c if rm(&c) => asks(!rest.is_empty(), DELETES_FILES),
+        c if RUNS.contains(&c) || c.contains('=') => {
+            if rest.iter().any(rm) { Some(DELETES_FILES) } else { (0..rest.len()).find_map(|i| command_asks(&rest[i..])) }
         }
-        ["find", rest @ ..] => rest.contains(&"-delete") || rest.iter().any(rm),
-        ["git", rest @ ..] => rest.contains(&"clean") && rest.iter().any(force) || rest.contains(&"reset") && rest.contains(&"--hard"),
-        _ => w.windows(2).any(|p| rm(&p[0]) && p[1].starts_with('-')),
-    };
-    if deletes { Some(DELETES_FILES) } else { shares.then_some(SHARES_CODE) }
+        "find" => asks(has(&["-delete"]) || rest.iter().any(rm), DELETES_FILES),
+        "git" => {
+            // What comes after “commit” is its message.
+            let rest: Vec<&str> = rest.iter().copied().take_while(|w| *w != "commit").collect();
+            let has = |w: &str| rest.contains(&w);
+            let deletes = has("clean") && rest.iter().any(force)
+                || has("reset") && has("--hard")
+                || has("stash") && (has("drop") || has("clear"))
+                || has("branch") && has("-d")
+                || has("restore") && !has("--staged")
+                || has("checkout") && (has("--") || has("."))
+                || has("rm");
+            // A stash stays here.
+            asks(deletes, DELETES_FILES).or(asks(rest.iter().take_while(|w| **w != "stash").any(|w| *w == "push"), SHARES_CODE))
+        }
+        "gh" => asks(!rest.is_empty() && !has(GH_READS), SHARES_CODE),
+        // Both are words of a sentence too.
+        "make" | "just" => asks(rest.len() == 1 && has(SHARE_ARGS), SHARES_CODE),
+        "rsync" if starts(&["--delete"]) => Some(DELETES_FILES),
+        "scp" | "sftp" | "rsync" => asks(rest.iter().any(|w| w.contains(':')), SENDS_DATA),
+        "sendmail" | "mailx" | "mutt" => asks(!rest.is_empty(), SENDS_DATA),
+        "curl" | "wget" => {
+            let gives = has(&["post", "put", "patch", "delete", "-d"]) || starts(&["-xp", "-xd", "--data", "--json", "--form", "--upload", "--post"]);
+            asks(gives || rest.iter().any(|w| w.contains("=@")), SENDS_DATA)
+        }
+        "osascript" => asks(!rest.is_empty(), RUNS_CODE),
+        "python" | "python3" | "node" | "ruby" | "perl" | "php" | "deno" if has(&["-c", "-e", "-r", "--eval", "eval", "-"]) => Some(RUNS_CODE),
+        c if PROGRAMS.contains(&c) => asks(has(DELETE_ARGS), DELETES_FILES).or(asks(has(SHARE_ARGS), SHARES_CODE)),
+        _ => asks(w.windows(2).any(|p| rm(&p[0]) && p[1].starts_with('-')), DELETES_FILES),
+    }
 }
 
 /// Shortcuts that permanently delete or empty the trash: they always wait for a yes.
@@ -184,26 +218,31 @@ fn contains_bounded(hay: &str, pat: &str) -> bool {
 const RISKY_CLICK_WORDS: &[&str] = &[
     "send", "submit", "post", "publish", "tweet", "repost", "retweet", "delete", "erase", "trash", "permanently",
     "buy", "purchase", "pay", "payment", "checkout", "transfer", "unsubscribe", "uninstall", "join", "reserve", "subscribe", "donate",
+    "cut", "discard", "deploy", "approve", "call",
     "versturen", "verstuur", "verzenden", "verzend", "sturen", "stuur", "indienen", "inzenden", "inleveren", "plaatsen", "plaats",
     "posten", "publiceren", "publiceer", "delen", "deel", "verwijderen", "verwijder", "wissen", "wis", "prullenmand", "definitief",
     "kopen", "koop", "bestellen", "bestel", "betalen", "betaal", "betaling", "afrekenen", "overmaken", "overboeken",
     "overschrijven", "uitschrijven", "afmelden", "opzeggen", "deelnemen", "reserveren", "reserveer", "abonneren", "abonneer", "doneren",
-    "doneer",
+    "doneer", "knippen", "weggooien", "goedkeuren", "bellen",
 ];
 /// Two-word phrases with the same weight.
 const RISKY_CLICK_PHRASES: &[&str] = &[
     "place order", "place your order", "order now", "empty trash", "cancel subscription", "cancel membership",
     "cancel plan", "cancel account", "cancel order", "delete account", "close account", "check out",
     "share now", "confirm purchase", "confirm payment", "confirm order", "confirm your order", "complete order", "complete your order",
-    "confirm booking", "complete booking", "complete your booking", "book now", "discard draft", "anyone with the link",
+    "confirm booking", "complete booking", "complete your booking", "book now", "anyone with the link", "don t save", "move to bin", "empty bin",
+    "clear history", "merge pull request", "confirm merge", "squash and merge", "rebase and merge", "push origin", "start meeting", "start huddle",
+    "meet now", "accept invitation", "decline invitation",
     "bestelling bevestigen", "bestelling afronden", "bestelling annuleren", "abonnement annuleren", "abonnement stopzetten", "account sluiten",
-    "bestelling voltooien", "boeking bevestigen", "boeking afronden", "boeking voltooien", "boek nu", "nu boeken", "concept weggooien",
-    "iedereen met de link",
+    "bestelling voltooien", "boeking bevestigen", "boeking afronden", "boeking voltooien", "boek nu", "nu boeken",
+    "iedereen met de link", "niet bewaren", "niet opslaan", "vergadering starten", "nu vergaderen", "uitnodiging accepteren", "uitnodiging afwijzen",
 ];
 /// "Create" makes something other people see when the name says so ("Create event"); "Create document" does not.
 const CREATE_WORDS: &[&str] = &["create", "maken", "aanmaken", "maak"];
 /// The whole name of a button that posts what was typed on a web page (a comment in Jira), and only keeps it in an app.
-const SAVE_WORDS: &[&str] = &["save", "update", "add", "confirm", "ok", "opslaan", "bijwerken", "toevoegen", "bevestigen"];
+const SAVE_WORDS: &[&str] = &[
+    "save", "update", "add", "confirm", "ok", "done", "finish", "opslaan", "bijwerken", "toevoegen", "bevestigen", "klaar", "gereed", "voltooien",
+];
 const SHARED_THINGS: &[&str] = &[
     "event", "meeting", "call", "invite", "invitation", "appointment", "issue", "ticket", "epic", "story", "channel", "group",
     "team", "room", "community", "thread", "discussion", "poll", "request", "repository", "repo", "release", "evenement",
@@ -214,8 +253,8 @@ const SHARED_THINGS: &[&str] = &[
 /// box, "Share" a share sheet) but post what was typed once there is
 /// text: after the agent has typed, they need an OK like "Post".
 const SUBMIT_AFTER_TYPING: &[&str] = &[
-    "reply", "comment", "respond", "answer", "share", "reageren", "reageer", "reactie", "antwoorden", "antwoord", "beantwoorden",
-    "beantwoord",
+    "reply", "comment", "respond", "answer", "share", "invite", "reageren", "reageer", "reactie", "antwoorden", "antwoord", "beantwoorden",
+    "beantwoord", "uitnodigen",
 ];
 
 /// Labels of fields that only search, filter or go somewhere: Return there
@@ -364,6 +403,8 @@ pub fn only_fills(text: &str, focus: Option<(&str, &str, bool)>, app: Option<&st
     }
 }
 
+const NO_NAME: &str = "This button has no name that can be read, so it can be one that sends or deletes";
+
 /// One input as it goes out.
 #[derive(Debug, Clone, Copy)]
 pub enum Input<'a> {
@@ -436,6 +477,18 @@ impl Target {
         text.lines().any(|l| shell_asks(l, false).is_some() && rest(l).is_some_and(|prompt| shell_asks(prompt, true).is_none()))
     }
 
+    /// A button that says nothing of what it does.
+    fn nameless(&self) -> bool {
+        matches!(self.role.as_str(), "AXButton" | "AXMenuItem") && self.name.trim().is_empty()
+    }
+
+    /// Why letters wait that no text box takes. On a web page each is a shortcut (in Gmail `#` deletes the mail), but not
+    /// where a box can be that is not read as one, or in a list of options. A `#` waits there too, and in every app.
+    fn shortcut(&self, letters: &str) -> Option<String> {
+        let on_page = self.page && !matches!(self.role.as_str(), "" | "AXGroup" | "AXPopUpButton") && letters.contains(char::is_alphabetic);
+        (!text_entry(&self.role) && (on_page || letters.contains('#'))).then(|| "A letter is a shortcut here, and it can delete or send".into())
+    }
+
     /// Whether a press of it, named so, sends, posts, pays or deletes.
     fn sends_by(&self, name: &str) -> bool {
         can_press(&self.role, name) && (risky_click(name) || self.typed && submits_typed(name, || self.page))
@@ -451,15 +504,26 @@ impl Target {
     /// - Return or Space on a button presses it.
     /// - Return in a message box (or any text box in a chat app, also one that cannot be read) sends it. In a one-line
     ///   box of a web page it submits the form. In a dialog it presses the default button, in a terminal it runs the line.
-    /// - Delete or Backspace deletes what is selected, except in a text box.
+    /// - Delete, Backspace or Cmd+X takes away what is selected, except in a text box. A letter can be a shortcut there.
     /// - Cmd+Return or Ctrl+Return in any text box, or where no box can be read, sends it in most apps
     ///   (Gmail, LinkedIn, X, Slack's edit box), except search and address bars.
     fn key_sends(&self, combo: &str) -> Option<String> {
         let (held, key) = pressed(combo)?;
         let press = |n: &str| format!("Press \u{201c}{}\u{201d}", n.trim());
         if !matches!(key, Key::Return | Key::Space) {
-            let deletes = matches!(key, Key::Backspace | Key::Delete) && !text_entry(&self.role);
-            return app_key(combo, self.kind()).or(deletes.then(|| "Delete what is selected".into()));
+            let command = held.contains(&Key::Meta) || held.contains(&Key::Control);
+            let does = match key {
+                _ if text_entry(&self.role) => None,
+                Key::Backspace | Key::Delete => Some("Delete what is selected".into()),
+                Key::Unicode('x') if command => Some("Cut what is selected".into()),
+                Key::Unicode('3') if held == [Key::Shift] => self.shortcut("#"),
+                Key::Unicode(c) if !command && !held.contains(&Key::Alt) => self.shortcut(c.encode_utf8(&mut [0; 4])),
+                _ => None,
+            };
+            return app_key(combo, self.kind()).or(does);
+        }
+        if self.nameless() {
+            return Some(NO_NAME.into());
         }
         if self.sends_by(&self.name) {
             return Some(press(&self.name));
@@ -488,7 +552,7 @@ impl Target {
         let quoted = |s: &str| format!("\u{201c}{}\u{201d}", s.trim());
         let name = if self.name.trim().is_empty() { String::new() } else { quoted(&self.name) };
         let what = match input {
-            Input::Press(said) if name.is_empty() && !said.is_empty() => format!("Click {}", quoted(said)),
+            Input::Press(said) if name.is_empty() && !said.is_empty() => format!("Click something with no name, which the model calls {}", quoted(said)),
             Input::Press(_) => format!("Click {}", if name.is_empty() { "something that has no name" } else { &name }),
             Input::Drop => format!("Drop on {name}"),
             Input::Key(k) => format!("Press {k} on {}", if name.is_empty() { "what has the keyboard" } else { &name }),
@@ -512,7 +576,8 @@ pub fn shown(text: &str) -> String {
     let (all, start, end) = (400, 250, 120);
     let line: Vec<char> = crate::textmode::one_line(text.trim()).chars().collect();
     let part = |c: &[char]| c.iter().collect::<String>();
-    if line.len() <= all { part(&line) } else { format!("{} \u{2026} {}", part(&line[..start]), part(&line[line.len() - end..])) }
+    let hidden = line.len().saturating_sub(start + end);
+    if line.len() <= all { part(&line) } else { format!("{} [\u{2026} {hidden} more letters \u{2026}] {}", part(&line[..start]), part(&line[line.len() - end..])) }
 }
 
 /// The one rule for an input as it goes out: it goes (`Allow`), it waits for the owner (`Confirm`) or it never goes
@@ -529,16 +594,19 @@ pub fn last_look(input: Input, to: &Target, never: &[String], sends: bool) -> Ve
     let click = |n: &str| format!("Click \u{201c}{}\u{201d}", n.trim());
     let why = match input {
         Input::Press(said) if !sends => risky_on(&to.role, said).then(|| click(said)),
-        Input::Press(said) => [&to.name, said].into_iter().find(|n| to.sends_by(n)).map(click),
+        // Nothing can be read there, and the model does not say what it is.
+        Input::Press("") if to.role.is_empty() && to.name.is_empty() => Some(NO_NAME.into()),
+        Input::Press(said) => [&to.name, said].into_iter().find(|n| to.sends_by(n)).map(click).or(to.nameless().then(|| NO_NAME.into())),
         _ if !sends => None,
         Input::Drop => {
             let trash = words(&to.name).iter().any(|w| matches!(w.as_str(), "trash" | "bin" | "prullenmand"));
-            (trash || to.sends_by(&to.name)).then(|| format!("Drop it on \u{201c}{}\u{201d}", to.name.trim()))
+            let why = (trash || to.sends_by(&to.name)).then(|| format!("Drop it on \u{201c}{}\u{201d}", to.name.trim()));
+            why.or(to.nameless().then(|| NO_NAME.into()))
         }
         Input::Key(combo) => to.key_sends(combo),
         // Typed while a button has the keyboard, a space presses it.
-        Input::Text(t) if t.contains(' ') && !text_entry(&to.role) => to.key_sends("space"),
-        Input::Text(_) | Input::Over => None,
+        Input::Text(t) => Some("space").filter(|_| t.contains(' ') && !text_entry(&to.role)).and_then(|k| to.key_sends(k)).or_else(|| to.shortcut(t)),
+        Input::Over => None,
     };
     why.map_or(Verdict::Allow, Verdict::Confirm)
 }
@@ -605,7 +673,7 @@ const HARMLESS_CLICKS: &[&str] = &[
 ];
 /// Keys that open, select, copy, save or move: none sends, submits or deletes for good.
 const HARMLESS_KEYS: &[&str] = &[
-    "cmd+n", "cmd+t", "cmd+o", "cmd+s", "cmd+a", "cmd+c", "cmd+x", "cmd+v", "cmd+z", "cmd+f", "cmd+l", "tab", "shift+tab",
+    "cmd+n", "cmd+t", "cmd+o", "cmd+s", "cmd+a", "cmd+c", "cmd+v", "cmd+z", "cmd+f", "cmd+l", "tab", "shift+tab",
     "escape", "esc", "up", "down", "left", "right", "home", "end", "pageup", "pagedown",
 ];
 
@@ -772,12 +840,16 @@ mod tests {
             "rm -fr build", "rm BOX-484.txt", "rm -f a b", "/bin/rm x", "\\rm x", "cd build && rm *", "sudo -u mira rm x", "ls | xargs rm",
             "find . -name '*.log' -delete", "find . -exec rm {} +", "git clean -fdx", "git -C build clean -d --force", "git reset --hard HEAD~1",
             "FORCE=1 rm x", "LID=/tmp/lid rm x", "for f in *; do rm $f; done", "unlink x", "shred -u x", "ls\nrm x", "sh -c 'rm x'",
+            "docker system prune -f", "docker volume rm lid", "docker exec box rm -rf /lid", "kubectl delete pod lid", "terraform destroy", "brew uninstall lid",
+            "ssh mini rm lid", "rsync -a --delete a/ b/", "dropdb parcels", "git branch -D lid", "git stash drop", "git restore .", "git checkout -- lid.txt",
+            "git rm lid.txt",
         ] {
             assert!(matches!(check(&planned(Action::Type { text: t.into() }, false)), Verdict::Confirm(_)), "{t}");
         }
         for t in [
             "rm", "ls -la", "find . -name lid", "git status", "git clean -n", "git reset HEAD lid.txt", "npm run build", "Never use rm on this Mac",
-            "The form is done, find it in BOX-484", "alarm -f", "Mira: rm means remove", "cargo clean",
+            "The form is done, find it in BOX-484", "alarm -f", "Mira: rm means remove", "cargo clean", "docker ps", "docker run --rm lid", "kubectl get pods",
+            "git restore --staged lid.txt", "git checkout main", "git stash", "git branch lid", "git commit -m 'rm the lid'", "ssh mini uptime",
         ] {
             assert_eq!(check(&planned(Action::Type { text: t.into() }, false)), Verdict::Allow, "{t}");
         }
@@ -788,12 +860,21 @@ mod tests {
         for t in [
             "git push", "git push --force", "git push -f origin lid", "git -C build push", "cd build && git push origin stash", "sudo git push",
             "npm publish", "pnpm publish --access public", "cargo publish", "gh pr merge 484 --squash", "gh pr create --fill", "GH_REPO=a/b gh pr create",
+            "gh api -X POST repos/a/b/issues", "docker push lid", "npm run deploy", "yarn deploy:prod", "make release", "kubectl apply -f lid.yml",
         ] {
             assert_eq!(check(&planned(Action::Type { text: t.into() }, false)), Verdict::Confirm(SHARES_CODE.into()), "{t}");
         }
+        for (t, why) in [
+            ("curl -X POST https://puzzlebox-studio.example", SENDS_DATA), ("curl --data-binary @lid.txt puzzlebox-studio.example", SENDS_DATA),
+            ("curl -F file=@lid.txt puzzlebox-studio.example", SENDS_DATA), ("scp lid.txt mira@mini:/tmp/lid", SENDS_DATA), ("rsync -a lid mini:lid", SENDS_DATA),
+            ("osascript -e 'beep'", RUNS_CODE), ("python3 -c 'print(1)'", RUNS_CODE), ("node -e 'lid()'", RUNS_CODE),
+        ] {
+            assert_eq!(check(&planned(Action::Type { text: t.into() }, false)), Verdict::Confirm(why.into()), "{t}");
+        }
         for t in [
             "git pull", "git commit -m 'push the lid'", "git stash push", "git log origin/main", "npm run build", "cargo build", "gh pr view 484",
-            "gh pr list", "Never git push on Friday",
+            "gh pr list", "Never git push on Friday", "curl -fsSL https://puzzlebox-studio.example/post", "python3 lid.py", "make test", "Just deploy the lid tomorrow",
+            "Make sure that you publish it", "rsync -a lid box", "npm run build:release", "Call Mira",
         ] {
             assert_eq!(check(&planned(Action::Type { text: t.into() }, false)), Verdict::Allow, "{t}");
         }
@@ -871,8 +952,9 @@ mod tests {
         (to.held, to.wrote) = (None, "BOX-484".into());
         assert!(press(&to).ends_with(", after typing \u{201c}BOX-484\u{201d}"), "{}", press(&to));
         (to.name, to.wrote) = (String::new(), String::new());
-        assert_eq!(press(&to), "Click \u{201c}the blue button\u{201d} in Slack | Mira Bakker");
-        assert!(shown(&"lid ".repeat(200)).chars().count() < 400);
+        assert_eq!(press(&to), "Click something with no name, which the model calls \u{201c}the blue button\u{201d} in Slack | Mira Bakker");
+        let long = shown(&"lid ".repeat(200));
+        assert!(long.chars().count() < 420 && long.contains("429 more letters"), "{long}");
     }
 
     #[test]
@@ -965,13 +1047,46 @@ mod tests {
         for t in [
             "Confirm order", "Complete your order", "Complete booking", "Book now", "Reserve", "Subscribe", "Donate", "Discard draft",
             "Anyone with the link", "Bestelling voltooien", "Boeking bevestigen", "Nu boeken", "Reserveren", "Abonneren", "Doneer nu",
-            "Concept weggooien", "Iedereen met de link",
+            "Concept weggooien", "Iedereen met de link", "Don\u{2019}t Save", "Niet bewaren", "Discard changes", "Move to bin", "Cut", "Knippen", "Deploy",
+            "Approve", "Squash and merge", "Merge pull request", "Call", "Bellen", "Start meeting", "Accept invitation", "Uitnodiging afwijzen",
         ] {
             assert!(matches!(click(t), Verdict::Confirm(_)) && risky_on("AXButton", t), "{t}");
         }
-        for t in ["Order history", "My orders", "Bookings", "Bestellingen", "Boek", "Reserved", "Subscribed", "Draft", "Copy link"] {
+        for t in ["Order history", "My orders", "Bookings", "Bestellingen", "Boek", "Reserved", "Subscribed", "Draft", "Copy link", "Merge cells", "Calls", "Shortcuts", "Bin size"] {
             assert_eq!(click(t), Verdict::Allow, "{t}");
         }
+    }
+
+    #[test]
+    fn a_button_with_no_name_waits_for_an_ok() {
+        let press = |role: &str, name: &str, said: &str| last_look(Input::Press(said), &on(role, name, "Slack"), &[], true) != Verdict::Allow;
+        assert!(press("AXButton", "", "") && press("AXButton", " ", "Next") && press("AXMenuItem", "", "Next"));
+        assert!(press("", "", "") && !press("", "", "Next"), "nothing can be read there: what the model calls it counts");
+        for (role, name) in [("AXButton", "Next"), ("AXLink", ""), ("AXRow", ""), ("AXTextArea", ""), ("AXCloseButton", ""), ("AXPopUpButton", "")] {
+            assert!(!press(role, name, ""), "{role} {name}");
+        }
+        assert!(["enter", "space"].iter().all(|k| send_key(k, "AXButton", "", Some("Slack")).is_some()));
+        assert!(last_look(Input::Drop, &on("AXButton", "", "Slack"), &[], true) != Verdict::Allow);
+    }
+
+    #[test]
+    fn a_letter_that_no_box_takes_and_a_cut_wait_for_an_ok() {
+        let mail = |role: &str| Target { page: true, site: Some("mail.google.com".into()), ..on(role, "Inbox", "Safari") };
+        let goes = |to: &Target, input| last_look(input, to, &[], true) == Verdict::Allow;
+        for i in [Input::Key("#"), Input::Key("shift+3"), Input::Text("#"), Input::Text("BOX #484")] {
+            assert!(["AXWebArea", "AXRow", "AXGroup", ""].iter().all(|r| !goes(&mail(r), i)) && !goes(&on("AXTable", "", "Mimestream"), i), "{i:?}");
+            assert!(["AXTextArea", "AXTextField", "AXSearchField"].iter().all(|r| goes(&mail(r), i)), "{i:?}");
+        }
+        for i in [Input::Key("e"), Input::Key("shift+i"), Input::Text("lid")] {
+            assert!(!goes(&mail("AXWebArea"), i) && !goes(&mail("AXLink"), i), "{i:?}");
+            // Not read as a box, a list of options, an app.
+            assert!(goes(&mail("AXGroup"), i) && goes(&mail(""), i) && goes(&mail("AXPopUpButton"), i) && goes(&on("AXTable", "", "Finder"), i), "{i:?}");
+        }
+        assert!(["down", "1", "cmd+c", "cmd+f", "alt+e"].iter().all(|k| goes(&mail("AXWebArea"), Input::Key(k))) && goes(&mail("AXWebArea"), Input::Text("12*7=")));
+        for role in ["AXOutline", "AXGroup", ""] {
+            assert!(!goes(&on(role, "", "Calendar"), Input::Key("cmd+x")), "{role}");
+        }
+        assert!(goes(&on("AXTextArea", "", "Calendar"), Input::Key("cmd+x")) && !harmless_key("cmd+x"));
     }
 
     #[test]
@@ -996,7 +1111,7 @@ mod tests {
 
     #[test]
     fn reply_and_comment_post_only_what_was_typed() {
-        for t in ["Reply", "Comment", "Share", "Post reply"] {
+        for t in ["Reply", "Comment", "Share", "Post reply", "Invite", "Uitnodigen"] {
             assert!(submits_typed(t, || false) || risky_click(t), "{t}");
         }
         for t in ["Like", "Sign in", "View job", "Close", "Sharepoint"] {

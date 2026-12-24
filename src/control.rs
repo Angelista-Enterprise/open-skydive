@@ -565,6 +565,8 @@ impl Controller {
     /// into double-clicks). Still yields to a stop or takeover.
     pub fn click_at(&mut self, x: i32, y: i32, button: Button, count: u32) -> Result<()> {
         let (x, y) = self.clamp(x, y);
+        // Found by its colour: in a game nothing there has a name.
+        self.know.said = "the reflex target".into();
         let count = self.gate_click(x, y, count)?;
         let _busy = BusyGuard::new(&self.shared);
         self.shared.set_agent_pos(x, y);
@@ -732,7 +734,7 @@ impl Controller {
 }
 
 /// Whether `input` puts text in: letters, a letter key, or a paste.
-fn types(input: Input) -> bool {
+pub fn types(input: Input) -> bool {
     match input {
         Input::Text(t) => !t.is_empty(),
         Input::Key(combo) => pressed(combo).is_some_and(|(held, key)| {
@@ -1013,7 +1015,7 @@ pub(crate) mod tests {
         if ax::made_up::screen().is_none() {
             ax::made_up::show(ax::made_up::Screen::default());
         }
-        Controller { backend, shared: Shared::new(cfg), screen: std::cell::Cell::new(None), app_at, apps_with_keys, know: Known::default() }
+        Controller { backend, shared: Shared::new(cfg), screen: std::cell::Cell::new(None), app_at, apps_with_keys, know: Known { said: "BOX-484".into(), ..Known::default() } }
     }
 
     /// One in front of the made-up screen, with an agent's own settings.

@@ -656,7 +656,7 @@ impl Reporter {
             Status::Review(rv) => {
                 if self.review.as_ref().is_none_or(|(r, _)| *r != rv) {
                     let secs = shared.config.read().behavior.review_seconds;
-                    let wait = if hold_reviews() && secs > 0.0 {
+                    let wait = if rv.waits || hold_reviews() && secs > 0.0 {
                         "I'll wait for your answer.".to_string()
                     } else {
                         format!("I'll go ahead in {secs:.0} s unless you cancel.")

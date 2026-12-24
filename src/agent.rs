@@ -26,6 +26,7 @@ mod hands;
 mod live;
 mod probe;
 mod stream;
+mod tool_gate;
 #[cfg(all(test, target_os = "macos"))]
 mod yes_tests;
 #[cfg(target_os = "linux")]
@@ -233,6 +234,8 @@ pub struct Agent {
     loops: crate::answer::Loops,
     loop_stop: bool,
     kept: Kept,
+    /// What the tools of other programs told of the pages they work in.
+    tools: tool_gate::Seen,
     /// The last run ended with a question or a reply, not with `done`: the owner's next words belong to its task.
     asked: bool,
     /// The apps this task was in.
@@ -578,6 +581,7 @@ impl Agent {
             loops: Default::default(),
             loop_stop: false,
             kept: Default::default(),
+            tools: Default::default(),
             asked: false,
             been: Vec::new(),
         }
@@ -801,6 +805,7 @@ impl Agent {
         self.history.clear();
         self.past.clear();
         self.pending.clear();
+        self.tools = Default::default();
         self.force_hermes = false;
         let save = self.shared.config.read().privacy.save_transcripts;
         self.transcript = Transcript::new(save);
@@ -2061,15 +2066,16 @@ impl Agent {
         // The call can take a while (a page load, a download): run it aside
         // so Stop still works.
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let name = call.name.clone();
+        let (name, sent) = (call.name.clone(), args.clone());
         let spawned = std::thread::Builder::new().name("mcp-call".into()).spawn(move || {
-            let _ = tx.send(mcp::Hub::global().call(&name, &args));
+            let _ = tx.send(mcp::Hub::global().call(&name, &sent));
         });
         if let Err(e) = spawned {
             return Some((format!("error: {e}"), After::Continue));
         }
         let result = loop {
             if self.shared.stop_requested() {
+                self.tools.ran(&tool, &args, None);
                 return Some(("stopped by the user".into(), After::Interrupt));
             }
             match rx.recv_timeout(Duration::from_millis(50)) {
@@ -2087,6 +2093,7 @@ impl Agent {
         if self.shared.status() != Status::Thinking {
             self.shared.set_status(Status::Thinking);
         }
+        self.tools.ran(&tool, &args, result.as_deref().ok());
         Some(match result {
             Ok(text) => (text, After::Continue),
             Err(e) => {
@@ -2096,18 +2103,28 @@ impl Agent {
         })
     }
 
-    /// Waits for the owner's OK before another program's tool that sends, deletes or changes something. Some: it is not
-    /// run, with what the model is told.
+    /// The gate for another program's tool (`tool_gate`): it waits for the owner's OK before one that sends, deletes or
+    /// changes something. Some: it is not run, with what the model is told.
     fn review_tool(&mut self, tool: &mcp::McpTool, args: &serde_json::Value, desc: &str) -> Option<(String, After)> {
-        if !mcp_needs_review(tool, args) {
-            return None;
-        }
-        let reason = args
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{} can change or delete data", tool.name));
-        match self.review(desc, &reason, true) {
+        let plain = mcp_args(tool, args).unwrap_or_default();
+        let (verdict, what) = {
+            let b = &self.shared.config.read().behavior;
+            self.tools.judge(tool, &plain, &b.never_apps, b.confirm_sends)
+        };
+        let why = match verdict {
+            Verdict::Block(why) => {
+                self.shared.push_feed(FeedKind::Error, why.clone());
+                self.log("blocked", &format!("{desc}: {why}"));
+                return Some((why, After::Continue));
+            }
+            Verdict::Confirm(why) | Verdict::Review(why) => why,
+            Verdict::Allow if mcp_flagged(args) => format!("The model says that {} sends, changes or deletes something", tool.name),
+            Verdict::Allow => return None,
+        };
+        let reason = args.get("reason").and_then(|v| v.as_str()).map(str::to_string).unwrap_or(why);
+        // The owner reads what goes out, not only the tool's name.
+        let what = what.unwrap_or_else(|| format!("{desc}, with {}", guard::shown(&plain.to_string())));
+        match self.review(&what, &reason, true) {
             ReviewOutcome::Approved | ReviewOutcome::Passed => None,
             ReviewOutcome::Cancelled => {
                 self.note_cancelled(&reason);
@@ -3517,33 +3534,14 @@ fn extension_specs(active_skills: &[skills::Skill]) -> Vec<ToolSpec> {
     specs
 }
 
-/// Whether an MCP call waits for the user's OK: when the model marks it
-/// sensitive, or when the tool's name says that it sends or deletes. What the
-/// server declares (`destructiveHint`) does not count: some leave it out, and
-/// Playwright's says it of every click.
-fn mcp_needs_review(tool: &mcp::McpTool, args: &serde_json::Value) -> bool {
-    const RISKY: &[&str] = &[
-        "delete", "remove", "trash", "erase", "drop", "destroy", "purge", "wipe", "overwrite", "write", "send",
-        "post", "publish", "pay", "purchase", "buy", "order", "transfer", "share", "merge", "push", "deploy",
-    ];
-    let flagged = match args.get("sensitive") {
+/// Whether the model marked an MCP call as sensitive. What the server declares (`destructiveHint`) does not count: some
+/// leave it out, and Playwright's says it of every click.
+fn mcp_flagged(args: &serde_json::Value) -> bool {
+    match args.get("sensitive") {
         Some(serde_json::Value::Bool(b)) => *b,
         Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true"),
         _ => false,
-    };
-    // `sendMessage` as `send_Message`.
-    let mut name = String::new();
-    for c in tool.name.chars() {
-        if c.is_ascii_uppercase() && name.ends_with(|p: char| p.is_ascii_lowercase()) {
-            name.push('_');
-        }
-        name.push(c);
     }
-    let risky_name = name
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|w| RISKY.iter().any(|r| w == *r || (w.starts_with(r) && w.len() <= r.len() + 2)));
-    flagged || risky_name
 }
 
 /// The call's arguments without the review fields we added to the schema. Err: it is not run, with what the model is
@@ -3995,20 +3993,6 @@ mod extension_tests {
             description: String::new(),
             schema: json!({"type": "object", "properties": {"url": {"type": "string"}}}),
         }
-    }
-
-    #[test]
-    fn mcp_review_policy() {
-        // By name, whatever the server declares.
-        assert!(!mcp_needs_review(&tool("browser_click"), &json!({})));
-        assert!(!mcp_needs_review(&tool("browser_navigate"), &json!({"url": "x"})));
-        assert!(mcp_needs_review(&tool("delete_file"), &json!({})));
-        for name in ["send_message", "sendMessage", "DELETE_FILE", "calendar-deleteEvent"] {
-            assert!(mcp_needs_review(&tool(name), &json!({})), "{name}");
-        }
-        assert!(mcp_needs_review(&tool("browser_click"), &json!({"sensitive": true})));
-        assert!(mcp_needs_review(&tool("anything"), &json!({"sensitive": "true"})));
-        assert!(!mcp_needs_review(&tool("browser_select_dropdown"), &json!({})));
     }
 
     #[test]
