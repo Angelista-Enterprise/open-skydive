@@ -38,6 +38,7 @@ mod redact;
 mod reflex;
 mod sentinel;
 mod shared;
+mod signer;
 mod skills;
 mod speech;
 mod telegram;

@@ -59,22 +59,32 @@ pub fn start(shared: Arc<Shared>, agent: Sender<AgentCmd>) {
     let _ = std::thread::Builder::new().name("bridge".into()).spawn(move || {
         for conn in listener.incoming().flatten() {
             let (shared, agent) = (shared.clone(), agent.clone());
-            let _ = std::thread::Builder::new().name("bridge-conn".into()).spawn(move || {
-                let mut out = match conn.try_clone() {
-                    Ok(o) => o,
-                    Err(_) => return,
-                };
-                for line in BufReader::new(conn).lines().map_while(Result::ok) {
-                    let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-                    let answer = handle(&shared, &agent, &req);
-                    if writeln!(out, "{answer}").is_err() {
-                        break;
-                    }
-                }
-            });
+            let _ = std::thread::Builder::new().name("bridge-conn".into()).spawn(move || serve(conn, &shared, &agent, crate::signer::gnomon));
         }
     });
 }
+
+/// Answers one program until it goes. `gnomon` says whether it is Gnomon.
+#[cfg(unix)]
+fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<AgentCmd>, gnomon: fn(&std::os::unix::net::UnixStream) -> bool) {
+    let Ok(mut out) = conn.try_clone() else { return };
+    for line in BufReader::new(conn).lines().map_while(Result::ok) {
+        let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+        let answer = if req["op"] == "review" && !gnomon(&out) {
+            log::warn!("bridge: an answer to a question came from a program that is not Gnomon");
+            json!({"error": NOT_GNOMON})
+        } else {
+            handle(shared, agent, &req)
+        };
+        if writeln!(out, "{answer}").is_err() {
+            break;
+        }
+    }
+}
+
+/// Said to any other program that answers a question.
+#[cfg(unix)]
+const NOT_GNOMON: &str = "only the owner answers this, in Open Skydive or in Gnomon; the question still waits";
 
 #[cfg(not(unix))]
 pub fn start(_: Arc<Shared>, _: Sender<AgentCmd>) {}
@@ -562,6 +572,40 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nothing reached the agent");
         assert_eq!(answer("Click Pay", false)["ok"], true);
         assert!(request_for("skydive_review", &json!({})).is_none(), "no model can approve");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_gnomon_answers_a_question_for_the_owner() {
+        use std::os::unix::net::UnixStream;
+        let mut cfg = crate::config::Config::default();
+        cfg.behavior.allow_other_apps = true;
+        let shared = crate::shared::Shared::new(cfg);
+        shared.set_status(Status::Review(crate::shared::Review {
+            id: 7,
+            description: "Click Send".into(),
+            reason: "sends a message".into(),
+            started: std::time::Instant::now() - std::time::Duration::from_secs(2),
+            duration: std::time::Duration::ZERO,
+            waits: true,
+        }));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        // What each line gets, from a program that is Gnomon or not. The real check, on this test, says that it is not.
+        let says = |gnomon: fn(&UnixStream) -> bool, allow: bool| {
+            let (mut here, there) = UnixStream::pair().unwrap();
+            let review = json!({"op": "review", "what": "Click Send", "allow": allow});
+            write!(here, "{review}\n{}\n", json!({"op": "status"})).unwrap();
+            here.shutdown(std::net::Shutdown::Write).unwrap();
+            serve(there, &shared, &tx, gnomon);
+            BufReader::new(here).lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect::<Vec<Value>>()
+        };
+        for allow in [true, false] {
+            let r = says(crate::signer::gnomon, allow);
+            assert!(r[0] == json!({"error": NOT_GNOMON}) && r[1]["review"]["what"] == "Click Send", "{r:?}");
+            assert!(rx.try_recv().is_err(), "nothing reached the agent");
+        }
+        assert_eq!(says(|_| true, true)[0], json!({"ok": true}));
+        assert!(matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(7))));
     }
 
     #[test]
