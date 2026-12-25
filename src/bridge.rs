@@ -127,11 +127,12 @@ pub fn on_a_borrowed_connection() -> bool {
     false
 }
 
-/// Whether this is a connection to a program that listens at a path. A host gives `--mcp` a pipe or a pair of sockets,
-/// which have none.
+/// Whether this is either end of a connection to a program that listens at a path. A host gives `--mcp` a pipe or a pair
+/// of sockets, which have none.
 #[cfg(unix)]
 fn dialled(fd: std::os::fd::BorrowedFd) -> bool {
-    fd.try_clone_to_owned().is_ok_and(|fd| std::os::unix::net::UnixStream::from(fd).peer_addr().is_ok_and(|a| !a.is_unnamed()))
+    let Ok(s) = fd.try_clone_to_owned().map(std::os::unix::net::UnixStream::from) else { return false };
+    [s.peer_addr(), s.local_addr()].into_iter().flatten().any(|a| !a.is_unnamed())
 }
 
 /// A random word for one connection.
@@ -751,8 +752,9 @@ mod tests {
         use std::os::{fd::AsFd, unix::net::{UnixListener, UnixStream}};
         let path = std::env::temp_dir().join(format!("osd-dialled-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let _listener = UnixListener::bind(&path).unwrap();
-        assert!(dialled(UnixStream::connect(&path).unwrap().as_fd()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let there = UnixStream::connect(&path).unwrap();
+        assert!(dialled(there.as_fd()) && dialled(listener.accept().unwrap().0.as_fd()), "both ends");
         let (pair, _other) = UnixStream::pair().unwrap();
         assert!(!dialled(pair.as_fd()) && !dialled(std::fs::File::open("/dev/null").unwrap().as_fd()));
         std::fs::remove_file(&path).unwrap();

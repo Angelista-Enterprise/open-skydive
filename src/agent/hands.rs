@@ -5,6 +5,7 @@ use super::{Agent, After};
 use crate::answer::{self, Hands, Seen};
 use crate::ax;
 use crate::llm::ToolCall;
+use crate::textmode::Around;
 use std::time::{Duration, Instant};
 
 /// The longest wait for the screen to settle before an acting call is judged; the next turn's own settle then
@@ -24,7 +25,7 @@ impl Hands for Eyes<'_> {
         if let Some(t) = self.0.last_input_at {
             self.0.feed.wait_settled(t, ANSWER_SETTLE);
         }
-        Seen { list: self.0.read_list().0, around: crate::textmode::Around::read(ax::screen_key(None)) }
+        Seen { list: self.0.read_list().0, around: self.0.around() }
     }
 
     fn later(&mut self) -> Option<Seen> {
@@ -98,10 +99,27 @@ impl Agent {
         text
     }
 
+    /// The app in front when the model may not read its window ([`crate::guard::unseen`]).
+    pub(super) fn unseen(&self) -> Option<String> {
+        let window = ax::screen_key(None)?;
+        crate::guard::unseen(&window, &ax::reached(None), &self.shared.config.read().behavior.never_apps).map(Into::into)
+    }
+
+    /// What is around the list, with nothing of a window that the model may not read.
+    pub(super) fn around(&self) -> Around {
+        match self.unseen() {
+            Some(app) => Around { window: Some(format!("{app} | not shown")), ..Default::default() },
+            None => Around::read(ax::screen_key(None)),
+        }
+    }
+
     /// The controls text mode lists: the front window's, on the main display (a control off it, on another display
     /// or scrolled away, cannot be clicked: live, 2026-12-19, a click at y -112), the acting ones first; and whether
     /// the window's content is not readable as controls (a page whose tree was not built: said, not hidden).
     pub(super) fn read_list(&self) -> (Vec<ax::Element>, bool) {
+        if self.unseen().is_some() {
+            return Default::default();
+        }
         let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
         let (mut listed, unreadable) = ax::window_list();
         listed.retain(|e| ax::on_display(e, (w as f64, h as f64)));

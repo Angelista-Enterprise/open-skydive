@@ -639,6 +639,37 @@ pub fn last_look(input: Input, to: &Target, never: &[String], sends: bool) -> Ve
     why.map_or(Verdict::Allow, Verdict::Confirm)
 }
 
+/// Parts of the words a browser puts in the title of a private window (Sundial's list).
+const PRIVATE: [&str; 5] = ["privat", "priv\u{e9}", "privad", "\u{43f}\u{440}\u{438}\u{432}\u{430}\u{442}", "incognito"];
+
+pub fn private(title: &str) -> bool {
+    let title = title.to_lowercase();
+    PRIVATE.iter().any(|p| title.contains(p))
+}
+
+/// The title of every private window for the model.
+const PRIVATE_WINDOW: &str = "private window";
+
+/// “app | window title” as the model may read it. A browser says at the end of the title that a window is private: before
+/// that is the name of the page.
+pub fn window_named(app: &str, title: &str) -> String {
+    let plain = title.replace(" \u{2014} ", " - ");
+    let mut ends = plain.rsplit(" - ");
+    let says = ends.next().is_some_and(private) || ends.next().is_some_and(|e| e.to_lowercase().contains("inprivate"));
+    format!("{app} | {}", if says && crate::apps::is_browser(app) { PRIVATE_WINDOW } else { title })
+}
+
+/// Whether [`window_named`] gave this name to a private window.
+pub fn is_private(window: &str) -> bool {
+    window.split_once(" | ").is_some_and(|(_, title)| title == PRIVATE_WINDOW)
+}
+
+/// The app in front when its window is not for the model: a private one, or one the hands never touch (`never`).
+pub fn unseen<'a>(window: &'a str, to: &Target, never: &[String]) -> Option<&'a str> {
+    let app = window.split(" | ").next().unwrap_or(window);
+    (is_private(window) || listed(&to.place(), never).is_some()).then_some(app)
+}
+
 /// How [`Target::screen`] names a window.
 pub fn screen(app: &str, title: &str) -> String {
     let title = uncounted(title);

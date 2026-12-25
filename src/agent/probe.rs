@@ -9,7 +9,7 @@ use crate::ax::{self, Element};
 use crate::config::{BehaviorConfig, CoordinateSpace, Unattended};
 use crate::control::Controller;
 use crate::llm::ToolCall;
-use crate::textmode::{self, Around};
+use crate::textmode;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -47,8 +47,8 @@ impl Agent {
     fn probe_view(&mut self) -> Value {
         let reflex = self.reflexes.look(self.cfg().behavior.reflexes);
         let (listed, unreadable) = self.read_list();
-        let window = ax::screen_key(None);
-        let around = Around::read(window.clone());
+        let around = self.around();
+        let window = around.window.clone();
         self.seen = Some(Seen { list: listed.clone(), around: around.clone() });
         let reply = look_reply(window.as_deref(), crate::apps::front().as_deref(), &listed, unreadable, &reflex);
         self.listed = listed;
@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn a_click_that_changed_nothing_is_said_and_one_that_did_names_it() {
         let old = vec![el("AXButton", "Count: 0", 0.0), el("AXButton", "Save", 50.0)];
-        let same = Around::default();
+        let same = textmode::Around::default();
         let none = textmode::changes(&old, &old, &same, &same, clicked(&[call("click", json!({"id": 1}))], &[], &old), false);
         assert_eq!(none.as_deref(), Some("Nothing on screen changed since your last action."));
         let new = vec![el("AXButton", "Count: 1", 0.0), el("AXButton", "Save", 50.0)];

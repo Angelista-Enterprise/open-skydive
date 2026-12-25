@@ -48,6 +48,11 @@ pub fn nothing_listed(window: Option<&str>) -> String {
     }
 }
 
+/// Said in place of the list when the window in front is not for the model (`guard::unseen`).
+pub fn not_shown(app: &str) -> String {
+    format!("The screen now: a window of {app} is in front that is only for the user, so you cannot see it. Do not click or type in it. Go to the window of the task with open_app or open_url. If the task is in that window, call done and say that it is theirs to do.")
+}
+
 /// Said after the list when the window's content cannot be read as controls (`ax::unreadable`): one fixed line, so a
 /// kept model session changes as little as it can, and a small model does not take the app's frame for the screen.
 pub const UNREADABLE: &str = "The content of this window is not readable as controls: the list shows only the app around it.";

@@ -1,6 +1,7 @@
 //! Docklane, the owner's dock app, lists the open windows of every desktop and can bring exactly one to the front.
 //! Optional: with no good answer from its socket the model is told nothing and an app opens as it does without it.
 
+use crate::guard::private;
 use crate::llm::Part;
 use crate::{apps, ax, bridge, place};
 use anyhow::Result;
@@ -20,8 +21,6 @@ const PLAIN: [&str; 24] = [
     "with", "not", "and", "from", "put", "send", "write", "type", "draft", "chat", "message", "page", "window", "please", "met", "van", "het",
     "een", "niet", "naar", "voor", "zet", "deze", "bericht",
 ];
-/// Parts of the words a browser puts in the title of a private window (Sundial's list).
-const PRIVATE: [&str; 5] = ["privat", "priv\u{e9}", "privad", "\u{43f}\u{440}\u{438}\u{432}\u{430}\u{442}", "incognito"];
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct Window {
@@ -69,7 +68,6 @@ impl Link {
     /// Whether the model may get this window. Docklane's title of a private browser window is the page's name only, so
     /// a browser window counts as private until its title for a screen reader says otherwise.
     fn public(&self, w: &Window) -> bool {
-        let private = |t: &str| PRIVATE.iter().any(|p| t.to_lowercase().contains(p));
         !private(&w.title) && (!apps::is_browser(&w.app) || (self.title)(w).is_some_and(|t| !private(&t)))
     }
 

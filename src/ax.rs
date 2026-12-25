@@ -1385,6 +1385,10 @@ mod mac {
 
     /// The list and whether it is unreadable, and whether the window has no content region (yet).
     fn read_window() -> ((Vec<Element>, bool), bool) {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return ((s.under.into_iter().collect(), false), false);
+        }
         let win = front_window();
         let areas = win.as_ref().map(content_areas).unwrap_or_default();
         let mut menus = Vec::new();
@@ -1442,8 +1446,11 @@ mod mac {
     }
 
     /// The element with keyboard focus: itself, its text, and whether it
-    /// is a password field.
+    /// is a password field. None in a private window: what it says goes to the model.
     pub fn focused() -> Option<(Element, Option<String>, bool)> {
+        if screen_key(None).is_some_and(|w| crate::guard::is_private(&w)) {
+            return None;
+        }
         #[cfg(test)]
         if let Some(s) = super::made_up::screen() {
             return s.focus;
@@ -1995,19 +2002,19 @@ mod mac {
     pub fn screen_key(at: Option<(f64, f64)>) -> Option<String> {
         #[cfg(test)]
         if let Some(s) = super::made_up::screen() {
-            return Some(format!("{} | {}", s.app, s.title));
+            return Some(crate::guard::window_named(s.app, &s.title));
         }
         if let Some(w) = at.and_then(|p| window_at(Some(p))) {
             let app = attr(w.0, "AXParent");
             let name = app.and_then(|a| attr_string(a.0, "AXTitle")).unwrap_or_default();
             let title = attr_string(w.0, "AXTitle").unwrap_or_default();
-            return Some(format!("{name} | {title}"));
+            return Some(crate::guard::window_named(&name, &title));
         }
         let app = focused_app()?;
         let name = attr_string(app.0, "AXTitle").unwrap_or_default();
         let win = attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"));
         let title = win.and_then(|w| attr_string(w.0, "AXTitle")).unwrap_or_default();
-        Some(format!("{name} | {title}"))
+        Some(crate::guard::window_named(&name, &title))
     }
 
     /// The number macOS gives a window, the one Docklane knows it by.

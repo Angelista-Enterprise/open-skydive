@@ -628,6 +628,32 @@ fn what_the_owner_said_yes_to_goes_out_once() {
 }
 
 #[test]
+fn a_private_window_and_an_app_that_is_never_touched_are_not_read() {
+    let chrome = |title: &str| Screen {
+        app: "Google Chrome",
+        bundle: "com.google.Chrome",
+        title: title.into(),
+        under: el("AXStaticText", "The secret word is marzipan"),
+        focus: boxed("AXTextField", "Search", "marzipan"),
+        ..page("file:///tmp/box.html", "", "")
+    };
+    let sees = |on: Screen| {
+        let (a, _tx) = agent(on);
+        format!("{:?} {:?} {:?}", a.unseen(), a.read_list(), a.around())
+    };
+    let whatsapp = Screen { app: "WhatsApp", bundle: "net.whatsapp.WhatsApp", ..chrome("Marzipan with Mira") };
+    let web = Screen { page: Some("https://web.whatsapp.com/"), ..chrome("Marzipan with Mira - Google Chrome") };
+    for on in [chrome("Marzipan - Google Chrome (Incognito)"), whatsapp, web] {
+        let said = sees(on.clone());
+        assert!(said.starts_with("Some") && !said.to_lowercase().contains("marzipan"), "{said}");
+    }
+    let said = sees(chrome("Private lessons - Google Chrome - Mira"));
+    assert!(said.starts_with("None") && said.contains("marzipan") && said.contains("Private lessons"), "{said}");
+    show(chrome("Marzipan - Google Chrome (Incognito)"));
+    assert!(ax::focused().is_none(), "what typing did there is not said either");
+}
+
+#[test]
 fn a_drop_on_the_trash_waits_for_a_yes() {
     let on = |name: &str| Screen { app: "Dock", bundle: "com.apple.dock", under: el("AXDockItem", name), ..Screen::default() };
     let step = call("drag", json!({"x1": 100, "y1": 100, "x2": 500, "y2": 500}));

@@ -1173,7 +1173,13 @@ impl Agent {
             self.note_window();
             parts.extend(self.reflexes.look(cfg.behavior.reflexes).into_iter().map(Part::Text));
             self.seen = None;
-            if let Some((mut listed, unreadable)) = self.text_turn(cfg) {
+            if let Some(app) = self.unseen() {
+                self.want_look = false;
+                self.listed.clear();
+                self.listed_in = None;
+                self.around = self.around();
+                parts.push(Part::Text(crate::textmode::not_shown(&app)));
+            } else if let Some((mut listed, unreadable)) = self.text_turn(cfg) {
                 // Text mode, before the eyes too: a text-only small model reads the list. It goes with the newest
                 // message only, like frames.
                 // Mid-task: what the last action changed, said outright (the list alone was not read closely).
@@ -1200,8 +1206,8 @@ impl Agent {
                     .rev()
                     .take_while(|m| !matches!(m, Message::User(_)))
                     .any(|m| matches!(m, Message::ToolResult { text, .. } if crate::answer::answered(text)));
-                let window = ax::screen_key(None);
-                let around = crate::textmode::Around::read(window.clone());
+                let around = self.around();
+                let window = around.window.clone();
                 self.seen = Some(crate::answer::Seen { list: listed.clone(), around: around.clone() });
                 // Live: the list part first, so the change line leaves out what its changed lines already say.
                 let mut shown = Vec::new();
