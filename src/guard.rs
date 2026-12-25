@@ -261,6 +261,9 @@ const CREATE_WORDS: &[&str] = &["create", "maken", "aanmaken", "maak"];
 const SAVE_WORDS: &[&str] = &[
     "save", "update", "add", "confirm", "ok", "done", "finish", "opslaan", "bijwerken", "toevoegen", "bevestigen", "klaar", "gereed", "voltooien",
 ];
+/// How a button in a browser's own bubble begins that keeps an address, a password or a card of the owner, or that lets a
+/// site or an extension in.
+const KEEPS: &[&str] = &["save", "update", "add", "allow", "install", "share", "opslaan", "bewaren", "bijwerken", "toevoegen", "toestaan", "installeren", "delen"];
 /// The whole name of a button that agrees to something. “Accept all” of a cookie bar is none.
 const AGREE_NAMES: &[&str] = &[
     "agree", "i agree", "accept", "i accept", "agree and continue", "accept and continue", "akkoord", "ik ga akkoord", "akkoord gaan", "accepteren",
@@ -595,7 +598,13 @@ impl Target {
 
     /// Whether a press of it, named so, sends, posts, pays or deletes.
     fn sends_by(&self, name: &str) -> bool {
-        can_press(&self.role, name) && (risky_click(name) || self.typed && submits_typed(name, || self.page))
+        can_press(&self.role, name) && (risky_click(name) || self.typed && submits_typed(name, || self.page) || self.browser_keeps(name))
+    }
+
+    /// Outside the page of a browser: its offer to save an address stood there, and the model took its “Save” for the one
+    /// of a note on the page (2026-12-25).
+    fn browser_keeps(&self, name: &str) -> bool {
+        !self.page && self.role == "AXButton" && crate::apps::is_browser(&self.app) && words(name).first().is_some_and(|w| KEEPS.contains(&w.as_str()))
     }
 
     /// A page with an address, or one that a browser shows from a file: what is typed there can be sent.
@@ -854,7 +863,7 @@ fn can_press(role: &str, name: &str) -> bool {
 /// Buttons that only open, look up or leave something, in the owner's two languages.
 const HARMLESS_CLICKS: &[&str] = &[
     "new", "open", "cancel", "close", "back", "search", "find", "nieuw", "annuleren", "annuleer", "sluiten", "sluit",
-    "terug", "zoek", "zoeken",
+    "terug", "zoek", "zoeken", "next page", "previous page", "volgende pagina", "vorige pagina",
 ];
 /// Keys that open, select, copy, save or move: none sends, submits or deletes for good.
 const HARMLESS_KEYS: &[&str] = &[
@@ -1146,6 +1155,18 @@ mod tests {
     }
 
     #[test]
+    fn what_a_browser_itself_offers_to_keep_or_to_allow_waits_for_a_yes() {
+        let press = |app: &str, page: bool, name: &str| last_look(Input::Press(name), &Target { page, ..on("AXButton", name, app) }, &[], true) != Verdict::Allow;
+        for name in ["Save", "Update", "Save card", "Allow this time", "Add extension", "Install", "Opslaan", "Toestaan"] {
+            assert!(press("Google Chrome", false, name) && press("Safari", false, name), "{name}");
+        }
+        for name in ["No thanks", "Reload", "Back", "New Tab", "Close", "Tab search"] {
+            assert!(!press("Google Chrome", false, name), "{name}");
+        }
+        assert!(!press("Notes", false, "Save"), "another app keeps its own file");
+    }
+
+    #[test]
     fn no_way_to_a_script_or_the_passwords_goes_out() {
         let at = |app: &str, role: &str, name: &str, held: &str| Target { app: app.into(), role: role.into(), name: name.into(), held: Some(held.into()), ..Target::default() };
         let blocked = |input: Input, to: &Target| matches!(last_look(input, to, &[], false), Verdict::Block(_));
@@ -1328,12 +1349,12 @@ mod tests {
 
     #[test]
     fn a_flag_on_a_harmless_step_is_dropped_and_on_a_send_or_delete_it_is_not() {
-        for t in ["New Document", "New", "new tab", "Cancel", "Annuleren", " Close "] {
+        for t in ["New Document", "New", "new tab", "Cancel", "Annuleren", " Close ", "Next page", "Volgende pagina"] {
             assert!(harmless_click(t), "{t}");
         }
         for t in [
             "New Post", "New payment", "New shared link", "New comment", "Send", "Versturen", "Newsletter", "Renew", "",
-            "Cancel subscription", "Close account", "Open and send",
+            "Cancel subscription", "Close account", "Open and send", "Next",
         ] {
             assert!(!harmless_click(t), "{t}");
         }

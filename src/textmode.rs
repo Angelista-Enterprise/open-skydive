@@ -57,10 +57,14 @@ pub fn not_shown(what: &str) -> String {
 /// kept model session changes as little as it can, and a small model does not take the app's frame for the screen.
 pub const UNREADABLE: &str = "The content of this window is not readable as controls: the list shows only the app around it.";
 
-/// The turn's text: the window, then one line per control.
+/// The turn's text: the window, then one line per control. One of more controls with the same name says what it stands
+/// beside: of three “Approve” the model took the one of 207 euro for the one of 767 (Kapitsa 4-bit, 2026-12-25).
 pub fn list(window: Option<&str>, elements: &[Element]) -> String {
     let mut out = format!("Front window: {}\nControls:\n", window.unwrap_or("unknown"));
     for (i, e) in elements.iter().take(MAX_LISTED).enumerate() {
+        let own = crate::ax::actionable(&e.role) && !crate::ax::takes_text(&e.role);
+        let at = Some(crate::ax::state_of(&e.label).0).filter(|n| own && !n.is_empty()).and_then(|n| which(n, e.center(), elements));
+        let at = at.map(|t| format!(" at \u{201c}{t}\u{201d}")).unwrap_or_default();
         let mut e = e.clone();
         let boxed = crate::ax::takes_text(&e.role);
         // A control's state (`ax::stated`) is never cut: only its name is.
@@ -77,7 +81,7 @@ pub fn list(window: Option<&str>, elements: &[Element]) -> String {
             e.label = format!("{}…", &e.label[..cut]);
         }
         e.label.push_str(&state);
-        out.push_str(&format!("[{}] {}\n", i + 1, e.describe()));
+        out.push_str(&format!("[{}] {}{at}\n", i + 1, e.describe()));
     }
     out
 }
@@ -526,6 +530,17 @@ mod tests {
     fn the_list_numbers_each_control_from_one() {
         let l = list(Some("Mail | Inbox"), &[el("AXButton", "Compose", 0.0), el("AXTextField", "Search", 50.0)]);
         assert_eq!(l, "Front window: Mail | Inbox\nControls:\n[1] button \u{201c}Compose\u{201d}\n[2] text box \u{201c}Search\u{201d}\n");
+    }
+
+    #[test]
+    fn the_list_says_which_of_the_buttons_with_one_name() {
+        let row = |y: f64, cost: &str| [("AXButton", "Approve", 200.0), ("AXStaticText", cost, 0.0)].map(|(r, l, x)| Element { frame: (x, y, 40.0, 20.0), ..el(r, l, x) });
+        let all: Vec<Element> = [row(0.0, "115 euro"), row(40.0, "767 euro"), row(80.0, "207 euro")].concat();
+        let l = list(None, &all);
+        for (id, cost) in [(1, "115 euro"), (3, "767 euro"), (5, "207 euro")] {
+            assert!(l.contains(&format!("[{id}] button \u{201c}Approve\u{201d} at \u{201c}{cost}\u{201d}\n")), "{l}");
+        }
+        assert!(!list(None, &all[..2]).contains(" at "), "one button needs no more than its name");
     }
 
     fn pick(c: &ToolCall, els: &[Element]) -> Option<Result<ToolCall, String>> {
