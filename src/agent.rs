@@ -2877,7 +2877,12 @@ impl Agent {
                 }
                 ok(&match crate::apps::wait_front(name, Duration::from_millis(1500)) {
                     Some(f) if crate::apps::same_app(&f, name) && *other => format!("ok; {f} is in front, but maybe not that window: look at its title"),
-                    Some(f) if crate::apps::same_app(&f, name) => format!("ok; {f} is in front"),
+                    Some(f) if crate::apps::same_app(&f, name) => {
+                        let window = ax::screen_key(None).unwrap_or_default();
+                        let title = window.split_once(" | ").map_or("", |(_, t)| t);
+                        let other = crate::docklane::not_open(&self.repeats.said, &f, title).filter(|_| !title.is_empty());
+                        format!("ok; {f} is in front{}", other.map(|no| format!(". Its window is \u{201c}{title}\u{201d}. {no}")).unwrap_or_default())
+                    }
                     Some(f) => format!("ok; {name} is starting ({f} is still in front). Don't open it again; wait for it."),
                     None => "ok".to_string(),
                 })
