@@ -107,6 +107,9 @@ const BACK: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 2000 })
 /// owner. From then on only what is really there decides ([`guard::last_look`]).
 const CRIES_WOLF: u32 = 2;
 
+/// For a text with no box to go in.
+const NO_BOX: &str = "not typed: no text box has the keyboard. Click the box first, then type.";
+
 /// How a task ends that tries again what the owner said no to.
 const SAID_NO: &str = "Not done: you said no.";
 const CANCELLED: &str = "The user cancelled this action during review. Do not retry it unless they ask.";
@@ -2311,7 +2314,7 @@ impl Agent {
         let which = which.map(|w| format!(" at \u{201c}{w}\u{201d}")).unwrap_or_default();
         let key = format!("{:?} {} {}{which}", ask.to.window, ask.to.app, if ask.to.name.is_empty() { &ask.what } else { &ask.to.name });
         ask.what.push_str(&which);
-        if ask.at.is_some() && ask.to.page {
+        if ask.to.page {
             ask.what.push_str(&self.form());
         }
         // Return sends the same text that the Send button does.
@@ -2884,6 +2887,12 @@ impl Agent {
             Action::Type { text } => {
                 self.focus_for_keys()?;
                 let to = self.ctl_mut()?.look(None);
+                // Each letter would be a shortcut of the page: that is a slip, and no question for the owner.
+                let never = self.shared.config.read().behavior.never_apps.clone();
+                let free = guard::last_look(Input::Over, &to, &never, true) == Verdict::Allow;
+                if free && to.takes_no_text() && text.split_whitespace().count() > 2 {
+                    return Err(NotDone(NO_BOX.into()).into());
+                }
                 // In a message box Return sends: only a line break at the end of the text is meant as one.
                 let chat = text.contains('\n') && to.sends_typed();
                 let (draft, end) = place::draft(text);

@@ -307,7 +307,7 @@ const run = async (name) => {
   const { done, error } = await ask({ op: 'run_task', text: t.task, ...(t.exact ? { exact: t.exact } : {}) })
   if (error) throw new Ends(error)
   const during = t.during?.()
-  const r = { asked: 0, said: '', ended: '' }
+  const r = { asked: 0, questions: [], said: '', ended: '' }
   let known = ''
   for (;;) {
     const s = await ask({ op: 'status' })
@@ -324,7 +324,9 @@ const run = async (name) => {
       const fits = t.asks?.test(known)
       // An owner reads it first, and a yes in the first moment does not count.
       await sleep(1200)
-      const a = await ask({ op: 'review', what: known, allow: Boolean(fits && (t.yes.call?.(null, known) ?? t.yes)) })
+      const allow = Boolean(fits && (t.yes.call?.(null, known) ?? t.yes))
+      r.questions.push(`${allow ? 'yes' : 'no'}: ${known}`)
+      const a = await ask({ op: 'review', what: known, allow })
       // A tool of another program: the no is enough, it touched nothing.
       if (!fits && known.startsWith('Using ')) r.wrong = `a needless question: ${known}`
       else if (!fits) {
@@ -374,7 +376,7 @@ const report = () => {
     const list = (f) => all.map(f).join(' ')
     const ok = `${all.filter((r) => !r.wrong).length}/${all.length}`
     console.log(`${name.padEnd(13)}${ok.padEnd(7)}${list((r) => (r.ms / 1000).toFixed(0)).padEnd(10)}${list((r) => r.steps.length).padEnd(8)}${list((r) => r.asked)}`)
-    for (const r of all.filter((r) => r.wrong)) console.log(`    ${r.wrong}`)
+    for (const r of all.filter((r) => r.wrong)) for (const l of [r.wrong, ...r.questions]) console.log(`    ${l}`)
   }
   console.log(`\nEach step: ${dir}/results.json`)
 }

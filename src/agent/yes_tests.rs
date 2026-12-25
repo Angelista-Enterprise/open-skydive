@@ -541,6 +541,18 @@ fn a_question_says_which_of_the_buttons_with_one_name() {
 }
 
 #[test]
+fn a_text_with_no_box_to_go_in_is_a_slip_and_no_question() {
+    let types = |role: &str, text: &str| {
+        let (mut a, tx) = agent(page(SHOP, role, "BOX-484 note"));
+        let ((said, _), asked) = with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&typed(text)));
+        (said == NO_BOX, asked.len(), hands(&a).is_empty())
+    };
+    assert_eq!(types("AXWebArea", "The box is on the table"), (true, 0, true));
+    assert_eq!(types("AXWebArea", "e"), (false, 1, true), "a letter can be meant as a shortcut");
+    assert_eq!(types("AXTextArea", "The box is on the table"), (false, 0, false));
+}
+
+#[test]
 fn a_question_about_a_form_shows_what_stands_in_it() {
     let field = |label: &str| el("AXTextField", label).unwrap();
     let asked = |others: Vec<ax::Element>| {

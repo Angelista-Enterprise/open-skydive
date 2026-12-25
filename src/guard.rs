@@ -504,8 +504,13 @@ impl Target {
     /// Why letters wait that no text box takes. On a web page each is a shortcut (in Gmail `#` deletes the mail), but not
     /// where a box can be that is not read as one, or in a list of options. A `#` waits there too, and in every app.
     fn shortcut(&self, letters: &str) -> Option<String> {
-        let on_page = self.page && !matches!(self.role.as_str(), "" | "AXGroup" | "AXPopUpButton") && letters.contains(char::is_alphabetic);
+        let on_page = self.takes_no_text() && letters.contains(char::is_alphabetic);
         (!text_entry(&self.role) && (on_page || letters.contains('#'))).then(|| "A letter is a shortcut here, and it can delete or send".into())
+    }
+
+    /// A place on a web page that is no text box, nor one that can be a box which does not read as one.
+    pub fn takes_no_text(&self) -> bool {
+        self.page && !text_entry(&self.role) && !matches!(self.role.as_str(), "" | "AXGroup" | "AXPopUpButton")
     }
 
     /// Whether a press of it, named so, sends, posts, pays or deletes.
