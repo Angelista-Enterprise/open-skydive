@@ -106,6 +106,9 @@ const BACK: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 2000 })
 /// A model that flagged this many harmless steps flags all of them (Kapitsa 4-bit, 2026-12-25), and each waited for the
 /// owner. From then on only what is really there decides ([`guard::last_look`]).
 const CRIES_WOLF: u32 = 2;
+
+/// How a task ends that tries again what the owner said no to.
+const SAID_NO: &str = "Not done: you said no.";
 const CANCELLED: &str = "The user cancelled this action during review. Do not retry it unless they ask.";
 const IN_THE_BOX: &str = " What you typed is in the box and is not sent: never type it a second time.";
 const MOVED: &str = "not done: the window, its text box or the text in it changed while this waited for the owner's OK, so the OK was for another screen. Look at what is in front now; if the step is still right there, do it again and the owner is asked again.";
@@ -274,6 +277,8 @@ struct Kept {
     dock: docklane::Link,
     /// What the owner said no to: it is not asked again until they say something.
     refused: Vec<String>,
+    /// The model tried one of these again: the task ends.
+    no_again: bool,
 }
 
 impl Kept {
@@ -1182,6 +1187,7 @@ impl Agent {
             if !said.is_empty() {
                 self.been.clear();
                 self.kept.refused.clear();
+                self.kept.no_again = false;
                 if !cfg.privacy.private_mode && !guiding(cfg) {
                     let told = self.kept.dock.tell(&said.join("\n"), &mut parts);
                     self.kept.windows.extend(told);
@@ -1378,6 +1384,13 @@ impl Agent {
             // A task of another app that only says what comes next is not over (Kapitsa 4-bit: "Let me paste the draft",
             // and no call, 2026-12-25). Told once; a second turn with no call ends it as before.
             let talked = self.for_app && after == After::Continue && executed.is_empty() && !turn.aborted;
+            // The owner said no, and the model tries it again or only talks about it: that is the end of it.
+            if after == After::Continue && (self.kept.no_again || talked && !self.kept.refused.is_empty()) {
+                self.log("assistant", SAID_NO);
+                self.show_reply(SAID_NO, false);
+                self.asked = true;
+                return Ok(());
+            }
             if talked && !self.prodded {
                 self.prodded = true;
                 self.nudge = Some("You called no tool, so nothing happened. If the task is finished, call done. If not, call the next tool now.".into());
@@ -2283,14 +2296,17 @@ impl Agent {
         let which = which.map(|w| format!(" at \u{201c}{w}\u{201d}")).unwrap_or_default();
         let key = format!("{:?} {} {}{which}", ask.to.window, ask.to.app, if ask.to.name.is_empty() { &ask.what } else { &ask.to.name });
         ask.what.push_str(&which);
-        if self.kept.refused.contains(&key) {
+        // Return sends the same text that the Send button does.
+        let text = ask.to.held.as_ref().filter(|t| !t.trim().is_empty()).map(|t| format!("{:?} sends {t}", ask.to.window));
+        if self.kept.refused.contains(&key) || text.as_ref().is_some_and(|t| self.kept.refused.contains(t)) {
+            self.kept.no_again = true;
             return Err(NotDone(CANCELLED.into()).into());
         }
         log::info!("guard: {}: waiting for an OK", ask.why);
         match self.review_here(&ask.what, &ask.why, true, ask.at) {
             ReviewOutcome::Approved | ReviewOutcome::Passed => {}
             ReviewOutcome::Cancelled => {
-                self.kept.refused.push(key);
+                self.kept.refused.extend([key].into_iter().chain(text));
                 self.note_cancelled(&ask.why);
                 return Err(NotDone(CANCELLED.into()).into());
             }

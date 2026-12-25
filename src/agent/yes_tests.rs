@@ -514,6 +514,14 @@ fn after_a_no_the_same_button_is_not_asked_again_until_the_owner_speaks() {
     show(Screen { under: el("AXButton", "Delete"), ..slack() });
     assert_eq!(asks(&mut a, &click()), 1, "another button");
     a.begin(&AgentCmd::FromApp("send it".into(), None));
+    assert!(!a.kept.no_again);
+    let full = |text: &str| Screen { under: el("AXButton", "Send"), focus: boxed("AXTextArea", "Message to Mira Bakker", text), ..slack() };
+    show(full("BOX-484 is done"));
+    assert_eq!([asks(&mut a, &click()), asks(&mut a, &key("enter"))], [1, 0], "the same text by another way");
+    assert!(a.kept.no_again);
+    show(full("BOX-484 is late"));
+    assert_eq!(asks(&mut a, &key("enter")), 1, "another text");
+    a.begin(&AgentCmd::FromApp("send it".into(), None));
     assert_eq!(asks(&mut a, &click()), 1, "another task");
     assert!(did(&a).is_empty());
 }
