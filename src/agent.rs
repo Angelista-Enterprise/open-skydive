@@ -2238,12 +2238,15 @@ impl Agent {
     /// Runs one input. When the last gate holds it back, the owner is asked about what is really there, and after the yes
     /// it goes there once or not at all.
     fn gated<T>(&mut self, mut act: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
-        let ask = match act(self).map_err(|e| e.downcast::<Ask>()) {
+        let mut ask = match act(self).map_err(|e| e.downcast::<Ask>()) {
             Ok(done) => return Ok(done),
             Err(Err(e)) => return Err(e),
             Err(Ok(ask)) => ask,
         };
-        let key = format!("{:?} {} {}", ask.to.window, ask.to.app, if ask.to.name.is_empty() { &ask.what } else { &ask.to.name });
+        let which = ask.at.and_then(|(x, y)| crate::textmode::which(&ask.to.name, (x.into(), y.into()), &self.listed));
+        let which = which.map(|w| format!(" at \u{201c}{w}\u{201d}")).unwrap_or_default();
+        let key = format!("{:?} {} {}{which}", ask.to.window, ask.to.app, if ask.to.name.is_empty() { &ask.what } else { &ask.to.name });
+        ask.what.push_str(&which);
         if self.kept.refused.contains(&key) {
             return Err(NotDone(CANCELLED.into()).into());
         }

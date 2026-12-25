@@ -168,13 +168,13 @@ pub fn specs() -> Vec<ToolSpec> {
                 "clicks": {"type": "integer", "description": "2 double, 3 triple"},
                 "sensitive": sensitive_prop(),
                 "reason": reason_prop()
-            }, "required": ["x", "y", "target"]}),
+            }, "required": ["x", "y", "target", "sensitive"]}),
         },
         ToolSpec {
             name: "move_mouse",
             description: "Hover without clicking. Name it in `target`; (x, y) is optional when it has a name.",
             parameters: json!({"type": "object", "properties": {"x": xy(), "y": xy(),
-                "target": {"type": "string", "description": "Label of what to hover"}}}),
+                "target": {"type": "string"}}}),
         },
         ToolSpec {
             name: "drag",
@@ -195,7 +195,7 @@ pub fn specs() -> Vec<ToolSpec> {
             parameters: json!({"type": "object", "properties": {
                 "text": {"type": "string"},
                 "sensitive": sensitive_prop(),
-                "reason": reason_prop()}, "required": ["text"]}),
+                "reason": reason_prop()}, "required": ["text", "sensitive"]}),
         },
         ToolSpec {
             name: "key",
@@ -203,7 +203,7 @@ pub fn specs() -> Vec<ToolSpec> {
             parameters: json!({"type": "object", "properties": {
                 "combo": {"type": "string"},
                 "sensitive": sensitive_prop(),
-                "reason": reason_prop()}, "required": ["combo"]}),
+                "reason": reason_prop()}, "required": ["combo", "sensitive"]}),
         },
         ToolSpec {
             name: "wait",

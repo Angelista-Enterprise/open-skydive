@@ -343,7 +343,7 @@ pub fn specs(mut specs: Vec<ToolSpec>, looks: bool) -> Vec<ToolSpec> {
             "to": {"type": "integer", "description": "only to drag it (and all selected rows with it): the id to drop it on"},
             "sensitive": crate::tools::sensitive_prop(),
             "reason": crate::tools::reason_prop()
-        }, "required": ["target"]});
+        }, "required": ["target", "sensitive"]});
         if let (false, Some(p)) = (looks, s.parameters["properties"].as_object_mut()) {
             p.retain(|k, _| k != "x" && k != "y");
         }
@@ -420,7 +420,13 @@ pub fn by_id(
         None => match named {
             Some(e) => e,
             None if hits.len() > 1 => {
-                return Some(Err(format!("error: {} controls are named \u{201c}{}\u{201d} in the newest list: click one by its id", hits.len(), target.unwrap_or_default())))
+                let each: Vec<String> = hits
+                    .iter()
+                    .take(8)
+                    .filter_map(|h| Some(format!("[{}] at \u{201c}{}\u{201d}", elements.iter().position(|e| std::ptr::eq(e, *h))? + 1, beside(h, elements)?)))
+                    .collect();
+                let each = if each.is_empty() { String::new() } else { format!(" ({})", each.join(", ")) };
+                return Some(Err(format!("error: {} controls are named \u{201c}{}\u{201d} in the newest list{each}: click one by its id", hits.len(), target.unwrap_or_default())));
             }
             None => return Some(Err("error: that is not in the newest list, and a list turn has no picture to click by x and y: click a listed control by its id".into())),
         },
@@ -458,13 +464,34 @@ pub fn by_id(
     Some(Ok(ToolCall { args: Value::Object(args), ..call.clone() }))
 }
 
+/// What tells a control from others of its name: the texts on its line, else the nearest one above it.
+fn beside(e: &Element, elements: &[Element]) -> Option<String> {
+    let texts = || elements.iter().filter(|t| t.role == "AXStaticText" && !t.label.is_empty());
+    let (x, y) = e.center();
+    let short = |t: &Element| t.label.chars().take(LABEL_MAX).collect::<String>();
+    let line: Vec<String> = texts().filter(|t| (t.center().1 - y).abs() <= e.frame.3 / 2.0).take(3).map(short).collect();
+    if !line.is_empty() {
+        return Some(line.join(", "));
+    }
+    let far = |t: &Element| (t.center().0 - x).hypot(t.center().1 - y);
+    texts().filter(|t| t.center().1 < y).min_by(|a, b| far(a).total_cmp(&far(b))).map(short)
+}
+
+/// Which of the controls called `name` is at `at`, for the owner's question. None when there is one only.
+pub fn which(name: &str, at: (f64, f64), elements: &[Element]) -> Option<String> {
+    let named = || elements.iter().filter(|e| crate::ax::actionable(&e.role) && names(e, name));
+    let e = named().find(|e| e.contains(at))?;
+    named().any(|o| !o.contains(e.center()) && !e.contains(o.center())).then(|| beside(e, elements))?
+}
+
 /// The copy of `e` a click reaches. An open menu lists its items twice in some apps: Chrome's `<select>` has its
 /// options in the page and in the native menu over them, and the page's copies are covered while it is open. A 35B
 /// clicked the page's “Medium” 100 times, each refused as covered (bench 2026-12-21). When `e` is covered, a listed
-/// control of the same kind and label that is on top is meant; else `e`. Hit-tests only when `e` has such a twin.
+/// item of the same label that is on top is meant; else `e`. Hit-tests only when `e` has such a twin. In a menu only: the
+/// other “Approve” of a page approves something else.
 fn reachable<'a>(e: &'a Element, elements: &'a [Element], on_top: impl Fn(&Element) -> bool) -> &'a Element {
     let mut twins = elements.iter().take(MAX_LISTED).filter(|t| !std::ptr::eq(*t, e) && t.role == e.role && t.label == e.label).peekable();
-    if twins.peek().is_none() || on_top(e) {
+    if e.role != "AXMenuItem" || twins.peek().is_none() || on_top(e) {
         return e;
     }
     twins.find(|t| on_top(t)).unwrap_or(e)
@@ -560,6 +587,26 @@ mod tests {
         let asked = std::cell::Cell::new(0);
         by_id(&call(json!({"id": 3})), &els, Element::center, |_| true, |_| { asked.set(asked.get() + 1); true }).unwrap().unwrap();
         assert_eq!(asked.get(), 0, "no twin: no hit-test");
+    }
+
+    #[test]
+    fn one_of_many_buttons_with_the_same_name_is_never_guessed() {
+        let at = |role: &str, label: &str, x: f64, y: f64| Element { role: role.into(), label: label.into(), frame: (x, y, 20.0, 10.0) };
+        let els = [
+            at("AXButton", "Approve", 200.0, 10.0),
+            at("AXButton", "Approve", 200.0, 50.0),
+            at("AXButton", "Approve", 500.0, 90.0),
+            at("AXStaticText", "115 euro", 0.0, 10.0),
+            at("AXStaticText", "767 euro", 0.0, 50.0),
+            at("AXStaticText", "80 euro", 500.0, 70.0),
+        ];
+        let no = pick(&call(json!({"target": "Approve"})), &els).unwrap().unwrap_err();
+        assert!(no.contains("([1] at “115 euro”, [2] at “767 euro”, [3] at “80 euro”): click one by its id"), "{no}");
+        // The second is covered, by a banner for one: the first is not a copy of it.
+        let got = by_id(&call(json!({"id": 2, "target": "Approve"})), &els, Element::center, |_| true, |e| e.frame.1 != 50.0).unwrap().unwrap();
+        assert_eq!(got.args["y"], json!(55.0));
+        assert_eq!(which("Approve", (205.0, 55.0), &els).unwrap(), "767 euro");
+        assert!(which("Approve", (205.0, 55.0), &els[1..2]).is_none() && which("Send", (205.0, 55.0), &els).is_none());
     }
 
     #[test]
@@ -659,6 +706,10 @@ mod tests {
         let p = &s.iter().find(|s| s.name == "click").unwrap().parameters["properties"];
         assert!(p["x"].is_null() && p["to"].is_object() && p["hold"].is_object());
         let s = specs(crate::tools::specs(), true);
+        // Left out, the model's server can fill in true, and then harmless steps ask too.
+        for t in s.iter().filter(|t| t.parameters["properties"]["sensitive"].is_object()) {
+            assert!(t.parameters["required"].as_array().unwrap().contains(&json!("sensitive")), "{}", t.name);
+        }
         let click = s.iter().find(|s| s.name == "click").unwrap();
         assert!(click.parameters["properties"]["id"].is_object() && click.parameters["properties"]["x"].is_object());
         assert!(s.iter().any(|s| s.name == "look"));

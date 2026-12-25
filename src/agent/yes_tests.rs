@@ -479,6 +479,20 @@ fn after_a_no_the_same_button_is_not_asked_again_until_the_owner_speaks() {
 }
 
 #[test]
+fn a_question_says_which_of_the_buttons_with_one_name() {
+    let (mut a, tx) = agent(Screen { under: el("AXButton", "Approve"), ..page(SHOP, "AXTextArea", "Text") });
+    let button = el("AXButton", "Approve").unwrap();
+    let other = ax::Element { frame: (480.0, 80.0, 80.0, 30.0), ..button.clone() };
+    let mut asked = |cost: &str| {
+        let text = ax::Element { role: "AXStaticText".into(), label: cost.into(), frame: (100.0, 480.0, 80.0, 30.0) };
+        a.listed = vec![button.clone(), other.clone(), text];
+        with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&call("click", json!({"id": 1})))).1
+    };
+    assert!(asked("767 euro")[0].description.contains(" at “767 euro”"));
+    assert_eq!([asked("767 euro").len(), asked("115 euro").len()], [0, 1], "a no to one is not a no to the other");
+}
+
+#[test]
 fn a_model_that_flags_everything_is_not_believed_and_the_real_button_still_asks() {
     let row = |role: &str, label: &str| el(role, label).unwrap();
     let on = |e: &ax::Element| Screen { under: Some(e.clone()), ..page(SHOP, "AXTextArea", "Text") };
