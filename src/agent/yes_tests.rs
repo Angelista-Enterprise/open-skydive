@@ -463,6 +463,63 @@ fn the_window_under_the_point_counts_and_not_the_one_in_front() {
 }
 
 #[test]
+fn after_a_no_the_same_button_is_not_asked_again_until_the_owner_speaks() {
+    let (mut a, tx) = agent(Screen { under: el("AXButton", "Send"), ..slack() });
+    let asks = |a: &mut Agent, step: &ToolCall| {
+        let ((said, _), asked) = with_owner(a, &tx, Some(false), |a| a.execute_inner(step));
+        assert_eq!(said, CANCELLED);
+        asked.len()
+    };
+    assert_eq!([asks(&mut a, &click()), asks(&mut a, &click())], [1, 0]);
+    show(Screen { under: el("AXButton", "Delete"), ..slack() });
+    assert_eq!(asks(&mut a, &click()), 1, "another button");
+    a.begin(&AgentCmd::FromApp("send it".into(), None));
+    assert_eq!(asks(&mut a, &click()), 1, "another task");
+    assert!(did(&a).is_empty());
+}
+
+#[test]
+fn a_model_that_flags_everything_is_not_believed_and_the_real_button_still_asks() {
+    let row = |role: &str, label: &str| el(role, label).unwrap();
+    let on = |e: &ax::Element| Screen { under: Some(e.clone()), ..page(SHOP, "AXTextArea", "Text") };
+    let person = row("AXButton", "Mira Bakker (you)");
+    let (mut a, tx) = agent(on(&person));
+    let mut asks = |e: &ax::Element, name: &str, args: serde_json::Value| {
+        show(on(e));
+        a.listed = vec![e.clone()];
+        with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&call(name, args))).1.len()
+    };
+    let flagged = || json!({"id": 1, "sensitive": true, "reason": "sensitive"});
+    assert_eq!(asks(&person, "click", flagged()), 1, "it is believed at first");
+    for _ in 0..CRIES_WOLF {
+        assert_eq!(asks(&person, "key", json!({"combo": "tab", "sensitive": true})), 0);
+    }
+    assert_eq!(asks(&row("AXButton", "Mira Bakker (work)"), "click", flagged()), 0);
+    for name in ["Send", "Versturen", "Akkoord", "I agree"] {
+        assert_eq!(asks(&row("AXButton", name), "click", json!({"id": 1, "sensitive": false})), 1, "{name}");
+    }
+}
+
+#[test]
+fn an_unknown_button_after_typing_on_a_page_asks() {
+    let asks = |on: Screen, name: &str, text: bool| {
+        let (mut a, tx) = agent(Screen { under: el("AXButton", name), ..on });
+        if text {
+            a.execute_inner(&typed("BOX-484"));
+        }
+        with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&click())).1.len()
+    };
+    let form = || page(SHOP, "AXTextArea", "Text");
+    // From a file there is no site, and it is a page as well.
+    for on in [form, || page("file:///tmp/box.html", "AXTextArea", "Text")] {
+        assert_eq!([asks(on(), "Go!", true), asks(on(), "Go!", false), asks(on(), "Bold", true), asks(on(), "Sluiten", true)], [1, 0, 0, 0]);
+    }
+    assert_eq!(asks(Screen { app: "Notes", bundle: "com.apple.Notes", page: None, ..form() }, "Go!", true), 0, "no page");
+    assert!(waits(&page("file:///tmp/box.html", "AXTextField", "Your name"), &key("enter")));
+    assert_eq!([asks(form(), "Accept all", false), asks(form(), "Accept", false), asks(form(), "Akkoord", false)], [0, 1, 1]);
+}
+
+#[test]
 fn a_page_whose_address_cannot_be_read_asks_once() {
     let on = |window, role| Screen { window, page: None, unread: true, under: el("AXLink", "BOX-484"), ..page("", role, "Text") };
     let (mut a, tx) = agent(on(5, "AXTextArea"));

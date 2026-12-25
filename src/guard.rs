@@ -243,6 +243,18 @@ const CREATE_WORDS: &[&str] = &["create", "maken", "aanmaken", "maak"];
 const SAVE_WORDS: &[&str] = &[
     "save", "update", "add", "confirm", "ok", "done", "finish", "opslaan", "bijwerken", "toevoegen", "bevestigen", "klaar", "gereed", "voltooien",
 ];
+/// The whole name of a button that agrees to something. “Accept all” of a cookie bar is none.
+const AGREE_NAMES: &[&str] = &[
+    "agree", "i agree", "accept", "i accept", "agree and continue", "accept and continue", "akkoord", "ik ga akkoord", "akkoord gaan", "accepteren",
+    "ik accepteer", "akkoord en doorgaan", "instemmen",
+];
+/// A word in the name of a button that only changes how a page or a draft looks, or opens something.
+const TOOL_WORDS: &[&str] = &[
+    "bold", "italic", "underline", "strikethrough", "link", "list", "quote", "code", "emoji", "attach", "format", "formatting", "undo", "redo", "show",
+    "hide", "more", "expand", "collapse", "menu", "options", "edit", "clear", "next", "volgende", "previous", "zoom", "play", "mute", "choose", "select", "browse", "sort",
+    "filter", "vet", "cursief", "onderstrepen", "lijst", "bijlage", "opmaak", "toon", "tonen", "verberg", "verbergen", "meer", "opties", "bewerken",
+    "vorige", "kies", "kiezen", "selecteer", "bladeren", "sorteren",
+];
 const SHARED_THINGS: &[&str] = &[
     "event", "meeting", "call", "invite", "invitation", "appointment", "issue", "ticket", "epic", "story", "channel", "group",
     "team", "room", "community", "thread", "discussion", "poll", "request", "repository", "repo", "release", "evenement",
@@ -494,6 +506,16 @@ impl Target {
         can_press(&self.role, name) && (risky_click(name) || self.typed && submits_typed(name, || self.page))
     }
 
+    /// A page with an address, or one that a browser shows from a file: what is typed there can be sent.
+    fn web(&self) -> bool {
+        self.page && (self.site.is_some() || crate::apps::is_browser(&self.app))
+    }
+
+    /// A button of a web page that is on no list, after the agent typed there: it can be the one that sends the form.
+    fn ends_form(&self) -> bool {
+        self.typed && self.web() && self.role == "AXButton" && !harmless_click(&self.name) && !words(&self.name).iter().any(|w| TOOL_WORDS.contains(&w.as_str()))
+    }
+
     /// Whether Return sends what is typed here. In a browser it can when nothing says what has the keyboard.
     pub fn sends_typed(&self) -> bool {
         self.role.is_empty() && crate::apps::is_browser(&self.app) || message_box(Some((&self.role, &self.name)), self.kind())
@@ -525,7 +547,7 @@ impl Target {
         if self.nameless() {
             return Some(NO_NAME.into());
         }
-        if self.sends_by(&self.name) {
+        if self.sends_by(&self.name) || self.ends_form() {
             return Some(press(&self.name));
         }
         if key == Key::Space {
@@ -539,7 +561,7 @@ impl Target {
             Some(k @ (Key::Meta | Key::Control)) if self.sends_typed() || boxed && role != "AXSearchField" && !looks_up(name, false) => {
                 Some(format!("Press {} to send what is in {place}", if *k == Key::Meta { "\u{2318}Return" } else { "Ctrl+Return" }))
             }
-            _ if self.page && self.site.is_some() && matches!(role, "AXTextField" | "AXComboBox") && !looks_up(name, true) => {
+            _ if self.web() && matches!(role, "AXTextField" | "AXComboBox") && !looks_up(name, true) => {
                 Some(format!("Press Return in {place}, which submits the form"))
             }
             _ if role != "AXTextArea" && risky_click(&self.default) => Some(press(&self.default)),
@@ -602,7 +624,7 @@ pub fn last_look(input: Input, to: &Target, never: &[String], sends: bool) -> Ve
         Input::Press(said) if !sends => risky_on(&to.role, said).then(|| click(said)),
         // Nothing can be read there, and the model does not say what it is.
         Input::Press("") if to.role.is_empty() && to.name.is_empty() => Some(NO_NAME.into()),
-        Input::Press(said) => [&to.name, said].into_iter().find(|n| to.sends_by(n)).map(click).or(to.nameless().then(|| NO_NAME.into())),
+        Input::Press(said) => [&to.name, said].into_iter().find(|n| to.sends_by(n)).map(click).or(to.ends_form().then(|| click(&to.name))).or(to.nameless().then(|| NO_NAME.into())),
         _ if !sends => None,
         Input::Drop => {
             let trash = words(&to.name).iter().any(|w| matches!(w.as_str(), "trash" | "bin" | "prullenmand"));
@@ -645,7 +667,7 @@ pub fn risky_click(target: &str) -> bool {
         .map(str::to_string)
         .collect();
     let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
-    if has(RISKY_CLICK_WORDS) || (has(CREATE_WORDS) && has(SHARED_THINGS)) {
+    if has(RISKY_CLICK_WORDS) || AGREE_NAMES.contains(&words.join(" ").as_str()) || (has(CREATE_WORDS) && has(SHARED_THINGS)) {
         return true;
     }
     let joined = format!(" {} ", words.join(" "));

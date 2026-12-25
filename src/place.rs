@@ -123,6 +123,8 @@ pub enum Placed {
     No,
     /// It is there with other quotes, straight for curly: a changed letter.
     Quotes,
+    /// It is there, but the app made a list of its lines with a dash (Slack).
+    Listed,
     /// The box holds it and other text.
     Among,
     /// The box holds it and nothing else.
@@ -141,6 +143,7 @@ impl Placed {
     pub fn note(self) -> Option<&'static str> {
         match self {
             Placed::Quotes => Some("the text is in the box, but the app changed its quotes"),
+            Placed::Listed => Some("the text is in the box, but the app made a list with bullets of its lines"),
             Placed::Among => Some("there is other text in the box too"),
             Placed::Unsure => Some("the text was put in the box, but the box could not be read again at the end"),
             Placed::No | Placed::Alone => None,
@@ -165,6 +168,11 @@ fn straight(s: &str) -> String {
     fold(s).replace(['\u{2018}', '\u{2019}'], "'").replace(['\u{201c}', '\u{201d}'], "\"")
 }
 
+/// [`straight`], without what begins a line of a list.
+fn unlisted(s: &str) -> String {
+    straight(s).lines().map(|l| l.trim_start().trim_start_matches(['-', '*', '\u{2022}', '\u{25e6}']).trim_start()).collect::<Vec<_>>().join("\n")
+}
+
 /// How `text` stands in a box that reads `now` and read `was` before it was put in: what stood there already is not the
 /// task's. None: that was not known, so only a box that holds nothing else says that it is there.
 pub fn stands(was: Option<&str>, now: &str, text: &str) -> Placed {
@@ -175,6 +183,8 @@ pub fn stands(was: Option<&str>, now: &str, text: &str) -> Placed {
         Placed::Among
     } else if straight(now) == straight(text) || more(straight) {
         Placed::Quotes
+    } else if unlisted(now) == unlisted(text) || more(unlisted) {
+        Placed::Listed
     } else {
         Placed::No
     }
@@ -292,6 +302,7 @@ pub fn said(placed: Placed, read: bool) -> &'static str {
         (Placed::Alone, _) => "ok; the box now holds all of the text. It is not sent.",
         (Placed::Among, _) => "ok; the box now holds all of the text. It is not sent. There is other text in the box too: say so in done.",
         (Placed::Quotes, _) => "typed, but the app changed the quotes in it. Do not type it again: call done and say so.",
+        (Placed::Listed, _) => "ok; the box now holds all of the text, and the app made a list of its lines. It is not sent. Do not type it again.",
         (_, true) => "typed, but the box does not hold the text as it was given. Do not type it again and delete nothing: call done and say so.",
         _ => "typed, but this box cannot be read, so it is not known if the text is there. Do not type it again: call done and say so.",
     }
@@ -564,7 +575,7 @@ mod tests {
         assert!(no(|t| t.replace("- the lid\n", "")), "a lost line");
         assert!(no(|t| t.replace("484", "448")), "a changed number");
         assert!(no(|t| t.replace('\n', " ")), "lost line breaks");
-        assert!(no(|t| t.replace("- ", "")), "bullets");
+        assert_eq!(app(|t| t.replace("- ", "")), Placed::Listed, "bullets");
         assert!(no(|t| t.chars().take(30).collect()), "cut");
         assert!(no(|_| String::new()), "nothing");
         assert_eq!([("This", "is"), ("It is.", "is"), ("", ""), ("x", "\n")].map(|(h, t)| times(&fold(h), &fold(t))), [0, 1, 0, 0]);
@@ -709,6 +720,10 @@ mod tests {
         let at = |y: f64, h: f64| Element { role: "AXTextArea".into(), label: "Message".into(), frame: (100.0, y, 400.0, h) };
         assert!(same_box(&at(500.0, 80.0), &at(560.0, 20.0)) && !same_box(&at(500.0, 80.0), &at(100.0, 20.0)));
         assert_eq!(stands(Some(""), "", TEXT), Placed::No, "cleared");
+        // As Slack gives it back (2026-12-25).
+        let slack = "Hi Mira,\n\n\"BOX-484\" is done:\nthe lid\nthe \\ hinge\n";
+        assert_eq!((stands(Some(""), slack, TEXT), Placed::Listed.ok()), (Placed::Listed, false));
+        assert_eq!(stands(Some(""), &slack.replace("the lid\n", ""), TEXT), Placed::No, "a line is gone");
     }
 
     #[cfg(target_os = "macos")]

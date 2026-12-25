@@ -103,6 +103,9 @@ enum ReviewOutcome {
 
 /// How long the screen gets after a yes to be as it was: the question itself can have the keyboard for a moment.
 const BACK: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 2000 });
+/// A model that flagged this many harmless steps flags all of them (Kapitsa 4-bit, 2026-12-25), and each waited for the
+/// owner. From then on only what is really there decides ([`guard::last_look`]).
+const CRIES_WOLF: u32 = 2;
 const CANCELLED: &str = "The user cancelled this action during review. Do not retry it unless they ask.";
 const IN_THE_BOX: &str = " What you typed is in the box and is not sent: never type it a second time.";
 const MOVED: &str = "not done: the window, its text box or the text in it changed while this waited for the owner's OK, so the OK was for another screen. Look at what is in front now; if the step is still right there, do it again and the owner is asked again.";
@@ -226,6 +229,8 @@ pub struct Agent {
     digits_told: bool,
     /// The last turn called no tool, and the model was told so.
     prodded: bool,
+    /// How often the model flagged a step as sensitive that is harmless ([`CRIES_WOLF`]).
+    unfounded: u32,
     /// `[behavior] live_session`: events mid-task, `wait`, the list as its changes, slices.
     live: stream::Live,
     /// Commands that came while something else ran: the main loop takes them before the channel, none is dropped.
@@ -258,6 +263,8 @@ struct Kept {
     /// The open windows the model was told of (`crate::docklane`).
     windows: Vec<docklane::Window>,
     dock: docklane::Link,
+    /// What the owner said no to: it is not asked again until they say something.
+    refused: Vec<String>,
 }
 
 impl Kept {
@@ -579,6 +586,7 @@ impl Agent {
             around: Default::default(),
             digits_told: false,
             prodded: false,
+            unfounded: 0,
             live: Default::default(),
             later: Default::default(),
             seen: None,
@@ -1155,6 +1163,7 @@ impl Agent {
             }
             if !said.is_empty() {
                 self.been.clear();
+                self.kept.refused.clear();
                 if !cfg.privacy.private_mode && !guiding(cfg) {
                     let told = self.kept.dock.tell(&said.join("\n"), &mut parts);
                     self.kept.windows.extend(told);
@@ -2145,7 +2154,7 @@ impl Agent {
                 return Some((why, After::Continue));
             }
             Verdict::Confirm(why) | Verdict::Review(why) => why,
-            Verdict::Allow if mcp_flagged(args) => format!("The model says that {} sends, changes or deletes something", tool.name),
+            Verdict::Allow if mcp_flagged(args) && self.unfounded < CRIES_WOLF => format!("The model says that {} sends, changes or deletes something", tool.name),
             Verdict::Allow => return None,
         };
         let reason = args.get("reason").and_then(|v| v.as_str()).map(str::to_string).unwrap_or(why);
@@ -2234,10 +2243,15 @@ impl Agent {
             Err(Err(e)) => return Err(e),
             Err(Ok(ask)) => ask,
         };
+        let key = format!("{:?} {} {}", ask.to.window, ask.to.app, if ask.to.name.is_empty() { &ask.what } else { &ask.to.name });
+        if self.kept.refused.contains(&key) {
+            return Err(NotDone(CANCELLED.into()).into());
+        }
         log::info!("guard: {}: waiting for an OK", ask.why);
         match self.review_here(&ask.what, &ask.why, true, ask.at) {
             ReviewOutcome::Approved | ReviewOutcome::Passed => {}
             ReviewOutcome::Cancelled => {
+                self.kept.refused.push(key);
                 self.note_cancelled(&ask.why);
                 return Err(NotDone(CANCELLED.into()).into());
             }
@@ -2337,6 +2351,16 @@ impl Agent {
         planned.sensitive = !placing && flagged(&planned, self.unsure);
         if planned.sensitive && self.flag_unfounded(call, &planned, by_id.is_some()) {
             log::info!("guard: {} is harmless: the sensitive flag is dropped", planned.action.describe());
+            planned.sensitive = false;
+            self.unfounded += 1;
+        }
+        // The last gate reads the real control for these.
+        let judged = match planned.action {
+            Action::Click { .. } => by_id.is_some(),
+            Action::Key { .. } | Action::Type { .. } | Action::OpenApp { .. } | Action::OpenUrl { .. } | Action::Scroll { .. } => true,
+            _ => false,
+        };
+        if judged && !self.unsure && self.unfounded >= CRIES_WOLF {
             planned.sensitive = false;
         }
         let desc = match &planned.action {
