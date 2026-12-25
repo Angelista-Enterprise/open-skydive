@@ -136,7 +136,7 @@ fn without_points(s: &str) -> String {
         let inner = close.map(|c| &from[1..c]).unwrap_or("");
         let nums: Vec<&str> = inner.split(',').map(str::trim).collect();
         let point = nums.len() == 2 && nums.iter().all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.'));
-        out.push_str(before.trim_end_matches(|c: char| c == ' ' || c.is_alphabetic() && false));
+        out.push_str(before.trim_end_matches(' '));
         match (point, close) {
             (true, Some(c)) => {
                 // Also drop a dangling "at about" / "around" before it.

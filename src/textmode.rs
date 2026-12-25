@@ -403,15 +403,15 @@ pub fn by_id(
     // A bare number with no id that is one control's label and another's id: either may be meant. A 35B said "I'll
     // clear it" and sent {"target": "2"} for [2] “Clear”, pressed the digit 2 sixty times (bench 2026-12-19).
     let as_id = target.and_then(|t| t.trim_matches(['[', ']']).parse::<usize>().ok()).filter(|n| (1..=MAX_LISTED).contains(n));
-    if let (None, Some(n), Some(by_name), Some(t)) = (call.args.get("id"), as_id, named, target) {
-        if let Some(other) = elements.get(n - 1).filter(|o| !std::ptr::eq(*o, by_name)) {
-            let at = elements.iter().position(|e| std::ptr::eq(e, by_name)).map_or(0, |i| i + 1);
-            return Some(Err(format!(
-                "error: \u{201c}{t}\u{201d} is the label of [{at}] {} and the id of [{n}] {}: click again with the id of the one you mean",
-                by_name.describe(),
-                other.describe()
-            )));
-        }
+    if let (None, Some(n), Some(by_name), Some(t)) = (call.args.get("id"), as_id, named, target)
+        && let Some(other) = elements.get(n - 1).filter(|o| !std::ptr::eq(*o, by_name))
+    {
+        let at = elements.iter().position(|e| std::ptr::eq(e, by_name)).map_or(0, |i| i + 1);
+        return Some(Err(format!(
+            "error: \u{201c}{t}\u{201d} is the label of [{at}] {} and the id of [{n}] {}: click again with the id of the one you mean",
+            by_name.describe(),
+            other.describe()
+        )));
     }
     let e = match call.args.get("id").cloned().or(numeric).as_ref() {
         None if elements.is_empty() => return None,
