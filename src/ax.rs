@@ -664,7 +664,7 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, labelled_near,
+    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near,
     named_on_screen, on_top, press, reached, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list, window_title,
 };
 #[cfg(not(target_os = "macos"))]
@@ -849,6 +849,10 @@ pub fn insert(_: &str) -> bool {
     false
 }
 #[cfg(not(target_os = "macos"))]
+pub fn keyboard_in(_: &Element) -> bool {
+    false
+}
+#[cfg(not(target_os = "macos"))]
 pub fn set_when(_: &str) -> Option<String> {
     None
 }
@@ -927,6 +931,8 @@ pub mod made_up {
         pub idle: Option<(Element, String)>,
         /// The other controls of the window.
         pub others: Vec<Element>,
+        /// The text that is selected in the box with the keyboard.
+        pub picked: String,
     }
 
     impl Screen {
@@ -950,6 +956,7 @@ pub mod made_up {
                 page: s.page.is_some() || s.unread,
                 unread: s.unread,
                 default: s.default.into(),
+                picked: if at.is_none() { s.picked } else { String::new() },
                 ..Target::default()
             }
         }
@@ -1496,6 +1503,32 @@ mod mac {
         None
     }
 
+    /// Puts the keyboard in `target`, a text box of the front app, with no click: another window can lie over it.
+    pub fn keyboard_in(target: &Element) -> bool {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return s.idle.is_some_and(|(e, _)| crate::place::same_box(target, &e));
+        }
+        let Some(app) = focused_app() else { return false };
+        let (x, y) = target.center();
+        // Asked of one app, not of the whole screen, it is what that app has there, whatever lies over it.
+        let Some(mut cur) = hit_in(&app, x, y) else { return false };
+        for _ in 0..6 {
+            if role_of(cur.0) == target.role && frame(cur.0).is_some_and(|f| super::same_frame(f, target.frame)) {
+                let key = cfstr("AXFocused");
+                // SAFETY: both are live owned references; kCFBooleanTrue is a CoreFoundation constant.
+                if !settable(cur.0, "AXFocused") || unsafe { AXUIElementSetAttributeValue(cur.0, key.0, kCFBooleanTrue) } != 0 {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                return focused().is_some_and(|(now, ..)| crate::place::same_box(target, &now));
+            }
+            let Some(p) = attr(cur.0, "AXParent") else { return false };
+            cur = p;
+        }
+        false
+    }
+
     /// What an input goes to now: the control under a point, or the one with the keyboard. The last gate judges this
     /// (`Controller::gate`), so nothing here is kept from an earlier look.
     pub fn reached(at: Option<(f64, f64)>) -> crate::guard::Target {
@@ -1523,6 +1556,7 @@ mod mac {
         let win = win.or_else(|| at.is_none().then(|| attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"))).flatten());
         let (control, held, secure) = e.as_ref().map(|e| read(e.0)).unwrap_or_default();
         let held = held.filter(|_| super::takes_text(&control.role) && !secure);
+        let picked = e.as_ref().filter(|_| at.is_none() && held.is_some()).and_then(|e| attr_string(e.0, "AXSelectedText")).unwrap_or_default();
 
         let name = attr_string(app.0, "AXTitle").unwrap_or_default();
         let browser = crate::apps::is_browser(&name);
@@ -1548,6 +1582,7 @@ mod mac {
             role: control.role,
             frame: control.frame,
             held,
+            picked,
             ..guard::Target::default()
         }
     }

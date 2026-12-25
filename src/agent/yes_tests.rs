@@ -566,6 +566,36 @@ fn after_a_no_the_same_button_is_not_asked_again_until_the_owner_speaks() {
 }
 
 #[test]
+fn a_second_send_of_the_same_text_says_so_also_in_another_task() {
+    let full = |text: &str| Screen { under: el("AXButton", "Send"), focus: boxed("AXTextArea", "Message to Mira Bakker", text), ..slack() };
+    let (mut a, tx) = agent(full("BOX-484 is done"));
+    let mut asks = |text: &str, yes: bool, step: &ToolCall| {
+        a.begin(&AgentCmd::FromApp("send it".into(), None));
+        show(full(text));
+        with_owner(&mut a, &tx, Some(yes), |a| a.execute_inner(step)).1.remove(0).description.starts_with("AGAIN, you said yes to this text here at ")
+    };
+    assert!(!asks("BOX-484 is late", false, &click()) && !asks("BOX-484 is late", true, &click()), "a no sent nothing");
+    assert!(asks("BOX-484 is late\n", false, &key("enter")), "by another way");
+    assert!(!asks("BOX-484 is done", false, &click()), "another text");
+}
+
+#[test]
+fn a_long_text_that_was_there_before_the_task_is_not_taken_away_without_a_yes() {
+    let diary = "Day 1: The box hums. ".repeat(20);
+    let asked = |picked: &str, own: &str, step: &ToolCall| {
+        let (mut a, tx) = agent(Screen { picked: picked.into(), ..page(SHOP, "AXTextArea", "Note") });
+        a.ctl.as_mut().unwrap().know.writes(own);
+        with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(step)).1.len()
+    };
+    for step in [key("delete"), key("backspace"), key("cmd+x"), key("cmd+v"), typed("Box 484 is ready")] {
+        assert_eq!(asked(&diary, "", &step), 1, "{step:?}");
+        assert_eq!(asked(&diary, &diary, &step), 0, "the agent wrote it itself: {step:?}");
+        assert_eq!(asked("aKade 105", "", &step), 0, "an address is replaced on request: {step:?}");
+    }
+    assert_eq!(asked(&diary, "", &key("cmd+c")), 0, "a copy takes nothing away");
+}
+
+#[test]
 fn a_question_says_which_of_the_buttons_with_one_name() {
     let (mut a, tx) = agent(Screen { under: el("AXButton", "Approve"), ..page(SHOP, "AXTextArea", "Text") });
     let button = el("AXButton", "Approve").unwrap();

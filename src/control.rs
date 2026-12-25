@@ -59,6 +59,8 @@ pub struct Known {
     in_task: bool,
     /// What it typed last, for a box that cannot be read.
     pub wrote: String,
+    /// All that it typed in this task.
+    mine: Vec<String>,
     /// The window with a page that could not be read and that the owner said yes to.
     cleared: Option<(Option<u32>, String)>,
 }
@@ -69,6 +71,13 @@ impl Known {
         (self.in_task, self.cleared) = (false, None);
         self.agreed.clear();
         self.wrote.clear();
+        self.mine.clear();
+    }
+
+    /// The agent types `text` now.
+    pub fn writes(&mut self, text: &str) {
+        self.wrote = text.to_string();
+        self.mine.extend(Some(text.trim().to_string()).filter(|t| !t.is_empty()));
     }
 
     /// Whether the task that runs typed something.
@@ -264,6 +273,9 @@ impl Controller {
         let k = &self.know;
         to.typed = k.typed.as_ref().is_some_and(|(t, window, app)| t.elapsed() < TYPED_POSTS_WITHIN && (k.in_task || *window == to.window && *app == to.app));
         to.agreed = to.runs_only(&k.agreed);
+        for own in &k.mine {
+            to.picked = to.picked.replace(own, "");
+        }
         to.unread &= !k.cleared.as_ref().is_some_and(|(window, screen)| *window == to.window && *screen == to.screen);
         to
     }

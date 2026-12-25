@@ -167,9 +167,21 @@ pub fn before<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel:
     if let Some(l) = changed_line(r.seen_window.as_deref(), now.as_deref(), Ok(())) {
         return Some((l, false));
     }
+    if let Some(e) = click_target(call, listed).filter(|e| call.name == "click" && ax::takes_text(&e.role) && under_ours(e))
+        && ax::keyboard_in(&e)
+    {
+        return Some((format!("ok; clicked {} (with no pointer: a window of the user lies over it)", e.describe()), false));
+    }
     let drop = crate::textmode::drop_call(call).and_then(|c| click_target(&c, listed));
     let there = click_target(call, listed).into_iter().chain(drop).try_for_each(|e| ax::uncover(&e));
     changed_line(r.seen_window.as_deref(), now.as_deref(), there).map(|l| (l, false))
+}
+
+/// Whether a click on `e` would land in Gnomon or Docklane: Gnomon's card lay over a page's box, and each click on it was
+/// refused for 45 s (2026-12-25).
+fn under_ours(e: &Element) -> bool {
+    let (x, y) = ax::spot(e);
+    ax::app_at(x.round() as i32, y.round() as i32).is_some_and(|b| crate::guard::kept_out(&b))
 }
 
 /// The listed control a click by id or listed name means.
@@ -388,6 +400,25 @@ mod tests {
         assert_eq!(click_target(&call, &[a.clone(), b.clone()]), Some(b));
         let by_point = ToolCall { id: "c".into(), name: "click".into(), args: serde_json::json!({"x": 5, "y": 5}) };
         assert_eq!(click_target(&by_point, &[]), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_text_box_under_gnomons_card_gets_the_keyboard_and_a_button_there_gets_nothing() {
+        use crate::ax::made_up::{show, Screen};
+        let shared = Shared::new(crate::config::Config::default());
+        let (_tx, rx) = crossbeam_channel::unbounded::<()>();
+        let (note, send) = (el("AXTextArea", "Note"), Element { frame: (50.0, 0.0, 10.0, 10.0), ..el("AXButton", "Send") });
+        let click = |id: usize, over: &'static str| {
+            let beside = Some(Box::new(Screen { bundle: over, ..Screen::default() }));
+            show(Screen { app: "Safari", bundle: "com.apple.Safari", idle: Some((note.clone(), String::new())), beside, ..Screen::default() });
+            let call = ToolCall { id: "c".into(), name: "click".into(), args: serde_json::json!({"id": id}) };
+            let mut on = Reflexes { on: true, seen_at: Some(Instant::now()), ..Default::default() };
+            before(&mut on, &shared, &rx, &call, &[note.clone(), send.clone()]).map(|(said, _)| said).unwrap_or_default()
+        };
+        const GNOMON: &str = "dev.sundial-rust.gnomon";
+        assert!(click(1, GNOMON).starts_with("ok; clicked text box"), "{}", click(1, GNOMON));
+        assert!(!click(2, GNOMON).starts_with("ok") && !click(1, "com.apple.Safari").starts_with("ok"));
     }
 
     #[test]

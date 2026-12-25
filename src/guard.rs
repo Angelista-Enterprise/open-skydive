@@ -475,6 +475,8 @@ pub struct Target {
     /// What the text box with the keyboard holds, and what the agent typed last when that cannot be read.
     pub held: Option<String>,
     pub wrote: String,
+    /// What is selected there, without what the agent wrote in this task.
+    pub picked: String,
     /// The site of the web page in its window, and whether the control is in that page.
     pub site: Option<String>,
     pub page: bool,
@@ -560,6 +562,23 @@ impl Target {
                     || browser && key == Key::Return && text_entry(&self.role) && looks_up(&self.name, false) && self.held.as_deref().is_some_and(script)
             }),
         }
+    }
+
+    /// Why `input` waits when it takes away or replaces a long text that was in the box before the task: a second task
+    /// emptied a note with the owner's diary of ten days (2026-12-25). A short one, as an address, is replaced on request.
+    fn loses(&self, input: Input) -> Option<String> {
+        const LONG: usize = 200;
+        let takes = match input {
+            Input::Text(_) => true,
+            Input::Key(k) => pressed(k).is_some_and(|(held, key)| match key {
+                Key::Backspace | Key::Delete | Key::Return => true,
+                Key::Unicode(c) => matches!(c, 'x' | 'v') && (held.contains(&Key::Meta) || held.contains(&Key::Control)),
+                _ => false,
+            }),
+            _ => false,
+        };
+        let n = self.picked.trim().chars().count();
+        (takes && text_entry(&self.role) && n >= LONG).then(|| format!("Take away {n} letters that were in this box before the task"))
     }
 
     /// Why letters wait that no text box takes. On a web page each is a shortcut (in Gmail `#` deletes the mail), but not
@@ -727,9 +746,9 @@ pub fn last_look(input: Input, to: &Target, never: &[String], sends: bool) -> Ve
             let why = (trash || to.sends_by(&to.name)).then(|| format!("Drop it on \u{201c}{}\u{201d}", to.name.trim()));
             why.or(to.nameless().then(|| NO_NAME.into()))
         }
-        Input::Key(combo) => to.key_sends(combo),
+        Input::Key(combo) => to.key_sends(combo).or_else(|| to.loses(input)),
         // Typed while a button has the keyboard, a space presses it.
-        Input::Text(t) => Some("space").filter(|_| t.contains(' ') && !text_entry(&to.role)).and_then(|k| to.key_sends(k)).or_else(|| to.shortcut(t)),
+        Input::Text(t) => Some("space").filter(|_| t.contains(' ') && !text_entry(&to.role)).and_then(|k| to.key_sends(k)).or_else(|| to.shortcut(t)).or_else(|| to.loses(input)),
         Input::Over => None,
     };
     why.map_or(Verdict::Allow, Verdict::Confirm)

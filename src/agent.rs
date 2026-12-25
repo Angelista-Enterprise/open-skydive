@@ -253,6 +253,8 @@ pub struct Agent {
     asked: bool,
     /// The apps this task was in.
     been: Vec<String>,
+    /// What the owner said yes to send, in any task: the text and its place as a number, and when.
+    sent: Vec<(u64, String)>,
     /// While a task runs, what it writes to disk when it ends (`save_task`).
     unsaved: Option<Unsaved>,
 }
@@ -619,6 +621,7 @@ impl Agent {
             tools: Default::default(),
             asked: false,
             been: Vec::new(),
+            sent: Vec::new(),
             unsaved: None,
         }
     }
@@ -2334,6 +2337,12 @@ impl Agent {
         if !form.is_empty() && !typed && !std::mem::replace(&mut self.kept.form_told, true) {
             return Err(NotDone(format!("not done yet: you typed nothing in this form{form}. Compare each box with the task, letter for letter. Correct what differs. If all is right, do this step again.")).into());
         }
+        // A second task sent the same message once more, and its question did not say so (2026-12-25).
+        let same = ask.to.held.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&ask.to.wrote).trim();
+        let same = (!same.is_empty()).then(|| hash_of([ask.to.place(), same.to_string()].into_iter()));
+        if let Some((_, at)) = self.sent.iter().rev().find(|(h, _)| Some(*h) == same) {
+            ask.what = format!("AGAIN, you said yes to this text here at {at}: {}", ask.what);
+        }
         log::info!("guard: {}: waiting for an OK", ask.why);
         match self.review_here(&ask.what, &ask.why, true, ask.at) {
             ReviewOutcome::Approved | ReviewOutcome::Passed => {}
@@ -2346,6 +2355,7 @@ impl Agent {
             ReviewOutcome::NoOwner(msg) => return Err(NotDone(msg).into()),
         }
         self.confirmed = true;
+        self.sent.extend(same.map(|h| (h, chrono::Local::now().format("%H:%M").to_string())));
         if !ask.to.unread {
             self.kept.placed_in = None;
         }
@@ -2636,7 +2646,7 @@ impl Agent {
         let first = self.kept.placed_in.clone().filter(|(b, _)| at.as_ref().is_some_and(|(now, ..)| place::same_box(b, now)));
         *self.shared.placed.lock() = Some(place::Placed::No);
         self.kept.went_on = false;
-        self.ctl_mut()?.know.wrote = text.clone();
+        self.ctl_mut()?.know.writes(&text);
         let mut on = place::Focused::new(self.ctl_mut()?);
         let (placed, lost) = (place::put_once(&mut on, &text, first.as_ref().map(|(_, was)| was.as_deref())), on.lost);
         let lost = self.clipboard_lost(lost);
@@ -2913,7 +2923,7 @@ impl Agent {
                 // In a message box Return sends: only a line break at the end of the text is meant as one.
                 let chat = text.contains('\n') && to.sends_typed();
                 let (draft, end) = place::draft(text);
-                self.ctl_mut()?.know.wrote = draft.to_string();
+                self.ctl_mut()?.know.writes(draft);
                 if text.contains(|c: char| c.is_ascii_digit())
                     && let Some(now) = self.gated(|a| a.ctl_mut()?.enter(text, ax::set_when))?
                 {
