@@ -2254,10 +2254,9 @@ impl Agent {
     /// `review` for a step that goes to a point (`at`) or to the window in front.
     fn review_here(&mut self, desc: &str, reason: &str, waits: bool, at: Option<(i32, i32)>) -> ReviewOutcome {
         let see = |a: &mut Self| {
-            if at.is_none() {
-                // Our own window, where the owner may have clicked the yes, goes behind again.
-                let _ = a.focus_for_keys();
-            }
+            // Our own window, where the owner may have clicked the yes, goes behind again. Before a click too: with the
+            // keyboard in it, the text that the click sends reads as gone (seen in Slack, 2026-12-25).
+            let _ = a.focus_for_keys();
             a.ctl.as_ref().map(|c| c.look(at))
         };
         let said = ask_about(self, see, |a| a.review(desc, reason, waits));

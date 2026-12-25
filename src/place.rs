@@ -107,7 +107,13 @@ pub fn resolve(action: &mut Action, text: Option<&str>) -> Result<bool, &'static
     let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     let (typed, begins) = (letters(own), letters(&start(text)));
     let again = !begins.is_empty() && if text.chars().count() > START { typed.starts_with(&begins) } else { typed == begins };
-    if again || own.contains(PLACEHOLDER) { Err(ALONE) } else { Ok(false) }
+    if again {
+        // It writes the text again from the start it was shown, and one that is told not to does it once more (Kapitsa
+        // 4-bit, 8 of 8 times on 2026-12-25). It means the text, so the whole text goes in.
+        *own = text.to_string();
+        return Ok(true);
+    }
+    if own.contains(PLACEHOLDER) { Err(ALONE) } else { Ok(false) }
 }
 
 /// How the text stands in its box, read back.
@@ -653,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_placeholder_alone_becomes_the_text() {
+    fn the_placeholder_and_the_text_written_again_become_the_text() {
         let typed = |t: &str| {
             let mut a = Action::Type { text: t.into() };
             resolve(&mut a, Some(TEXT)).map(|p| (p, a))
@@ -665,10 +671,12 @@ mod tests {
             assert_eq!(typed(t), Ok((false, Action::Type { text: t.into() })), "own words: {t}");
         }
         assert_eq!(typed("Hi Mira, EXACT_TEXT"), Err(ALONE));
-        assert_eq!(typed("Hi Mira,\n\nBOX-484 is done: the lid and the hinge are fine"), Err(ALONE), "written again");
-        // All of a short text is shown: typed by the model it is still sent back.
+        for t in ["Hi Mira,\n\nBOX-484 is done: the lid and the hinge are fine", "Hi Mira, \"BOX-484\" is done: - the lid -\u{2026}"] {
+            assert_eq!(typed(t), Ok((true, Action::Type { text: TEXT.into() })), "written again: {t}");
+        }
+        // All of a short text is shown: typed by the model it is still the given one.
         let mut a = Action::Type { text: "see you at 5".into() };
-        assert_eq!(resolve(&mut a, Some("See you at 5!")), Err(ALONE));
+        assert_eq!((resolve(&mut a, Some("See you at 5!")), a), (Ok(true), Action::Type { text: "See you at 5!".into() }));
         let mut mail = Action::ComposeEmail { to: "mira@example.com".into(), subject: "BOX-484".into(), body: "EXACT_TEXT".into(), client: None };
         assert_eq!((resolve(&mut mail, Some(TEXT)), resolve(&mut mail, None)), (Err(ONLY_TYPED), Err(ONLY_TYPED)));
         let mut click = Action::Click { at: None, button: "left".into(), clicks: 1, target: Some("EXACT_TEXT".into()), hold: None };
