@@ -596,9 +596,14 @@ mod tests {
         std::thread::scope(|s| {
             let holds = s.spawn(|| wait("Click Send (2)"));
             std::thread::sleep(std::time::Duration::from_millis(150));
+            let old = s.spawn(|| handle(&shared, &tx, &json!({"op": "wait", "after": after})));
+            std::thread::sleep(std::time::Duration::from_millis(150));
             assert!(!holds.is_finished(), "it knows this one");
             shared.set_status(Status::Thinking);
             assert_eq!(holds.join().unwrap()["review"], Value::Null);
+            let held = !old.is_finished();
+            ended();
+            assert!(held && old.join().unwrap()["done"].as_u64() > Some(after), "only the end of the task");
         });
 
         // A yes in the first moment is one to something else; a no always counts.
