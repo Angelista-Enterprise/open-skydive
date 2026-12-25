@@ -3,11 +3,16 @@
 //! when macOS lets no other program put code in it (the hardened runtime). Its service may pass on a no from the phone.
 
 #[cfg(target_os = "macos")]
-pub use mac::answers;
+pub use mac::{answers, token};
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn answers(_: &std::os::unix::net::UnixStream, _yes: bool) -> bool {
     false
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn token(_: &std::os::unix::net::UnixStream) -> Option<[u32; 8]> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -90,8 +95,9 @@ mod mac {
         }
     }
 
-    /// The audit token of the program at the other end, and not its pid: a pid can be another program's by now.
-    fn token(conn: &UnixStream) -> Option<[u32; 8]> {
+    /// The audit token of the program at the other end, and not its pid: a pid can be another program's by now. It is
+    /// another one too when the program turns into another (exec).
+    pub fn token(conn: &UnixStream) -> Option<[u32; 8]> {
         const SOL_LOCAL: i32 = 0;
         const LOCAL_PEERTOKEN: i32 = 6;
         let (mut token, mut len) = ([0u32; 8], 32);

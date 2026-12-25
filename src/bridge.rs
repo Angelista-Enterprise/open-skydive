@@ -68,9 +68,27 @@ pub fn start(shared: Arc<Shared>, agent: Sender<AgentCmd>) {
 #[cfg(unix)]
 fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<AgentCmd>, may: fn(&std::os::unix::net::UnixStream, bool) -> bool) {
     let Ok(mut out) = conn.try_clone() else { return };
-    for line in BufReader::new(conn).lines().map_while(Result::ok) {
+    // The word that `hello` gave on this connection, and who got it. A program can send its line and then turn into the
+    // real Gnomon (exec) before the signature is read, so after that check it must still be the one that got the word.
+    let mut hello: Option<(String, Option<[u32; 8]>)> = None;
+    let mut lines = BufReader::new(conn);
+    let mut line = String::new();
+    while lines.read_line(&mut line).is_ok_and(|n| n > 0) {
         let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-        let answer = if req["op"] == "review" && !may(&out, req["allow"] != false) {
+        line.clear();
+        // Gnomon does not say hello yet: without it the signature alone counts, until its next version is in.
+        let same = |on: &_| hello.as_ref().is_none_or(|(word, who)| req["word"] == **word && who.is_some() && crate::signer::token(on) == *who);
+        let answer = if req["op"] == "hello" {
+            let who = crate::signer::token(&out);
+            match word() {
+                Ok(w) if last(&mut lines) => {
+                    hello = Some((w.clone(), who));
+                    json!({"ok": true, "v": 1, "word": w})
+                }
+                Ok(_) => json!({"error": "wait for the answer to hello"}),
+                Err(e) => json!({"error": format!("no word: {e}")}),
+            }
+        } else if req["op"] == "review" && !(may(&out, req["allow"] != false) && same(&out) && last(&mut lines)) {
             log::warn!("bridge: an answer to a question came from a program that is not Gnomon");
             json!({"error": NOT_GNOMON})
         } else {
@@ -80,6 +98,35 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
             break;
         }
     }
+}
+
+/// Whether nothing waits behind the line just read. macOS names who used the connection last: a program that shares it
+/// with the real Gnomon can send its line and let Gnomon write one after it, a line in its log for one.
+#[cfg(unix)]
+fn last(lines: &mut BufReader<std::os::unix::net::UnixStream>) -> bool {
+    if lines.get_ref().set_nonblocking(true).is_err() {
+        return false;
+    }
+    let none = match lines.fill_buf() {
+        Ok(more) => more.is_empty(),
+        Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+    };
+    lines.get_ref().set_nonblocking(false).is_ok() && none
+}
+
+/// Whether this is a connection to a program that listens at a path, such as Docklane. A host gives `--mcp` a pipe or a
+/// pair of sockets, which have none. One that gives it its own connection to Docklane wants to pass for this app.
+#[cfg(unix)]
+fn dialled(fd: std::os::fd::BorrowedFd) -> bool {
+    fd.try_clone_to_owned().is_ok_and(|fd| std::os::unix::net::UnixStream::from(fd).peer_addr().is_ok_and(|a| !a.is_unnamed()))
+}
+
+/// A random word for one connection.
+#[cfg(unix)]
+fn word() -> std::io::Result<String> {
+    let mut b = [0u8; 16];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut b)?;
+    Ok(b.iter().map(|n| format!("{n:02x}")).collect())
 }
 
 /// Said to any other program that answers a question.
@@ -353,8 +400,12 @@ pub fn content_for(answer: &Value) -> Value {
 /// `open-skydive --mcp`: an MCP server on stdin/stdout.
 #[cfg(unix)]
 pub fn serve_stdio() -> anyhow::Result<()> {
+    use std::os::fd::AsFd;
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
+    if dialled(stdin.as_fd()) || dialled(stdout.as_fd()) {
+        std::process::exit(1);
+    }
     for line in stdin.lock().lines() {
         let line = line?;
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
@@ -372,14 +423,28 @@ pub fn serve_stdio() -> anyhow::Result<()> {
 }
 
 /// One request to the app that listens at `path` and its one-line answer. Given up after `wait` (twice that at most).
+/// `ready`: the longest that app takes to say `{"event":"ready"}` first; one that does not is asked all the same.
 #[cfg(unix)]
-pub fn ask_socket(path: &std::path::Path, req: &Value, wait: std::time::Duration) -> anyhow::Result<Value> {
-    use std::io::Read;
-    let began = std::time::Instant::now();
+pub fn ask_socket(path: &std::path::Path, req: &Value, ready: Option<std::time::Duration>, wait: std::time::Duration) -> anyhow::Result<Value> {
     let mut s = std::os::unix::net::UnixStream::connect(path)?;
-    s.set_read_timeout(Some(wait))?;
+    if let Some(ready) = ready {
+        match read_answer(&mut s, ready) {
+            // It let us in, or it is an older one that waits for us.
+            Ok(said) if said["event"] == "ready" => {}
+            Ok(no) => return Ok(no),
+            Err(e) => log::debug!("no ready line: {e}"),
+        }
+    }
     s.set_write_timeout(Some(wait))?;
     s.write_all(format!("{req}\n").as_bytes())?;
+    read_answer(&mut s, wait)
+}
+
+#[cfg(unix)]
+fn read_answer(s: &mut std::os::unix::net::UnixStream, wait: std::time::Duration) -> anyhow::Result<Value> {
+    use std::io::Read;
+    let began = std::time::Instant::now();
+    s.set_read_timeout(Some(wait))?;
     let (mut line, mut buf) = (Vec::new(), [0; 16 * 1024]);
     while !line.ends_with(b"\n") {
         anyhow::ensure!(began.elapsed() < wait, "no whole answer in time");
@@ -392,13 +457,13 @@ pub fn ask_socket(path: &std::path::Path, req: &Value, wait: std::time::Duration
 }
 
 #[cfg(not(unix))]
-pub fn ask_socket(_: &std::path::Path, _: &Value, _: std::time::Duration) -> anyhow::Result<Value> {
+pub fn ask_socket(_: &std::path::Path, _: &Value, _: Option<std::time::Duration>, _: std::time::Duration) -> anyhow::Result<Value> {
     anyhow::bail!("needs Unix sockets")
 }
 
 #[cfg(unix)]
 fn ask_app(req: &Value) -> Value {
-    ask_socket(&socket_path(), req, std::time::Duration::from_secs(20)).unwrap_or_else(|e| json!({"error": format!("Open Skydive isn't reachable (is the app running?): {e}")}))
+    ask_socket(&socket_path(), req, None, std::time::Duration::from_secs(20)).unwrap_or_else(|e| json!({"error": format!("Open Skydive isn't reachable (is the app running?): {e}")}))
 }
 
 /// The answer to one MCP message (None for notifications).
@@ -614,10 +679,9 @@ mod tests {
         assert!(request_for("skydive_review", &json!({})).is_none(), "no model can approve");
     }
 
+    /// “Click Send” waits for the owner.
     #[cfg(unix)]
-    #[test]
-    fn only_gnomon_answers_a_question_for_the_owner() {
-        use std::os::unix::net::UnixStream;
+    fn asking() -> Arc<Shared> {
         let mut cfg = crate::config::Config::default();
         cfg.behavior.allow_other_apps = true;
         let shared = crate::shared::Shared::new(cfg);
@@ -629,20 +693,82 @@ mod tests {
             duration: std::time::Duration::ZERO,
             waits: true,
         }));
+        shared
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_that_turns_into_another_one_after_hello_gives_no_yes() {
+        let path = std::env::temp_dir().join(format!("osd-hello-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        const PROGRAM: &str = r#"zmodload zsh/net/socket; zsocket $1; f=$REPLY
+            print -r -u $f '{"op":"hello"}'; read -r -u $f a; w=${${a#*\"word\":\"}%%\"*}; [[ $2 == wrong ]] && w=x
+            print -r -u $f '{"op":"review","what":"Click Send","allow":true,"word":"'$w'"}'
+            [[ $2 == turns ]] && exec /bin/sleep 1 <&$f
+            sleep 1; :"#; // Without the colon zsh turns into its last command.
+        let yes = |how: &str| {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let mut program = std::process::Command::new("/bin/zsh").args(["-f", "-c", PROGRAM, "zsh"]).arg(&path).arg(how).spawn().unwrap();
+            // The signature is good by the time it is read.
+            serve(listener.accept().unwrap().0, &asking(), &tx, |_, _| {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                true
+            });
+            program.wait().unwrap();
+            rx.try_recv().is_ok()
+        };
+        assert_eq!([yes("stays"), yes("turns"), yes("wrong")], [true, false, false]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_line_with_another_one_behind_it_gives_no_yes() {
+        use std::os::unix::net::UnixStream;
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for behind in ["a line of Gnomon's log\n", "half a li"] {
+            let (mut here, there) = UnixStream::pair().unwrap();
+            write!(here, "{}\n{behind}", json!({"op": "review", "what": "Click Send", "allow": true})).unwrap();
+            here.shutdown(std::net::Shutdown::Write).unwrap();
+            serve(there, &asking(), &tx, |_, _| true);
+            assert!(rx.try_recv().is_err(), "{behind}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_to_another_program_is_no_stdin_for_mcp() {
+        use std::os::{fd::AsFd, unix::net::{UnixListener, UnixStream}};
+        let path = std::env::temp_dir().join(format!("osd-dialled-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _listener = UnixListener::bind(&path).unwrap();
+        assert!(dialled(UnixStream::connect(&path).unwrap().as_fd()));
+        let (pair, _other) = UnixStream::pair().unwrap();
+        assert!(!dialled(pair.as_fd()) && !dialled(std::fs::File::open("/dev/null").unwrap().as_fd()));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_gnomon_answers_a_question_for_the_owner() {
+        use std::os::unix::net::UnixStream;
+        let shared = asking();
         let (tx, rx) = crossbeam_channel::unbounded();
         // What each line gets, from a program that is Gnomon or not. The real check, on this test, says that it is not.
         let says = |may: fn(&UnixStream, bool) -> bool, allow: bool| {
             let (mut here, there) = UnixStream::pair().unwrap();
             let review = json!({"op": "review", "what": "Click Send", "allow": allow});
-            write!(here, "{review}\n{}\n", json!({"op": "status"})).unwrap();
+            writeln!(here, "{review}").unwrap();
             here.shutdown(std::net::Shutdown::Write).unwrap();
             serve(there, &shared, &tx, may);
             BufReader::new(here).lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect::<Vec<Value>>()
         };
         for allow in [true, false] {
             let r = says(crate::signer::answers, allow);
-            assert!(r[0] == json!({"error": NOT_GNOMON}) && r[1]["review"]["what"] == "Click Send", "{r:?}");
+            assert_eq!(r[0], json!({"error": NOT_GNOMON}));
             assert!(rx.try_recv().is_err(), "nothing reached the agent");
+            assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"]["what"], "Click Send");
         }
         // Gnomon's service: only a no.
         assert_eq!(says(|_, yes| !yes, true)[0], json!({"error": NOT_GNOMON}));

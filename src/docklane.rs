@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// It says that it is ready once it knows who we are. An older one says nothing.
+const READY_WAIT: Duration = Duration::from_millis(300);
 const LIST_WAIT: Duration = Duration::from_millis(300);
 /// Docklane answers a focus within about 1.5 s: that window has it, or not.
 const FOCUS_WAIT: Duration = Duration::from_secs(2);
@@ -54,7 +56,7 @@ impl Link {
             return None;
         }
         let began = std::time::Instant::now();
-        let answer = bridge::ask_socket(&self.path, &req, wait);
+        let answer = bridge::ask_socket(&self.path, &req, Some(READY_WAIT), wait);
         self.hangs.set(answer.is_err() && began.elapsed() >= wait / 2);
         answer.ok().filter(|r| r["ok"] == true)
     }
@@ -224,6 +226,25 @@ mod tests {
         let mut parts = Vec::new();
         let shown = link.tell(task, &mut parts);
         (parts.pop().map(|p| if let Part::Text(t) = p { t } else { panic!("not a text") }), shown)
+    }
+
+    #[test]
+    fn it_is_asked_after_it_says_ready() {
+        for (first, asked) in [(r#"{"event":"ready","v":1}"#, true), (r#"{"ok":false,"error":"not allowed"}"#, false)] {
+            let path = socket();
+            let listener = UnixListener::bind(&path).unwrap();
+            let docklane = std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                writeln!(conn, "{first}").unwrap();
+                let mut line = String::new();
+                BufReader::new(&conn).read_line(&mut line).unwrap();
+                let _ = writeln!(conn, "{}", json!({"ok": true, "windows": slack()}));
+                !line.is_empty()
+            });
+            let link = Link::to(path, title);
+            assert_eq!(link.windows().map(|w| w.len()), asked.then_some(4), "{first}");
+            assert_eq!(docklane.join().unwrap(), asked);
+        }
     }
 
     #[test]
