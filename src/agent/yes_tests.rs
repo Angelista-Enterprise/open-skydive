@@ -652,6 +652,10 @@ fn a_private_window_and_an_app_that_is_never_touched_are_not_read() {
     assert!(said.starts_with("None") && said.contains("marzipan") && said.contains("Private lessons"), "{said}");
     show(chrome("Marzipan - Google Chrome (Incognito)"));
     assert!(ax::focused().is_none(), "what typing did there is not said either");
+    // A question about it goes to Gnomon and in the log.
+    let (mut a, tx) = agent(Screen { under: el("AXButton", "Send"), ..chrome("Marzipan - Google Chrome (Incognito)") });
+    let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&click()));
+    assert!(asked[0].description.contains("Send") && asked[0].description.contains("private window") && !asked[0].description.contains("Marzipan"), "{asked:?}");
 }
 
 #[test]

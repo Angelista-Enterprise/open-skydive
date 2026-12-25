@@ -1171,9 +1171,13 @@ impl Agent {
             }
             self.been.extend(crate::apps::front());
             self.note_window();
-            parts.extend(self.reflexes.look(cfg.behavior.reflexes).into_iter().map(Part::Text));
             self.seen = None;
-            if let Some(app) = self.unseen() {
+            let unseen = self.unseen();
+            if unseen.is_none() {
+                // They tell of a dialog by its title and its text.
+                parts.extend(self.reflexes.look(cfg.behavior.reflexes).into_iter().map(Part::Text));
+            }
+            if let Some(app) = unseen {
                 self.want_look = false;
                 self.listed.clear();
                 self.listed_in = None;

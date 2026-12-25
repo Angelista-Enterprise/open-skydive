@@ -582,7 +582,12 @@ impl Target {
             Input::Text(t) => format!("Type {} on {name}", quoted(&shown(t))),
             Input::Over => "Scroll".into(),
         };
-        let place = if self.screen.is_empty() { String::new() } else { format!(" in {}", self.screen) };
+        // The question is shown, logged and given to Gnomon: it does not name the page of a private window.
+        let place = match self.screen.split_once(" | ") {
+            Some((app, title)) => format!(" in {}", window_named(app, title)),
+            None if self.screen.is_empty() => String::new(),
+            None => format!(" in {}", self.screen),
+        };
         let held = self.command().or(self.held.as_deref());
         let text = match shown(held.unwrap_or(&self.wrote)) {
             t if t.is_empty() || matches!(input, Input::Text(_)) => String::new(),
