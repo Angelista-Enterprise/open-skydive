@@ -664,10 +664,13 @@ pub fn is_private(window: &str) -> bool {
     window.split_once(" | ").is_some_and(|(_, title)| title == PRIVATE_WINDOW)
 }
 
-/// The app in front when its window is not for the model: a private one, or one the hands never touch (`never`).
-pub fn unseen<'a>(window: &'a str, to: &Target, never: &[String]) -> Option<&'a str> {
+/// What is in front when the model may not see it: a private window, or an app or a site the hands never touch (`never`).
+pub fn unseen(window: &str, to: &Target, never: &[String]) -> Option<String> {
     let app = window.split(" | ").next().unwrap_or(window);
-    (is_private(window) || listed(&to.place(), never).is_some()).then_some(app)
+    if is_private(window) {
+        return Some(format!("a private window of {app}"));
+    }
+    listed(&to.place(), never).map(|_| format!("an app or a site that the user never lets you touch ({app})"))
 }
 
 /// How [`Target::screen`] names a window.

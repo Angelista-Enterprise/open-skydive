@@ -99,20 +99,20 @@ impl Agent {
         text
     }
 
-    /// The app in front when the model may not read its window ([`crate::guard::unseen`]).
+    /// What is in front when the model may not see it ([`crate::guard::unseen`]).
     pub(super) fn unseen(&self) -> Option<String> {
         let window = ax::screen_key(None)?;
         // Docklane's tiles name every window, private ones too, and Gnomon's panel asks the owner.
         if crate::apps::front_bundle().is_some_and(|b| crate::guard::kept_out(&b)) {
-            return window.split(" | ").next().map(Into::into);
+            return Some(format!("an app that only the user uses ({})", window.split(" | ").next().unwrap_or_default()));
         }
-        crate::guard::unseen(&window, &ax::reached(None), &self.shared.config.read().behavior.never_apps).map(Into::into)
+        crate::guard::unseen(&window, &ax::reached(None), &self.shared.config.read().behavior.never_apps)
     }
 
     /// What is around the list, with nothing of a window that the model may not read.
     pub(super) fn around(&self) -> Around {
         match self.unseen() {
-            Some(app) => Around { window: Some(format!("{app} | not shown")), ..Default::default() },
+            Some(what) => Around { window: Some(format!("{what} | not shown")), ..Default::default() },
             None => Around::read(ax::screen_key(None)),
         }
     }

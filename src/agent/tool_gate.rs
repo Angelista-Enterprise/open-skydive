@@ -32,6 +32,11 @@ const READ_AGAIN: &str = "not run: since you read this page it can be another on
 /// How many answers are kept: a control is looked up in the newest one that lists it.
 const ANSWERS: usize = 20;
 
+/// Whether a tool reads what is on the screen, as Gnomon's `look` does.
+pub(super) fn sees_the_screen(tool: &str) -> bool {
+    words(tool).iter().any(|w| matches!(w.as_str(), "look" | "screen" | "screenshot" | "window" | "windows"))
+}
+
 /// What the calls so far said of the pages they work in.
 #[derive(Default)]
 pub(super) struct Seen {
@@ -48,6 +53,10 @@ impl Seen {
     /// Whether a call goes, waits for the owner or never goes, and what the question says of it.
     pub fn judge(&self, tool: &McpTool, args: &Value, never: &[String], sends: bool) -> (Verdict, Option<String>) {
         for (key, s) in strings("", args) {
+            let app = Action::OpenApp { name: s.into() };
+            if let Some(why) = guard::keep_out(&app, never, |_, _| None, Vec::new).filter(|_| key == "app") {
+                return (Verdict::Block(why), None);
+            }
             if key != "url" && (!s.contains("://") || s.trim().contains(char::is_whitespace)) {
                 continue;
             }
@@ -382,6 +391,8 @@ mod tests {
         let there = on("- Page URL: https://web.whatsapp.com/\n- textbox \"Name\" [ref=e2]\n- link \"Mira\" [ref=e3]");
         assert!(refused(&there, "browser_click", json!({"target": "e3"})) && refused(&there, "browser_type", json!({"target": "e2", "text": "hi"})));
         assert!(refused(&there, "browser_press_key", json!({"key": "Tab"})) && !refused(&there, "browser_navigate_back", json!({})));
+        assert!(refused(&seen, "look", json!({"app": "WhatsApp"})) && !refused(&seen, "look", json!({"app": "Notes", "query": "WhatsApp"})));
+        assert!(["look", "take_screenshot", "get-window"].iter().all(|t| sees_the_screen(t)) && !sees_the_screen("recall"));
         // A page of which nothing tells the address.
         assert!(waits(&on("- link \"Mira\" [ref=e3]"), "click", json!({"ref": "e3"})));
     }

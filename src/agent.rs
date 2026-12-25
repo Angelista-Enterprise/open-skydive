@@ -2148,6 +2148,9 @@ impl Agent {
     /// The gate for another program's tool (`tool_gate`): it waits for the owner's OK before one that sends, deletes or
     /// changes something. Some: it is not run, with what the model is told.
     fn review_tool(&mut self, tool: &mcp::McpTool, args: &serde_json::Value, desc: &str) -> Option<(String, After)> {
+        if let Some(app) = tool_gate::sees_the_screen(&tool.name).then(|| self.unseen()).flatten() {
+            return Some((format!("not run: {}", crate::textmode::not_shown(&app)), After::Continue));
+        }
         let plain = mcp_args(tool, args).unwrap_or_default();
         let (verdict, what) = {
             let b = &self.shared.config.read().behavior;

@@ -801,6 +801,17 @@ fn a_tool_that_sends_or_deletes_waits_for_a_yes() {
     a.tools.ran(&tool("browser_snapshot"), &json!({}), Some("- Page URL: https://web.whatsapp.com/\n- link \"Mira\" [ref=e3]"));
     let (no, asked) = with_owner(&mut a, &tx, Some(true), |a| a.review_tool(&tool("browser_click"), &json!({"target": "e3"}), "click"));
     assert!(no.is_some_and(|(said, _)| said.contains("never lets you touch WhatsApp")) && asked.is_empty(), "{asked:?}");
+    // What the model may not see here, another program does not tell it.
+    let mut looks = |on: Screen| {
+        show(on);
+        a.review_tool(&tool("look"), &json!({}), "look").map(|(said, _)| said)
+    };
+    let shop = |title: &str| Screen { app: "Google Chrome", title: title.into(), ..page(SHOP, "AXTextArea", "") };
+    assert!(looks(shop("BOX-484 - Google Chrome")).is_none());
+    assert!(looks(shop("BOX-484 - Google Chrome (Incognito)")).is_some_and(|s| s.starts_with("not run: ") && s.contains("a private window of Google Chrome")));
+    let web = Screen { page: Some("https://web.whatsapp.com/"), ..shop("Mira - Google Chrome") };
+    assert!(looks(web).is_some_and(|s| s.contains("never lets you touch") && !s.contains("private") && !s.contains("Mira")));
+    assert!(a.review_tool(&tool("list_channels"), &json!({}), "list").is_none(), "one that does not read the screen");
 }
 
 /// End to end against a tiny browser server, that answers with the page and with each call it got.
