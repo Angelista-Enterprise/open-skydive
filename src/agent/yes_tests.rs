@@ -643,7 +643,8 @@ fn a_private_window_and_an_app_that_is_never_touched_are_not_read() {
     };
     let whatsapp = Screen { app: "WhatsApp", bundle: "net.whatsapp.WhatsApp", ..chrome("Marzipan with Mira") };
     let web = Screen { page: Some("https://web.whatsapp.com/"), ..chrome("Marzipan with Mira - Google Chrome") };
-    for on in [chrome("Marzipan - Google Chrome (Incognito)"), whatsapp, web] {
+    let docklane = Screen { app: "Docklane", bundle: "io.github.mertdurukan.docklane", page: None, ..chrome("") };
+    for on in [chrome("Marzipan - Google Chrome (Incognito)"), whatsapp, web, docklane] {
         let said = sees(on.clone());
         assert!(said.starts_with("Some") && !said.to_lowercase().contains("marzipan"), "{said}");
     }

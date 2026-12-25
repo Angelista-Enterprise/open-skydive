@@ -102,6 +102,10 @@ impl Agent {
     /// The app in front when the model may not read its window ([`crate::guard::unseen`]).
     pub(super) fn unseen(&self) -> Option<String> {
         let window = ax::screen_key(None)?;
+        // Docklane's tiles name every window, private ones too, and Gnomon's panel asks the owner.
+        if crate::apps::front_bundle().is_some_and(|b| crate::guard::kept_out(&b)) {
+            return window.split(" | ").next().map(Into::into);
+        }
         crate::guard::unseen(&window, &ax::reached(None), &self.shared.config.read().behavior.never_apps).map(Into::into)
     }
 
