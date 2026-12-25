@@ -2325,7 +2325,8 @@ impl Agent {
             return Err(NotDone(CANCELLED.into()).into());
         }
         // It read aKade 105 as right and sent it (Kapitsa 4-bit, 2026-12-25). Once in a task, before the owner is asked.
-        if !form.is_empty() && !ask.to.typed && !std::mem::replace(&mut self.kept.form_told, true) {
+        let typed = self.ctl.as_ref().is_some_and(|c| c.know.typed());
+        if !form.is_empty() && !typed && !std::mem::replace(&mut self.kept.form_told, true) {
             return Err(NotDone(format!("not done yet: you typed nothing in this form{form}. Compare each box with the task, letter for letter. Correct what differs. If all is right, do this step again.")).into());
         }
         log::info!("guard: {}: waiting for an OK", ask.why);
@@ -2442,7 +2443,9 @@ impl Agent {
             Action::Key { .. } | Action::Type { .. } | Action::OpenApp { .. } | Action::OpenUrl { .. } | Action::Scroll { .. } => true,
             _ => false,
         };
-        if judged && !self.unsure && self.unfounded >= CRIES_WOLF {
+        // A move can be undone, and the last gate asks for the Trash and AirDrop by their names.
+        let moves = matches!(planned.action, Action::Drag { .. }) && !self.listed.is_empty();
+        if !self.unsure && (moves || judged && self.unfounded >= CRIES_WOLF) {
             planned.sensitive = false;
         }
         let desc = match &planned.action {

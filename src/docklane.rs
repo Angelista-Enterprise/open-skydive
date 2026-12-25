@@ -16,7 +16,7 @@ const LIST_WAIT: Duration = Duration::from_millis(300);
 const FOCUS_WAIT: Duration = Duration::from_secs(2);
 /// Said when the task names a document and no window has that name: Kapitsa 4-bit brought an “Untitled” to the front and
 /// called it the document it was sent for (2026-12-25).
-const NOT_OPEN: &str = "The document that the task names is not open: this is another one. The task is not done: open the document (cmd+o), or call done and say that you did not find it.";
+const NOT_OPEN: &str = "The document that the task names is not open: this is another one. The task is not done. Look for it one time in one place (cmd+o). Not there: call done and say that you did not find it.";
 /// Words before the name of a document.
 const DOCUMENT: [&str; 8] = ["document", "file", "note", "sheet", "presentation", "bestand", "notitie", "presentatie"];
 /// Windows named to the model at most.

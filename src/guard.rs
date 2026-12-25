@@ -644,7 +644,7 @@ pub fn last_look(input: Input, to: &Target, never: &[String], sends: bool) -> Ve
         Input::Press(said) => [&to.name, said].into_iter().find(|n| to.sends_by(n)).map(click).or(to.ends_form().then(|| click(&to.name))).or(to.nameless().then(|| NO_NAME.into())),
         _ if !sends => None,
         Input::Drop => {
-            let trash = words(&to.name).iter().any(|w| matches!(w.as_str(), "trash" | "bin" | "prullenmand"));
+            let trash = words(&to.name).iter().any(|w| matches!(w.as_str(), "trash" | "bin" | "prullenmand" | "airdrop"));
             let why = (trash || to.sends_by(&to.name)).then(|| format!("Drop it on \u{201c}{}\u{201d}", to.name.trim()));
             why.or(to.nameless().then(|| NO_NAME.into()))
         }

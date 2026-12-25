@@ -775,8 +775,10 @@ fn a_task_in_a_private_app_leaves_no_text_on_disk() {
 fn a_drop_on_the_trash_waits_for_a_yes() {
     let on = |name: &str| Screen { app: "Dock", bundle: "com.apple.dock", under: el("AXDockItem", name), ..Screen::default() };
     let step = call("drag", json!({"x1": 100, "y1": 100, "x2": 500, "y2": 500}));
-    for (name, yes, questions, moves) in [("Trash", false, 1, 0), ("Trash", true, 1, 2), ("Downloads", false, 0, 2)] {
+    let step = ToolCall { args: json!({"x1": 100, "y1": 100, "x2": 500, "y2": 500, "sensitive": true, "reason": "a move"}), ..step };
+    for (name, yes, questions, moves) in [("Trash", false, 1, 0), ("AirDrop", false, 1, 0), ("Trash", true, 1, 2), ("Downloads", false, 0, 2)] {
         let (mut a, tx) = agent(on(name));
+        a.listed = vec![el("AXRow", "lid.txt").unwrap()];
         let (_, asked) = with_owner(&mut a, &tx, Some(yes), |a| a.execute_inner(&step));
         assert_eq!((asked.len(), hands(&a).len()), (questions, moves), "{name}: {asked:?} {:?}", hands(&a));
     }

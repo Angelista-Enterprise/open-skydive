@@ -73,6 +73,11 @@ impl Known {
         self.wrote.clear();
     }
 
+    /// Whether the task that runs typed something.
+    pub fn typed(&self) -> bool {
+        self.in_task
+    }
+
     /// Another step begins. `hide`: the task's exact text.
     pub fn new_step(&mut self, hide: Option<String>) {
         (self.flag, self.pass, self.hide) = (None, None, hide);
