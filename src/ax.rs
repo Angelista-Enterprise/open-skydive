@@ -925,6 +925,8 @@ pub mod made_up {
         pub beside: Option<Box<Screen>>,
         /// A text box without the keyboard.
         pub idle: Option<(Element, String)>,
+        /// The other controls of the window.
+        pub others: Vec<Element>,
     }
 
     impl Screen {
@@ -1387,7 +1389,7 @@ mod mac {
     fn read_window() -> ((Vec<Element>, bool), bool) {
         #[cfg(test)]
         if let Some(s) = super::made_up::screen() {
-            return ((s.under.into_iter().collect(), false), false);
+            return ((s.under.into_iter().chain(s.others).collect(), false), false);
         }
         let win = front_window();
         let areas = win.as_ref().map(content_areas).unwrap_or_default();

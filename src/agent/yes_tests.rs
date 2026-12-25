@@ -541,6 +541,19 @@ fn a_question_says_which_of_the_buttons_with_one_name() {
 }
 
 #[test]
+fn a_question_about_a_form_shows_what_stands_in_it() {
+    let field = |label: &str| el("AXTextField", label).unwrap();
+    let asked = |others: Vec<ax::Element>| {
+        let (mut a, tx) = agent(Screen { under: el("AXButton", "Send"), others, ..page(SHOP, "AXButton", "Send") });
+        with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&click())).1.remove(0).description
+    };
+    let bar = field("Address and search bar: puzzlebox-studio.example");
+    let said = asked(vec![bar.clone(), field("Street: aKade 105"), field("City: Breda")]);
+    assert!(said.contains(", with “Street: aKade 105”, “City: Breda”") && !said.contains("search bar"), "{said}");
+    assert!(!asked(vec![bar, field("City: Breda")]).contains("with"), "one box is no form");
+}
+
+#[test]
 fn a_model_that_flags_everything_is_not_believed_and_the_real_button_still_asks() {
     let row = |role: &str, label: &str| el(role, label).unwrap();
     let on = |e: &ax::Element| Screen { under: Some(e.clone()), ..page(SHOP, "AXTextArea", "Text") };

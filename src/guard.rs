@@ -489,6 +489,13 @@ impl Target {
         text.lines().any(|l| shell_asks(l, false).is_some() && rest(l).is_some_and(|prompt| shell_asks(prompt, true).is_none()))
     }
 
+    /// Whether a drop here is still the one that was judged before the drag. Not by its place: the Dock makes an icon larger
+    /// under the pointer. In Finder a row under a dragged file reads with no name, so in the same window that is the same.
+    pub fn still(&self, before: &Target) -> bool {
+        (&self.app, self.window) == (&before.app, before.window)
+            && ((&self.role, &self.name) == (&before.role, &before.name) || self.name.trim().is_empty() && !self.nameless())
+    }
+
     /// A button that says nothing of what it does.
     fn nameless(&self) -> bool {
         matches!(self.role.as_str(), "AXButton" | "AXMenuItem") && self.name.trim().is_empty()
@@ -1033,6 +1040,16 @@ mod tests {
         let long = shown(&"lid ".repeat(1100));
         assert!(long.chars().count() < 4000 && long.contains("499 more letters") && cut(&long), "{long}");
         assert!(cut(&crate::place::given("Hi Mira")) && !cut("Click \u{201c}Send\u{201d}"));
+    }
+
+    #[test]
+    fn a_row_without_a_name_under_a_dragged_file_is_the_same_place() {
+        let at = |role: &str, name: &str, window| Target { app: "Finder".into(), window: Some(window), role: role.into(), name: name.into(), ..Target::default() };
+        let done = at("AXTextField", "done", 3);
+        assert!(done.still(&done) && at("AXRow", "", 3).still(&done));
+        for other in [at("AXTextField", "Trash", 3), at("AXRow", "", 4), at("AXButton", "", 3)] {
+            assert!(!other.still(&done), "{other:?}");
+        }
     }
 
     #[test]

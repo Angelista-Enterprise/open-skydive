@@ -598,10 +598,8 @@ impl Controller {
         // The target shows that it takes the drop before the button is let go.
         std::thread::sleep(DROP_PAUSE);
         let end = self.cursor();
-        // Not its place: the Dock makes an icon larger under the pointer.
-        let same = |now: &Target| (&now.app, now.window, &now.role, &now.name) == (&agreed.app, agreed.window, &agreed.role, &agreed.name);
         let free = self.judge(Input::Drop, Some(end)).and_then(|(now, why)| {
-            if same(&now) || self.know.own || !asked && why.is_none() {
+            if now.still(&agreed) || self.know.own || !asked && why.is_none() {
                 return Ok(());
             }
             let to = self.look(Some(end));

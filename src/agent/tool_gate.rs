@@ -24,8 +24,10 @@ const LOOKS: &[&str] = &[
     "go", "back", "tab", "tabs", "hover", "scroll", "wheel", "resize", "console", "network", "resolve", "docs", "tree", "info", "convert",
     "thinking", "sequentialthinking",
 ];
-/// Tools that change only a note, a folder or a window of this Mac, and Gnomon's that only read.
-const OWN: &[&str] = &["now", "recall", "self", "create_entities", "create_relations", "add_observations", "open_nodes", "create_directory", "browser_close"];
+/// Gnomon's tools that only read, whatever the model flags.
+pub(super) const READS: &[&str] = &["now", "recall", "self", "look", "find"];
+/// Tools that change only a note, a folder or a window of this Mac.
+const OWN: &[&str] = &["create_entities", "create_relations", "add_observations", "open_nodes", "create_directory", "browser_close"];
 
 const READ_AGAIN: &str = "not run: since you read this page it can be another one, and its marks too. Read it again (a snapshot), then use the new mark.";
 
@@ -77,7 +79,7 @@ impl Seen {
         let risky = |w: &String| RISKY.iter().any(|r| w.starts_with(r) && w.len() <= r.len() + 2);
         let any = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
         let acts = self.acts(tool, args);
-        let own = OWN.contains(&tool.name.as_str());
+        let own = OWN.contains(&tool.name.as_str()) || READS.contains(&tool.name.as_str());
         if words.iter().any(risky) || !own && (any(CHANGES) || acts.is_empty() && !any(LOOKS)) {
             return (Verdict::Confirm(format!("{} can send, change or delete something", tool.name)), None);
         }

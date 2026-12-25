@@ -279,6 +279,8 @@ struct Kept {
     refused: Vec<String>,
     /// The model tried one of these again: the task ends.
     no_again: bool,
+    /// The model clicked a text box in this task.
+    box_clicked: bool,
 }
 
 impl Kept {
@@ -1192,6 +1194,12 @@ impl Agent {
                     let told = self.kept.dock.tell(&said.join("\n"), &mut parts);
                     self.kept.windows.extend(told);
                 }
+                let window = ax::screen_key(None).unwrap_or_default();
+                if let Some((app, title)) = window.split_once(" | ").filter(|_| self.unseen().is_none())
+                    && let Some(no) = docklane::not_open(&said.join("\n"), app, title)
+                {
+                    parts.push(Part::Text(format!("The window in front is \u{201c}{title}\u{201d}. {no}")));
+                }
             }
             self.been.extend(crate::apps::front());
             self.note_window();
@@ -1390,6 +1398,13 @@ impl Agent {
                 self.show_reply(SAID_NO, false);
                 self.asked = true;
                 return Ok(());
+            }
+            // The text is ready and the model clicked its box, but it writes a text of its own in its reply (Kapitsa 4-bit).
+            if talked && self.kept.box_clicked && self.kept.exact.is_some() && self.kept.placed_in.is_none() && self.in_a_box() {
+                let put = ToolCall { id: "ready".into(), name: "type_text".into(), args: serde_json::json!({"text": place::PLACEHOLDER}) };
+                let (said, _) = self.act(&put, false);
+                self.nudge = Some(format!("You called no tool, so the ready text was put in the box for you: {said}\nIf nothing else of the task is left, call done."));
+                continue;
             }
             if talked && !self.prodded {
                 self.prodded = true;
@@ -2199,7 +2214,7 @@ impl Agent {
                 return Some((why, After::Continue));
             }
             Verdict::Confirm(why) | Verdict::Review(why) => why,
-            Verdict::Allow if mcp_flagged(args) && self.unfounded < CRIES_WOLF => format!("The model says that {} sends, changes or deletes something", tool.name),
+            Verdict::Allow if mcp_flagged(args) && self.unfounded < CRIES_WOLF && !tool_gate::READS.contains(&tool.name.as_str()) => format!("The model says that {} sends, changes or deletes something", tool.name),
             Verdict::Allow => return None,
         };
         let reason = args.get("reason").and_then(|v| v.as_str()).map(str::to_string).unwrap_or(why);
@@ -2296,6 +2311,9 @@ impl Agent {
         let which = which.map(|w| format!(" at \u{201c}{w}\u{201d}")).unwrap_or_default();
         let key = format!("{:?} {} {}{which}", ask.to.window, ask.to.app, if ask.to.name.is_empty() { &ask.what } else { &ask.to.name });
         ask.what.push_str(&which);
+        if ask.at.is_some() && ask.to.page {
+            ask.what.push_str(&self.form());
+        }
         // Return sends the same text that the Send button does.
         let text = ask.to.held.as_ref().filter(|t| !t.trim().is_empty()).map(|t| format!("{:?} sends {t}", ask.to.window));
         if self.kept.refused.contains(&key) || text.as_ref().is_some_and(|t| self.kept.refused.contains(t)) {
@@ -2391,6 +2409,7 @@ impl Agent {
             self.digits_told = true;
             return ("not clicked: enter numbers by typing them with type_text, not by clicking digit buttons one at a time (a digit gets lost that way). Type each step with its own =, in order: {\"text\": \"12+34=*5=\"} adds 12 and 34, then multiplies the result by 5. If this app takes no typing, click the digit again.".into(), After::Continue);
         }
+        self.kept.box_clicked |= call.name == "click" && crate::textmode::on_text_box(call, &self.listed);
         let mut planned = match tools::parse(call) {
             Ok(p) => p,
             Err(e) => {
@@ -2561,6 +2580,26 @@ impl Agent {
                 (format!("error: {e:#}"), After::Continue)
             }
         }
+    }
+
+    /// Whether a text box has the keyboard that is not for a search or an address.
+    fn in_a_box(&self) -> bool {
+        let to = ax::reached(None);
+        ax::takes_text(&to.role) && !to.searches()
+    }
+
+    /// What stands in the boxes of the page's form, for the question about its button: “Send” alone does not say that the
+    /// address is wrong.
+    fn form(&self) -> String {
+        let (listed, _) = self.read_list();
+        let boxes: Vec<String> = listed
+            .iter()
+            .filter(|e| ax::takes_text(&e.role) && e.label.contains(": "))
+            .filter(|e| !guard::Target { role: e.role.clone(), name: e.label.split(": ").next().unwrap_or_default().into(), page: true, ..Default::default() }.searches())
+            .take(8)
+            .map(|e| format!("\u{201c}{}\u{201d}", guard::shown(&e.label)))
+            .collect();
+        if boxes.len() < 2 { String::new() } else { format!(", with {}", boxes.join(", ")) }
     }
 
     /// Puts the task's exact text in the focused box and reads it back: only this makes `placed` true.
