@@ -34,15 +34,29 @@ pub struct Link {
     path: PathBuf,
     /// The title a window has for a screen reader.
     title: fn(&Window) -> Option<String>,
+    /// It gave no answer in time: this task goes on without it, and does not wait for it again.
+    hangs: std::cell::Cell<bool>,
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Self::to(dirs::data_dir().unwrap_or_default().join("Docklane/link.sock"), |w| ax::window_title(w.pid, w.id))
+    }
 }
 
 impl Link {
-    pub fn live() -> Self {
-        Link { path: dirs::data_dir().unwrap_or_default().join("Docklane/link.sock"), title: |w| ax::window_title(w.pid, w.id) }
+    fn to(path: PathBuf, title: fn(&Window) -> Option<String>) -> Self {
+        Link { path, title, hangs: Default::default() }
     }
 
     fn ask(&self, req: Value, wait: Duration) -> Option<Value> {
-        bridge::ask_socket(&self.path, &req, wait).ok().filter(|r| r["ok"] == true)
+        if self.hangs.get() {
+            return None;
+        }
+        let began = std::time::Instant::now();
+        let answer = bridge::ask_socket(&self.path, &req, wait);
+        self.hangs.set(answer.is_err() && began.elapsed() >= wait / 2);
+        answer.ok().filter(|r| r["ok"] == true)
     }
 
     /// Every open window, last used first.
@@ -182,7 +196,7 @@ mod tests {
                 open.push(conn);
             }
         });
-        (Link { path, title }, rx)
+        (Link::to(path, title), rx)
     }
 
     fn window(id: u32, app: &str, title: &str) -> Value {
@@ -217,8 +231,8 @@ mod tests {
         let refused = socket();
         drop(UnixListener::bind(&refused).unwrap());
         let links = [
-            ("no file", Link { path: socket(), title }),
-            ("refused", Link { path: refused, title }),
+            ("no file", Link::to(socket(), title)),
+            ("refused", Link::to(refused, title)),
             ("an error", fake(|_| Some(json!({"ok": false, "error": "bad request"}).to_string())).0),
             ("not JSON", fake(|_| Some("hello".into())).0),
             ("other windows", fake(|_| Some(json!({"ok": true, "windows": [{"id": "a"}]}).to_string())).0),
@@ -239,6 +253,13 @@ mod tests {
             assert!(link.open(&[], &[], "slack", task, |_| anyhow::bail!("no application")).is_err(), "{why}");
             assert!(began.elapsed() < Duration::from_secs(2), "{why}: {:?}", began.elapsed());
         }
+        // One that hangs is asked one time in a task.
+        let (link, asked) = fake(|_| None);
+        for _ in 0..3 {
+            link.open(&[], &[], "slack", "", |_| Ok(())).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(asked.try_iter().count(), 1);
     }
 
     #[test]

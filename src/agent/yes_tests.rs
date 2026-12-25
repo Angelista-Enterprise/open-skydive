@@ -106,6 +106,28 @@ fn click() -> ToolCall {
 }
 
 #[test]
+fn a_call_with_broken_arguments_is_not_run() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for args in [r#"{"summary": "all"#, r#"{"summary": "all"}"#] {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0; 65536]).unwrap();
+            let call = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "function": {"name": "done", "arguments": args}}]}}]});
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {call}\n\ndata: [DONE]\n\n").unwrap();
+        }
+    });
+    let (mut a, _tx) = agent(slack());
+    let model = ModelConfig { base_url, ..ModelConfig::default() };
+    let mut turn = || a.stream_turn(&model, "sys", &[], Some(vec![Message::user_text("go")])).unwrap();
+    let (_, ran, after) = turn();
+    assert!(ran[0].1.starts_with("error: not run") && ran[0].0.args == json!({}) && after == After::Continue, "{ran:?}");
+    assert!(!turn().1[0].1.starts_with("error: not run"), "whole ones run");
+    server.join().unwrap();
+}
+
+#[test]
 fn a_countdown_is_no_yes_and_the_sending_after_it_still_asks() {
     // “shutdown” counts down as a command; then the line break sends it to Mira.
     let text = call("type_text", json!({"text": "The server shutdown is at 18:00\n"}));

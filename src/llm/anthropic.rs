@@ -217,7 +217,7 @@ impl ChatModel for Anthropic {
                             let args = if b.json.trim().is_empty() {
                                 json!({})
                             } else {
-                                serde_json::from_str(&b.json).unwrap_or(json!({}))
+                                serde_json::from_str(&b.json).unwrap_or(Value::Null)
                             };
                             let call = ToolCall { id: b.id, name: b.name, args };
                             turn.calls.push(call.clone());

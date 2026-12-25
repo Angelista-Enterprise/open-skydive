@@ -32,6 +32,7 @@ pub enum Part {
 pub struct ToolCall {
     pub id: String,
     pub name: String,
+    /// An object. Null: they came as broken JSON, and the call must not run.
     pub args: Value,
 }
 

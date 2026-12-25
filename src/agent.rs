@@ -255,6 +255,7 @@ struct Kept {
     window_told: bool,
     /// The open windows the model was told of (`crate::docklane`).
     windows: Vec<docklane::Window>,
+    dock: docklane::Link,
 }
 
 impl Kept {
@@ -765,7 +766,7 @@ impl Agent {
                 None => open_target(url),
             },
             crate::instant::Cmd::Open(app) => {
-                let r = docklane::Link::live().open(&[], &[], app, text, open_app).map(drop);
+                let r = docklane::Link::default().open(&[], &[], app, text, open_app).map(drop);
                 if r.is_ok() {
                     crate::apps::wait_front(app, Duration::from_secs(3));
                 }
@@ -1151,7 +1152,8 @@ impl Agent {
             if !said.is_empty() {
                 self.been.clear();
                 if !cfg.privacy.private_mode && !guiding(cfg) {
-                    self.kept.windows.extend(docklane::Link::live().tell(&said.join("\n"), &mut parts));
+                    let told = self.kept.dock.tell(&said.join("\n"), &mut parts);
+                    self.kept.windows.extend(told);
                 }
             }
             self.been.extend(crate::apps::front());
@@ -1486,9 +1488,13 @@ impl Agent {
                             log::debug!("thinking: {t}");
                         }
                     }
-                    Ok(Ev::Call(c)) => {
+                    Ok(Ev::Call(mut c)) => {
                         if after != After::Continue {
                             continue; // ignore calls after done/interrupt
+                        }
+                        let unread = c.args.is_null();
+                        if unread {
+                            c.args = serde_json::json!({});
                         }
                         if narrating {
                             narrating = false;
@@ -1500,7 +1506,9 @@ impl Agent {
                         // 2026-12-19). The next turn shows the change first. A turn with a picture too: it is as old.
                         let unseen = matches!(c.name.as_str(), "open_app" | "open_url" | "quit_app" | "done")
                             && executed.iter().any(|(p, _)| acts(&p.name));
-                        let (result, a) = if unseen {
+                        let (result, a) = if unread {
+                            (self.answered(&c, "error: not run, the arguments were broken JSON. Send the whole call again.".into()), After::Continue)
+                        } else if unseen {
                             let r = "not run: you have not seen what your last action did. The next turn shows the screen: check the result there, then go on.";
                             (self.answered(&c, r.to_string()), After::Continue)
                         } else {
@@ -2810,7 +2818,7 @@ impl Agent {
                 ok("ok")
             }
             Action::OpenApp { name } => {
-                let (name, other) = &docklane::Link::live().open(&self.kept.windows, &self.been, name, &self.repeats.said, open_app)?;
+                let (name, other) = &self.kept.dock.open(&self.kept.windows, &self.been, name, &self.repeats.said, open_app)?;
                 if crate::apps::is_browser(name) {
                     self.browser = Some(name.clone());
                 }

@@ -222,7 +222,7 @@ fn collect_calls(v: &Value, counter: &mut usize, out: &mut Vec<ToolCall>) {
                     .cloned()
                     .unwrap_or(Value::Object(Default::default()));
                 if let Value::String(s) = &args {
-                    args = serde_json::from_str(s).unwrap_or(Value::Object(Default::default()));
+                    args = if s.trim().is_empty() { Value::Object(Default::default()) } else { serde_json::from_str(s).unwrap_or(Value::Null) };
                 }
                 *counter += 1;
                 out.push(ToolCall {

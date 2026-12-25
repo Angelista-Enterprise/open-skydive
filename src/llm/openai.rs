@@ -250,7 +250,7 @@ fn finish_call(p: &mut PartialCall, idx: u64) -> Option<ToolCall> {
     } else {
         serde_json::from_str(&p.args).unwrap_or_else(|e| {
             log::warn!("bad tool arguments ({e}): {}", p.args);
-            json!({})
+            Value::Null
         })
     };
     Some(ToolCall {
