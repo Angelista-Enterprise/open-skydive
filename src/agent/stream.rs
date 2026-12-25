@@ -368,8 +368,43 @@ impl Agent {
         let ms = self.live.turn_at.take().map_or(0, |t| t.elapsed().as_millis() as u64);
         let events = self.live.events.take();
         let line = slice(self.live.task, events.as_deref(), &std::mem::take(&mut self.live.list), turn, executed, ms);
-        if !cfg!(test) {
-            append(&crate::config::Config::data_dir().join("slices.jsonl"), &line.to_string(), SLICES_MAX_BYTES);
+        self.unsaved.get_or_insert_default().slices.push(line.to_string());
+    }
+
+    /// What a task said, saw and clicked goes to disk when it ends, and nothing of it when it was in a private place.
+    pub(super) fn save_task(&mut self) {
+        let Some(u) = self.unsaved.take() else { return };
+        let private = self.shared.private.load(Ordering::SeqCst);
+        if private {
+            self.log("system", "A task in a private app or window: nothing of it is kept.");
+        } else {
+            for (role, text) in &u.said {
+                self.log(role, text);
+            }
+            if !cfg!(test) {
+                for line in &u.slices {
+                    append(&crate::config::Config::data_dir().join("slices.jsonl"), line, SLICES_MAX_BYTES);
+                }
+            }
+        }
+        for mut e in u.timings {
+            if private {
+                e.target.clear();
+            }
+            crate::timings::record(&e);
+        }
+    }
+
+    /// Looks whether the task is in a private place now. Once it was, it stays private to its end.
+    pub(super) fn note_private(&self) {
+        if self.shared.private.load(Ordering::SeqCst) {
+            return;
+        }
+        let never = self.shared.config.read().behavior.never_apps.clone();
+        let there = |what: &str| crate::guard::unwritten(what, &never);
+        let window = crate::ax::screen_key(None).unwrap_or_default();
+        if crate::guard::is_private(&window) || crate::apps::front_bundle().is_some_and(|b| there(&b)) || there(&crate::ax::reached(None).place()) {
+            self.shared.private.store(true, Ordering::SeqCst);
         }
     }
 }

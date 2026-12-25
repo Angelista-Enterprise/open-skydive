@@ -59,9 +59,16 @@ pub fn start(shared: Arc<Shared>, agent: Sender<AgentCmd>) {
     let _ = std::thread::Builder::new().name("bridge".into()).spawn(move || {
         for conn in listener.incoming().flatten() {
             let (shared, agent) = (shared.clone(), agent.clone());
-            let _ = std::thread::Builder::new().name("bridge-conn".into()).spawn(move || serve(conn, &shared, &agent, crate::signer::answers));
+            let _ = std::thread::Builder::new().name("bridge-conn".into()).spawn(move || serve(conn, &shared, &agent, may_answer));
         }
     });
+}
+
+/// Who gives the owner's answer: Gnomon. In a test build a script too (`scripts/screen-round.mjs`), and its yes only on a
+/// page of this Mac.
+#[cfg(unix)]
+fn may_answer(conn: &std::os::unix::net::UnixStream, yes: bool) -> bool {
+    crate::signer::answers(conn, yes) || cfg!(feature = "bench") && (!yes || crate::ax::reached(None).site.as_deref() == Some("127.0.0.1"))
 }
 
 /// Answers one program until it goes. `may` says whether it may give the owner's yes (true) or no (false).
@@ -291,7 +298,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 reply["ended"] = json!(ended);
             }
             if let Some((id, bundle)) = shared.window.lock().as_ref() {
-                reply["window"] = json!({"id": id, "bundle": bundle});
+                reply["window"] = json!({"id": id, "bundle": bundle, "private": shared.private.load(std::sync::atomic::Ordering::SeqCst)});
             }
             reply
         }
@@ -607,7 +614,7 @@ mod tests {
             assert!(status().get("window").is_none(), "not known yet");
             shared.works_in(Some((id, "com.example.studio".into())));
             gnomon();
-            let window = json!({"id": id, "bundle": "com.example.studio"});
+            let window = json!({"id": id, "bundle": "com.example.studio", "private": false});
             assert_eq!(status()["window"], window);
             // As the agent ends a task: nothing runs any more, then it counts as done, and only then `wait` answers.
             shared.running.store(false, std::sync::atomic::Ordering::SeqCst);

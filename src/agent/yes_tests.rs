@@ -699,6 +699,39 @@ fn a_private_window_and_an_app_that_is_never_touched_are_not_read() {
 }
 
 #[test]
+fn a_task_in_a_private_app_leaves_no_text_on_disk() {
+    let dir = std::env::temp_dir().join(format!("osd-private-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kept = |name: &str, screens: &[Screen]| {
+        let path = dir.join(name);
+        let (mut a, _tx) = agent(slack());
+        a.transcript = Transcript::resume(true, &path);
+        a.unsaved = Some(Unsaved::default());
+        for on in screens {
+            show(on.clone());
+            a.log("action", "Typing BOX-484 is done");
+            a.note_private();
+        }
+        a.save_task();
+        (std::fs::read_to_string(path).unwrap(), a.shared.private.load(Ordering::SeqCst))
+    };
+    let shop = || page(SHOP, "AXTextArea", "Text");
+    let (text, private) = kept("shop", &[shop(), shop()]);
+    assert!(text.matches("BOX-484 is done").count() == 2 && !private, "{text}");
+    let web = Screen { page: Some("https://app.slack.com/client"), ..shop() };
+    let hidden = Screen { title: "BOX-484 \u{2014} Private Browsing".into(), ..shop() };
+    for (n, on) in [slack(), web, hidden].into_iter().enumerate() {
+        // Once is enough, also when it goes on somewhere else.
+        let (text, private) = kept(&n.to_string(), &[shop(), on, shop()]);
+        assert!(private && text.lines().count() == 1 && !text.contains("BOX-484"), "{text}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    for (task, there) in [("write to Mira in Slack", true), ("look in my mail", true), ("make a note in TextEdit", false)] {
+        assert_eq!(guard::unwritten(task, &[]), there, "{task}");
+    }
+}
+
+#[test]
 fn a_drop_on_the_trash_waits_for_a_yes() {
     let on = |name: &str| Screen { app: "Dock", bundle: "com.apple.dock", under: el("AXDockItem", name), ..Screen::default() };
     let step = call("drag", json!({"x1": 100, "y1": 100, "x2": 500, "y2": 500}));

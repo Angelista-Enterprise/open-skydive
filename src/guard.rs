@@ -678,6 +678,14 @@ pub fn unseen(window: &str, to: &Target, never: &[String]) -> Option<String> {
     listed(&to.place(), never).map(|_| format!("an app or a site that the user never lets you touch ({app})"))
 }
 
+/// Apps, and the sites that begin so, where a task leaves no text on disk: the owner's messages, mail and notes.
+const UNWRITTEN: [&str; 9] = ["WhatsApp", "Slack", "Messages", "MobileSMS", "Mail", "Outlook", "Notes", "wa.me", "Telegram"];
+
+/// Whether nothing of a task is written down once it is there: `what` is an app, its bundle id, a site, or the task.
+pub fn unwritten(what: &str, never: &[String]) -> bool {
+    listed(what, &UNWRITTEN.map(String::from)).or_else(|| listed(what, never)).is_some()
+}
+
 /// How [`Target::screen`] names a window.
 pub fn screen(app: &str, title: &str) -> String {
     let title = uncounted(title);

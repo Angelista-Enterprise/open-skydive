@@ -247,6 +247,15 @@ pub struct Agent {
     asked: bool,
     /// The apps this task was in.
     been: Vec<String>,
+    /// While a task runs, what it writes to disk when it ends (`save_task`).
+    unsaved: Option<Unsaved>,
+}
+
+#[derive(Default)]
+struct Unsaved {
+    said: Vec<(String, String)>,
+    slices: Vec<String>,
+    timings: Vec<crate::timings::Entry>,
 }
 
 /// What belongs to one task and goes with it.
@@ -596,6 +605,7 @@ impl Agent {
             tools: Default::default(),
             asked: false,
             been: Vec::new(),
+            unsaved: None,
         }
     }
 
@@ -956,6 +966,9 @@ impl Agent {
     /// Write to the transcript, and tell the UI which file holds this
     /// conversation once it exists.
     fn log(&mut self, role: &str, text: &str) {
+        if let Some(u) = &mut self.unsaved {
+            return u.said.push((role.into(), text.into()));
+        }
         self.transcript.log(role, text);
         let path = self.transcript.path().map(|p| p.to_path_buf());
         let mut ui = self.shared.ui.lock();
@@ -1014,6 +1027,7 @@ impl Agent {
         self.shared.takeover.store(false, Ordering::SeqCst);
         self.shared.agent_acted.store(false, Ordering::SeqCst);
         self.shared.run_begins();
+        self.unsaved = Some(Unsaved::default());
         if let Some(c) = &self.ctl {
             let (x, y) = c.cursor();
             self.shared.set_agent_pos(x, y);
@@ -1056,6 +1070,7 @@ impl Agent {
             self.log("system", "stopped by user");
             crate::speech::stop();
         }
+        self.save_task();
         *self.shared.last_task_end.lock() = Some(Instant::now());
         self.shared.running.store(false, Ordering::SeqCst);
         self.shared.stop.store(false, Ordering::SeqCst);
@@ -1150,6 +1165,9 @@ impl Agent {
                 parts.push(Part::Text("A word in square brackets such as [amount] is a value hidden from these lines and the task: never guess it; bring the app that line names to the front with open_app (its window is likely still open) and read the real value there first.".into()));
             }
             for p in said.iter() {
+                if guard::unwritten(p, &cfg.behavior.never_apps) {
+                    self.shared.private.store(true, Ordering::SeqCst);
+                }
                 if !self.replaying {
                     let told = place::told(p);
                     self.shared.push_feed(FeedKind::User, told);
@@ -1171,6 +1189,7 @@ impl Agent {
             }
             self.been.extend(crate::apps::front());
             self.note_window();
+            self.note_private();
             self.seen = None;
             let unseen = self.unseen();
             if unseen.is_none() {
@@ -2194,7 +2213,7 @@ impl Agent {
         let r = self.execute_inner(call);
         self.live_after(call, &r.0);
         let target = call.args.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        crate::timings::record(&crate::timings::Entry {
+        let entry = crate::timings::Entry {
             at: crate::timings::now(),
             live: self.shared.live.load(Ordering::SeqCst),
             tool: call.name.clone(),
@@ -2202,7 +2221,11 @@ impl Agent {
             ms: t.elapsed().as_millis() as u64,
             outcome: crate::timings::outcome(&r.0),
             via: self.last_via.map(str::to_string),
-        });
+        };
+        match &mut self.unsaved {
+            Some(u) => u.timings.push(entry),
+            None => crate::timings::record(&entry),
+        }
         r
     }
 
@@ -3271,6 +3294,7 @@ impl Agent {
     /// no card and no countdown.
     fn review(&mut self, desc: &str, reason: &str, waits: bool) -> ReviewOutcome {
         use crate::config::Unattended;
+        self.note_private();
         let (secs, waits, unattended, limit) = {
             let b = &self.shared.config.read().behavior;
             (b.review_seconds.max(0.0), waits && b.confirm_sends, b.unattended, b.owner_wait_secs.max(1.0))

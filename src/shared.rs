@@ -252,6 +252,9 @@ pub struct Shared {
     /// The window the task that runs, or the last one, works in: its number, when macOS gives one, and the bundle id of
     /// its app.
     pub window: Mutex<Option<(Option<u32>, String)>>,
+    /// That task was in a private window or app, or names one (`guard::unwritten`): nothing of it is written down, here or
+    /// by the other app.
+    pub private: AtomicBool,
     /// How the last task ended, for the app that gave it: `done`, `stopped`, `limit` or `error`. None while one runs.
     pub ended: Mutex<Option<&'static str>>,
 }
@@ -293,6 +296,7 @@ impl Shared {
             notes: Mutex::new(Default::default()),
             placed: Mutex::new(None),
             window: Mutex::new(None),
+            private: AtomicBool::new(false),
             ended: Mutex::new(None),
         })
     }
@@ -394,6 +398,7 @@ impl Shared {
     pub fn run_begins(&self) {
         *self.window.lock() = None;
         *self.ended.lock() = None;
+        self.private.store(false, Ordering::SeqCst);
         self.running.store(true, Ordering::SeqCst);
     }
 
