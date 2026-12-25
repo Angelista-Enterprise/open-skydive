@@ -1,11 +1,12 @@
 //! Who is at the other end of the bridge. Any program of this user can reach the socket, so the owner's answer to a
-//! question counts only from Gnomon, signed by who signed this app.
+//! question counts only from Gnomon, signed by who signed this app. A yes counts only from Gnomon's own app, and only
+//! when macOS lets no other program put code in it (the hardened runtime). Its service may pass on a no from the phone.
 
 #[cfg(target_os = "macos")]
-pub use mac::gnomon;
+pub use mac::answers;
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn gnomon(_: &std::os::unix::net::UnixStream) -> bool {
+pub fn answers(_: &std::os::unix::net::UnixStream, _yes: bool) -> bool {
     false
 }
 
@@ -18,8 +19,8 @@ mod mac {
     use std::os::unix::net::UnixStream;
     use std::ptr::{from_ref, null};
 
-    /// Gnomon, and its service, which brings an answer from the owner's phone.
-    const GNOMON: &[&str] = &["dev.sundial-rust.gnomon", "dev.sundial-rust.runner"];
+    const GNOMON: &str = "dev.sundial-rust.gnomon";
+    const SERVICE: &str = "dev.sundial-rust.runner";
 
     type Ref = *const c_void;
 
@@ -35,10 +36,33 @@ mod mac {
     }
     unsafe extern "C" {
         fn getsockopt(fd: i32, level: i32, name: i32, value: *mut c_void, len: *mut u32) -> i32;
+        fn csops_audittoken(pid: i32, op: u32, out: *mut c_void, size: usize, token: *const [u32; 8]) -> i32;
     }
 
-    pub fn gnomon(conn: &UnixStream) -> bool {
-        own_rule().is_some_and(|own| GNOMON.iter().filter_map(|id| rule_for(&own, id)).any(|rule| fits(conn, &rule)))
+    /// Whether the program at the other end may give the owner's yes, or their no.
+    pub fn answers(conn: &UnixStream, yes: bool) -> bool {
+        let Some(own) = own_rule() else { return false };
+        let is = |id| rule_for(&own, id).is_some_and(|rule| fits(conn, &rule));
+        if yes { is(GNOMON) && state(conn).is_some_and(closed) } else { is(GNOMON) || is(SERVICE) }
+    }
+
+    /// Whether a program with these code signing flags runs with the hardened runtime, with no debugger in it now or allowed.
+    fn closed(flags: u32) -> bool {
+        const VALID: u32 = 0x1;
+        const DEBUG_ALLOWED: u32 = 0x4;
+        const RUNTIME: u32 = 0x1_0000;
+        const DEBUGGED: u32 = 0x1000_0000;
+        flags & (VALID | RUNTIME | DEBUG_ALLOWED | DEBUGGED) == VALID | RUNTIME
+    }
+
+    /// The code signing flags that the kernel keeps of the program at the other end.
+    fn state(conn: &UnixStream) -> Option<u32> {
+        const STATUS: u32 = 0;
+        let (token, mut flags) = (token(conn)?, 0u32);
+        // The sixth number of an audit token is the pid; the call also looks at its last one, so a new program with
+        // that pid does not count.
+        let r = unsafe { csops_audittoken(token[5] as i32, STATUS, (&raw mut flags).cast(), 4, &token) };
+        (r == 0).then_some(flags)
     }
 
     /// This app's own signing rule with another id in it. None when it names no signer: such a build trusts no program.
@@ -66,15 +90,20 @@ mod mac {
         }
     }
 
-    /// The program at the other end, by its audit token and not its pid: a pid can be another program's by now.
-    fn peer(conn: &UnixStream) -> Option<Retained<NSObject>> {
+    /// The audit token of the program at the other end, and not its pid: a pid can be another program's by now.
+    fn token(conn: &UnixStream) -> Option<[u32; 8]> {
         const SOL_LOCAL: i32 = 0;
         const LOCAL_PEERTOKEN: i32 = 6;
-        let (mut token, mut len) = ([0u8; 32], 32);
+        let (mut token, mut len) = ([0u32; 8], 32);
+        let got = unsafe { getsockopt(conn.as_raw_fd(), SOL_LOCAL, LOCAL_PEERTOKEN, token.as_mut_ptr().cast(), &mut len) };
+        (got == 0 && len == 32).then_some(token)
+    }
+
+    fn peer(conn: &UnixStream) -> Option<Retained<NSObject>> {
+        let token: Vec<u8> = token(conn)?.iter().flat_map(|n| n.to_ne_bytes()).collect();
         unsafe {
-            let got = getsockopt(conn.as_raw_fd(), SOL_LOCAL, LOCAL_PEERTOKEN, token.as_mut_ptr().cast(), &mut len);
             let who = NSDictionary::from_slices(&[kSecGuestAttributeAudit], &[&*NSData::with_bytes(&token)]);
-            if got == 0 && len == 32 { made(|out| SecCodeCopyGuestWithAttributes(null(), at(&*who), 0, out)) } else { None }
+            made(|out| SecCodeCopyGuestWithAttributes(null(), at(&*who), 0, out))
         }
     }
 
@@ -102,23 +131,34 @@ mod mac {
             for other in ["identifier \"dev.sundial-rust.gnomon\" and anchor apple", other_signer, "no rule", ""] {
                 assert!(!fits(&conn, other), "{other}");
             }
-            assert!(!gnomon(&conn));
+            assert!(!answers(&conn, true) && !answers(&conn, false));
+            assert!(state(&conn).is_some_and(|f| f & 1 == 1), "the kernel knows it");
             nc.kill().unwrap();
             nc.wait().unwrap();
-            assert!(!fits(&conn, "identifier \"com.apple.nc\" and anchor apple"), "it is gone");
+            assert!(!fits(&conn, "identifier \"com.apple.nc\" and anchor apple") && state(&conn).is_none(), "it is gone");
             std::fs::remove_file(&path).unwrap();
+        }
+
+        #[test]
+        fn a_program_that_others_can_put_code_in_gives_no_yes() {
+            assert!(closed(0x2201_0001), "signed with the hardened runtime");
+            for open in [0x2200_0001, 0x2201_0005, 0x3201_0001, 0x2201_0000, 0] {
+                assert!(!closed(open), "{open:#x}");
+            }
+            let (here, _there) = UnixStream::pair().unwrap();
+            assert!(state(&here).is_some_and(|f| !closed(f)), "a test has no hardened runtime");
         }
 
         #[test]
         fn gnomon_has_the_signer_of_this_app() {
             let own = "identifier \"dev.openskydive.app\" and anchor apple generic and certificate leaf[subject.OU] = PUZZLEBOX";
-            assert_eq!(rule_for(own, GNOMON[0]).unwrap(), "identifier \"dev.sundial-rust.gnomon\" and (anchor apple generic and certificate leaf[subject.OU] = PUZZLEBOX)");
+            assert_eq!(rule_for(own, GNOMON).unwrap(), "identifier \"dev.sundial-rust.gnomon\" and (anchor apple generic and certificate leaf[subject.OU] = PUZZLEBOX)");
             // A build with no signer, as of these tests, has only its own hash.
             for none in ["cdhash H\"00ff\"", "anchor apple generic or identifier \"x\"", ""] {
-                assert!(rule_for(none, GNOMON[0]).is_none(), "{none}");
+                assert!(rule_for(none, GNOMON).is_none(), "{none}");
             }
             let own = own_rule();
-            assert!(own.as_ref().is_none_or(|own| rule_for(own, GNOMON[0]).is_none()), "{own:?}");
+            assert!(own.as_ref().is_none_or(|own| rule_for(own, GNOMON).is_none()), "{own:?}");
         }
     }
 }

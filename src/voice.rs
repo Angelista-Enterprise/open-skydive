@@ -207,16 +207,15 @@ fn rms(s: &[f32]) -> f32 {
 }
 
 /// A phrase on its way to the agent: recorded audio (server engine) or text
-/// already recognised live (on-device engine). With when the user began to say it.
+/// already recognised live (on-device engine).
 enum Phrase {
-    Audio(Vec<f32>, u32, std::time::Instant),
-    Text(String, std::time::Instant),
+    Audio(Vec<f32>, u32),
+    Text(String),
 }
 
 /// A live recognition that has been ended and is waiting for its final text.
 struct Finishing {
     stream: system::Stream,
-    began: std::time::Instant,
     since: std::time::Instant,
 }
 
@@ -424,17 +423,14 @@ fn segmenter(
         };
         if cut {
             if voiced {
-                let now = std::time::Instant::now();
-                let ago = len - first_voice.filter(|f| *f >= seg_start).unwrap_or(seg_start);
-                let began = now.checked_sub(Duration::from_secs_f32(ago as f32 / rate as f32)).unwrap_or(now);
                 match stream.take() {
                     Some((mut st, _, _)) => {
                         st.end();
                         // Counted as in flight until its text is sent.
                         shared.phrases_in_flight.fetch_add(1, Ordering::SeqCst);
-                        finishing.push(Finishing { stream: st, began, since: now });
+                        finishing.push(Finishing { stream: st, since: std::time::Instant::now() });
                     }
-                    None if recognizer.is_none() => send(Phrase::Audio(audio[seg_start..len].to_vec(), rate as u32, began)),
+                    None if recognizer.is_none() => send(Phrase::Audio(audio[seg_start..len].to_vec(), rate as u32)),
                     None => {}
                 }
             }
@@ -462,9 +458,9 @@ fn segmenter(
             };
             match text {
                 Some(t) => {
-                    let began = finishing.remove(i).began;
+                    finishing.remove(i);
                     // Already counted when the stream ended.
-                    if out.send(Phrase::Text(t, began)).is_err() {
+                    if out.send(Phrase::Text(t)).is_err() {
                         shared.phrases_in_flight.fetch_sub(1, Ordering::SeqCst);
                     }
                 }
@@ -558,10 +554,9 @@ fn transcriber(
     }
     for phrase in rx.iter() {
         let _done = InFlight(&shared);
-        let (Phrase::Text(_, began) | Phrase::Audio(.., began)) = phrase;
         let result = match phrase {
-            Phrase::Text(t, _) => Ok(t),
-            Phrase::Audio(seg, rate, _) => match cfg.engine {
+            Phrase::Text(t) => Ok(t),
+            Phrase::Audio(seg, rate) => match cfg.engine {
                 SpeechEngine::System => system::transcribe(&seg, rate, cfg.language.as_deref()),
                 SpeechEngine::Api => transcribe(&http, &cfg, &seg, rate),
             },
@@ -614,7 +609,7 @@ fn transcriber(
                     ui.live_transcript.push_str(&t);
                 }
                 // "stop", "wait", "go ahead"… act at once, without the model.
-                if crate::intent::spoken(&shared, &agent, &t, began) {
+                if crate::intent::spoken(&shared, &agent, &t) {
                     continue;
                 }
                 // A text-only answer only for plain conversation: anything

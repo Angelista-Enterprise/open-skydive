@@ -1037,9 +1037,10 @@ impl App {
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.label(RichText::new("Review before Open Skydive continues").strong().size(13.5));
+                review_text(ui, pal, r);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Review before Open Skydive continues").strong().size(13.5));
                         ui.label(RichText::new(&r.reason).size(13.0).color(pal.text));
                         ui.label(
                             RichText::new(format!("{} · Esc Esc to stop", r.hint()))
@@ -1623,6 +1624,14 @@ fn host_of(url: &str) -> String {
         .unwrap_or(url)
         .to_string()
 }
+
+/// What the owner says yes to, all of it: a long text scrolls.
+fn review_text(ui: &mut Ui, pal: &Palette, r: &crate::shared::Review) {
+    egui::ScrollArea::vertical().id_salt(("review", r.id)).max_height(REVIEW_H).auto_shrink([false, true]).show(ui, |ui| {
+        ui.add(egui::Label::new(RichText::new(&r.description).size(13.0).color(pal.text)).wrap());
+    });
+}
+const REVIEW_H: f32 = 150.0;
 
 fn pretty_hotkey(s: &str) -> String {
     let mac = cfg!(target_os = "macos");

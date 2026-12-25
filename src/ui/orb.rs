@@ -446,7 +446,8 @@ impl App {
 
     fn compact_review(&mut self, ui: &mut Ui, pal: &Palette, r: &crate::shared::Review) {
         ui.label(RichText::new("Review before Open Skydive continues").strong().size(13.0));
-        ui.add(egui::Label::new(RichText::new(&r.reason).size(12.5).color(pal.text)).wrap());
+        super::review_text(ui, pal, r);
+        ui.add(egui::Label::new(RichText::new(&r.reason).size(12.5).color(pal.muted)).wrap());
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
         ui.painter().rect_filled(bar, 2.0, pal.warn.gamma_multiply(0.25));
         let mut left = bar;

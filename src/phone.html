@@ -272,7 +272,7 @@ function onText(m) {
   $("age").textContent = m.screen_age > 5 ? "Still for " + m.screen_age + " s" : "Live";
   $("lidtip").classList.toggle("show", m.lid_ok === false);
   const r = $("review");
-  if (m.review) { $("rwhat").textContent = m.review.what; $("rwhy").textContent = m.review.why; r.classList.add("show"); }
+  if (m.review) { $("rwhat").textContent = m.review.what; $("rwhy").textContent = m.review.why + (m.review.waits ? " Say yes on the Mac." : ""); $("approve").hidden = m.review.waits; r.classList.add("show"); }
   else r.classList.remove("show");
   if (inCall && !m.phone_call && !m.live && Date.now() - callAt > 8000) { endCall(false); note("The call ended."); }
   const key = JSON.stringify(m.feed);

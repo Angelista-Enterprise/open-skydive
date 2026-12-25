@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::Mutex;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 /// Gnomon's voice: the same name it asks Kokoro for.
 const VOICE: &str = "af_heart";
@@ -35,7 +35,7 @@ fn start() -> Result<Helper> {
         bail!("no Kokoro helper ({} with {})", script.display(), python.display());
     }
     let dir = std::env::temp_dir().join("open-skydive-kokoro");
-    let mut child = Command::new(&python)
+    let mut child = crate::apart::command(&python)
         .arg(&script)
         .arg(&dir)
         .env("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")

@@ -703,6 +703,9 @@ impl Controller {
         let keys = layout_free(parse_combo(combo)?);
         self.gate(Input::Key(combo), None)?;
         let _busy = BusyGuard::new(&self.shared);
+        if keys.contains(&Key::Escape) {
+            self.shared.own_escape();
+        }
         if cfg!(target_os = "macos")
             && let Some(Key::Unicode(c)) = keys.iter().find(|k| matches!(k, Key::Unicode(_)))
         {
@@ -1124,6 +1127,9 @@ pub(crate) mod tests {
         let mut c = fake(nowhere, || vec!["com.apple.TextEdit".into()]);
         c.type_text("ok").unwrap();
         c.key_combo("cmd+space").unwrap();
+        assert!(!c.shared.escape_is_ours());
+        c.key_combo("esc").unwrap();
+        assert!(c.shared.escape_is_ours(), "the watcher does not take it for the owner's");
         let free = sent(&c).len();
         // Gnomon hears this one in every app.
         for combo in ["option+space", "alt-space", "Opt + Space", "alt+alt+space", "alt+space+enter", "space+alt", "shift-alt-spacebar"] {

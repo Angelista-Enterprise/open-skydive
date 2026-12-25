@@ -14,7 +14,7 @@ It is one web page and needs no app: add it to your Home Screen and it opens lik
 ## Set it up (once)
 
 1. **Install [Tailscale](https://tailscale.com/download) on the Mac and on the phone**, and sign in to the same account on both. Tailscale is a private network between your own devices. It works from anywhere, not only on your Wi-Fi, and it gives the page the HTTPS link that phones require before they allow the microphone.
-2. **In Open Skydive, open Settings › Phone** and turn on *Show this Mac's screen on my phone, with a live call*. Click **Save**.
+2. **In Open Skydive, open Settings › Phone** and turn on *Show this Mac's screen on my phone, with a live call*. Click **Save**. It is off again when the app closes: a file that any program can write must not open your screen.
 3. **Once, in Terminal:**
 
    ```sh
@@ -66,7 +66,7 @@ While a phone is watching, the app sends it a sharper picture (1920 pixels wide)
 - **Cutting in.** While the agent talks, its voice comes out of the phone's speaker and back into the phone's microphone. Sent on, that echo would make the agent think it had been interrupted, and it would stop mid-sentence. So the phone's microphone is held back while the agent's voice plays, plus about 0.6 s after it ends. **Tap the orb** to cut the agent off; it stops at once and listens.
 - **Headphones** (AirPods or wired) keep the agent's voice out of the microphone and make the call clearer.
 
-**Reviews.** Before a sensitive step (sending a message, a purchase, a permanent delete), a card asks you to **Approve** or **Cancel**. For a task started from the phone, the review waits for your answer rather than counting down, since you may not be looking.
+**Reviews.** Before a sensitive step (sending a message, a purchase, a permanent delete), a card shows what waits, and you can **Cancel** it. You approve it on the Mac. For a task started from the phone, other reviews wait for your answer rather than counting down, since you may not be looking.
 
 **Guide mode** (Settings › Behavior) is skipped while a phone is connected. Guide mode circles each step for you to do at the Mac; from the phone there is no one at the Mac to do it, so the agent does the steps itself.
 
@@ -100,7 +100,7 @@ Tap 🔊 on the screen card. The Mac's sound (any app) is captured with ScreenCa
 
 ## Telegram
 
-To send tasks through a chat app instead of the page, turn on *Take tasks from my phone through Telegram* in Settings › Phone with a bot token from @BotFather, then send the bot the pairing code shown there. Text or voice-note a task; the bot replies with its steps, its answers and a screenshot when it's done, and asks Approve / Cancel before a sensitive step. Commands: `/screen`, `/status`, `/stop`, `/new`. Only the paired chat is obeyed, and messages older than two minutes are not run. Messages and screenshots go through Telegram's servers. Voice notes need `ffmpeg`.
+To send tasks through a chat app instead of the page, turn on *Take tasks from my phone through Telegram* in Settings › Phone with a bot token from @BotFather, then send the bot the pairing code shown there. Text or voice-note a task; the bot replies with its steps, its answers and a screenshot when it's done, and lets you cancel a sensitive step; you approve it on the Mac. It is off again when the app closes. Commands: `/screen`, `/status`, `/stop`, `/new`. Only the paired chat is obeyed, and messages older than two minutes are not run. Messages and screenshots go through Telegram's servers. Voice notes need `ffmpeg`.
 
 ## When something is wrong
 

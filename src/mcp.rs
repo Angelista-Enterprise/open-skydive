@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -561,7 +561,7 @@ impl StdioConn {
         let program = resolve(command, &path).ok_or_else(|| {
             anyhow!("{command} not found. Install it (for npx: Node.js; for uvx: uv) and try again")
         })?;
-        let mut cmd = Command::new(program);
+        let mut cmd = crate::apart::command(program);
         cmd.args(args.iter().map(|a| crate::config::expand_home(a).display().to_string()))
             .env("PATH", &path)
             .envs(env)
@@ -788,7 +788,7 @@ pub fn child_path() -> String {
 #[cfg(unix)]
 fn login_shell_path() -> Option<String> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let mut child = Command::new(shell)
+    let mut child = crate::apart::command(shell)
         .args(["-l", "-c", "printf '__P__%s__P__' \"$PATH\""])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

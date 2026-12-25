@@ -9,6 +9,10 @@ readme = "README.md"
 keywords = ["agent", "computer-use", "automation", "llm", "desktop"]
 categories = ["gui", "accessibility"]
 
+[features]
+# The config file may switch the questions to the owner off. For a bench machine with made-up data, never for an app people use.
+bench = []
+
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.23.1"

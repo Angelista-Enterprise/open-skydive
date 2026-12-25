@@ -45,6 +45,8 @@ pub fn next_review() -> u64 {
 /// A yes this soon after a question began was meant for something else: no one has read it yet.
 pub const SOON: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 1000 });
 pub const TOO_SOON: &str = "That yes came before the question could be read. Read it, then answer again.";
+/// Any program can play a "yes" aloud, and one can stand in for the phone.
+pub const ON_THE_MAC: &str = "Say yes on the Mac: press Approve there. From here only a no counts.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Review {
@@ -212,6 +214,8 @@ pub struct Shared {
     /// The agent is driving the mouse/keyboard right now; the watcher
     /// ignores input during this window.
     pub agent_busy: AtomicBool,
+    /// When the hands last pressed Escape ([`Shared::own_escape`]).
+    escaped: Mutex<Option<Instant>>,
     /// The agent has used the mouse/keyboard in this task (reset by the
     /// watcher when the task ends).
     pub agent_acted: AtomicBool,
@@ -270,6 +274,7 @@ impl Shared {
             voice_to_chat: AtomicBool::new(false),
             voice_paused: AtomicBool::new(false),
             agent_busy: AtomicBool::new(false),
+            escaped: Mutex::new(None),
             agent_acted: AtomicBool::new(false),
             agent_input_seq: std::sync::atomic::AtomicU64::new(0),
             user_speaking: AtomicBool::new(false),
@@ -357,6 +362,14 @@ impl Shared {
         }
         drop(ui);
         self.repaint();
+    }
+
+    /// The hands press Escape now: for a moment an Escape is not the owner's.
+    pub fn own_escape(&self) {
+        *self.escaped.lock() = Some(Instant::now());
+    }
+    pub fn escape_is_ours(&self) -> bool {
+        self.escaped.lock().is_some_and(|t| t.elapsed() < Duration::from_millis(250))
     }
 
     pub fn request_stop(&self) {

@@ -573,12 +573,6 @@ impl SettingsPage {
                 ui.add(egui::Slider::new(&mut b.review_seconds, 0.0..=10.0).suffix(" s"))
                     .on_hover_text("Countdown before other reviewed steps (admin commands, password fields). 0 turns it off.");
             });
-            row(ui, pal, "", |ui| {
-                ui.checkbox(&mut b.confirm_sends, "Wait for my OK before it sends, posts, pays or deletes").on_hover_text(
-                    "Clicking Send, Post, Reply after typing, Buy or Delete, and pressing Return in a message box, \
-                     wait until you approve (Approve, say \"go ahead\", or the phone). Off: a countdown instead.",
-                );
-            });
             row(ui, pal, "Max steps per task", |ui| {
                 ui.add(egui::DragValue::new(&mut b.max_turns).range(1..=2000));
             });
@@ -667,7 +661,7 @@ impl SettingsPage {
         let tailnet = crate::phone::tailnet();
         card(ui, pal, |ui| {
             row(ui, pal, "", |ui| {
-                let resp = ui.checkbox(&mut p.enabled, "Show this Mac's screen on my phone, with a live call").on_hover_text(
+                let resp = ui.checkbox(&mut p.enabled, "Show this Mac's screen on my phone, with a live call (until the app closes)").on_hover_text(
                     "A page for your phone: the screen live, a call with the agent through the phone's \
                      microphone and speaker, a chat box, and taps that click on the Mac.",
                 );
@@ -764,9 +758,9 @@ impl SettingsPage {
         let t = &mut self.draft.telegram;
         card(ui, pal, |ui| {
             row(ui, pal, "", |ui| {
-                ui.checkbox(&mut t.enabled, "Take tasks from my phone through Telegram").on_hover_text(
+                ui.checkbox(&mut t.enabled, "Take tasks from my phone through Telegram (until the app closes)").on_hover_text(
                     "Text or voice-note a task to your bot from anywhere; it answers with its steps, \
-                     screenshots, and Approve / Cancel for sensitive actions.",
+                     screenshots, and Cancel for sensitive actions. You approve those on the Mac.",
                 );
             });
             row(ui, pal, "Bot token", |ui| {

@@ -273,7 +273,7 @@ pub fn summary_from(output: &str) -> Option<String> {
 /// Runs `program` with `args`, stopping it after `timeout`. Returns
 /// whether it succeeded and everything it printed.
 fn run_with_timeout(program: &Path, args: &[&str], timeout: Duration) -> Result<(bool, String)> {
-    let mut child = Command::new(program)
+    let mut child = crate::apart::command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

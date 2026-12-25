@@ -362,7 +362,7 @@ pub struct BehaviorConfig {
     /// (sending a message, deleting files permanently, purchases).
     pub review_seconds: f32,
     /// Sending, posting, paying and permanent deletes wait for an explicit
-    /// OK instead of counting down.
+    /// OK instead of counting down. Off only in a bench build (`Config::keep_asking`).
     pub confirm_sends: bool,
     pub max_turns: u32,
     /// Opens the bar, or stops a running session.
@@ -405,7 +405,7 @@ pub struct BehaviorConfig {
     /// An action that waits for the owner's OK (it sends, posts, pays or deletes) when no one may be at the Mac: `ask`
     /// waits up to `owner_wait_secs`, then answers it was not run; `deny` answers that at once; `allow` runs it at once,
     /// with no card and no countdown, and so it does with every other review (a password field, a tool that deletes).
-    /// What the guard blocks stays blocked. `allow` is for a bench user on made-up data only.
+    /// What the guard blocks stays blocked. `allow` is for a bench build on made-up data only (`Config::keep_asking`).
     pub unattended: Unattended,
     /// The longest wait for the owner's OK (seconds). Without one a task waited for ever and blocked the bench
     /// (2026-12-21). A minute: time to see the notice and answer from across the room, and a model's turn is not lost.
@@ -756,7 +756,23 @@ impl Config {
             cfg
         };
         cfg.apply_env();
+        if !cfg!(feature = "bench") {
+            cfg.keep_asking();
+        }
         Ok(cfg)
+    }
+
+    /// Any program of this user can write the config file and wait for a restart. So the file switches off no question
+    /// to the owner, and opens no door to the screen: the phone page and Telegram are turned on in Settings, for this
+    /// run. A bench machine has a build with `--features bench`.
+    fn keep_asking(&mut self) {
+        let b = &mut self.behavior;
+        b.confirm_sends = true;
+        if b.unattended == Unattended::Allow {
+            b.unattended = Unattended::Ask;
+        }
+        self.phone.enabled = false;
+        self.telegram.enabled = false;
     }
 
     pub fn save(&self) -> Result<()> {
@@ -854,6 +870,24 @@ mod tests {
         assert_eq!(cfg.model.name, "hermes4");
         assert!(!cfg.model.vision);
         assert_eq!(cfg.capture.fps, 10);
+    }
+
+    #[test]
+    fn the_file_switches_no_question_off_and_opens_no_door() {
+        // `load` reads the file that this names; no other test does.
+        let dir = std::env::temp_dir().join(format!("osd-asks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = "[behavior]\nconfirm_sends = false\nunattended = \"allow\"\nmax_turns = 7\n[phone]\nenabled = true\n[telegram]\nenabled = true\n";
+        std::fs::write(dir.join("config.toml"), file).unwrap();
+        unsafe { std::env::set_var("OPEN_SKYDIVE_CONFIG_DIR", &dir) };
+        let read = Config::load();
+        unsafe { std::env::remove_var("OPEN_SKYDIVE_CONFIG_DIR") };
+        std::fs::remove_dir_all(dir).unwrap();
+        let c = read.unwrap();
+        assert_eq!(c.behavior.max_turns, 7, "the rest of the file counts");
+        let bench = cfg!(feature = "bench");
+        assert_eq!((c.behavior.confirm_sends, c.behavior.unattended == Unattended::Allow), (!bench, bench));
+        assert_eq!((c.phone.enabled, c.telegram.enabled), (bench, bench));
     }
 
     #[test]

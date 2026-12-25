@@ -243,7 +243,7 @@ fn tailscale_status() -> Option<(Option<String>, Option<String>)> {
     let cli = ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
         .into_iter()
         .find(|p| std::path::Path::new(p).exists())?;
-    let out = std::process::Command::new(cli).args(["status", "--json"]).output().ok()?;
+    let out = crate::apart::command(cli).args(["status", "--json"]).output().ok()?;
     let v: Value = serde_json::from_slice(&out.stdout).ok()?;
     Some(read_status(&v))
 }
@@ -732,7 +732,7 @@ fn state(shared: &Shared) -> Value {
             .collect()
     };
     let review = match shared.status() {
-        Status::Review(r) => json!({"id": r.id, "what": r.description, "why": r.reason}),
+        Status::Review(r) => json!({"id": r.id, "what": r.description, "why": r.reason, "waits": r.waits}),
         _ => Value::Null,
     };
     json!({
@@ -774,6 +774,9 @@ fn command(v: &Value, shared: &Shared, agent: &Sender<AgentCmd>, feed: &LiveFeed
         t @ ("approve" | "cancel") => {
             let approve = t == "approve";
             let Some(id) = v["id"].as_u64() else { return Some("Reload this page, then answer again.".into()) };
+            if approve && matches!(shared.status(), Status::Review(r) if r.waits) {
+                return Some(crate::shared::ON_THE_MAC.into());
+            }
             log::info!("phone: review {id} {}", if approve { "approved" } else { "cancelled" });
             let _ = agent.send(if approve { AgentCmd::ApproveReview(id) } else { AgentCmd::CancelReview(id) });
         }
@@ -978,9 +981,10 @@ mod tests {
         let (agent, rx) = crossbeam_channel::unbounded();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let state = shared.clone();
         std::thread::spawn(move || {
             for s in listener.incoming().flatten() {
-                let (shared, agent, feed) = (shared.clone(), agent.clone(), feed.clone());
+                let (shared, agent, feed) = (state.clone(), agent.clone(), feed.clone());
                 std::thread::spawn(move || serve(s, &shared, &agent, &feed));
             }
         });
@@ -1038,6 +1042,14 @@ mod tests {
         }
         assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentCmd::ApproveReview(41)));
         assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentCmd::CancelReview(42)));
+        // A yes to a send is given on the Mac: from here only a no gets through.
+        let started = Instant::now() - Duration::from_secs(2);
+        shared.set_status(Status::Review(crate::shared::Review { id: 43, description: String::new(), reason: String::new(), started, duration: Duration::ZERO, waits: true }));
+        for say in [r#"{"t":"approve","id":43}"#, r#"{"t":"cancel","id":43}"#] {
+            ws.send(Message::text(say)).unwrap();
+        }
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentCmd::CancelReview(43)));
+        shared.set_status(Status::Idle);
         // A call: the agent is asked to start one, and microphone audio
         // (binary 02 + PCM16) is taken while it's on.
         ws.send(Message::text(r#"{"t":"call","on":true}"#)).unwrap();

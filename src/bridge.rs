@@ -59,18 +59,18 @@ pub fn start(shared: Arc<Shared>, agent: Sender<AgentCmd>) {
     let _ = std::thread::Builder::new().name("bridge".into()).spawn(move || {
         for conn in listener.incoming().flatten() {
             let (shared, agent) = (shared.clone(), agent.clone());
-            let _ = std::thread::Builder::new().name("bridge-conn".into()).spawn(move || serve(conn, &shared, &agent, crate::signer::gnomon));
+            let _ = std::thread::Builder::new().name("bridge-conn".into()).spawn(move || serve(conn, &shared, &agent, crate::signer::answers));
         }
     });
 }
 
-/// Answers one program until it goes. `gnomon` says whether it is Gnomon.
+/// Answers one program until it goes. `may` says whether it may give the owner's yes (true) or no (false).
 #[cfg(unix)]
-fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<AgentCmd>, gnomon: fn(&std::os::unix::net::UnixStream) -> bool) {
+fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<AgentCmd>, may: fn(&std::os::unix::net::UnixStream, bool) -> bool) {
     let Ok(mut out) = conn.try_clone() else { return };
     for line in BufReader::new(conn).lines().map_while(Result::ok) {
         let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-        let answer = if req["op"] == "review" && !gnomon(&out) {
+        let answer = if req["op"] == "review" && !may(&out, req["allow"] != false) {
             log::warn!("bridge: an answer to a question came from a program that is not Gnomon");
             json!({"error": NOT_GNOMON})
         } else {
@@ -209,7 +209,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             drop(ui);
             let status = shared.status();
             let review = match &status {
-                Status::Review(r) => json!({"what": r.description, "why": r.reason}),
+                Status::Review(r) => json!({"what": r.description, "why": r.reason, "cut": crate::guard::cut(&r.description)}),
                 _ => Value::Null,
             };
             let mut reply = json!({
@@ -551,7 +551,7 @@ mod tests {
         };
         assert!(answer("Click Send", true)["error"].is_string(), "nothing waits");
         ask(7, "Click Send", read);
-        assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"what": "Click Send", "why": "sends a message"}));
+        assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"what": "Click Send", "why": "sends a message", "cut": false}));
         assert!(answer("Click Delete", true)["error"].is_string(), "a yes to another review");
         assert!(handle(&shared, &tx, &json!({"op": "review", "what": "Click Send"}))["error"].is_string(), "no answer in it");
         assert!(rx.try_recv().is_err(), "nothing reached the agent");
@@ -591,20 +591,24 @@ mod tests {
         }));
         let (tx, rx) = crossbeam_channel::unbounded();
         // What each line gets, from a program that is Gnomon or not. The real check, on this test, says that it is not.
-        let says = |gnomon: fn(&UnixStream) -> bool, allow: bool| {
+        let says = |may: fn(&UnixStream, bool) -> bool, allow: bool| {
             let (mut here, there) = UnixStream::pair().unwrap();
             let review = json!({"op": "review", "what": "Click Send", "allow": allow});
             write!(here, "{review}\n{}\n", json!({"op": "status"})).unwrap();
             here.shutdown(std::net::Shutdown::Write).unwrap();
-            serve(there, &shared, &tx, gnomon);
+            serve(there, &shared, &tx, may);
             BufReader::new(here).lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect::<Vec<Value>>()
         };
         for allow in [true, false] {
-            let r = says(crate::signer::gnomon, allow);
+            let r = says(crate::signer::answers, allow);
             assert!(r[0] == json!({"error": NOT_GNOMON}) && r[1]["review"]["what"] == "Click Send", "{r:?}");
             assert!(rx.try_recv().is_err(), "nothing reached the agent");
         }
-        assert_eq!(says(|_| true, true)[0], json!({"ok": true}));
+        // Gnomon's service: only a no.
+        assert_eq!(says(|_, yes| !yes, true)[0], json!({"error": NOT_GNOMON}));
+        assert_eq!(says(|_, yes| !yes, false)[0], json!({"ok": true}));
+        assert!(matches!(rx.try_recv(), Ok(AgentCmd::CancelReview(7))));
+        assert_eq!(says(|_, _| true, true)[0], json!({"ok": true}));
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(7))));
     }
 

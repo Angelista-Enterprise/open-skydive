@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use crate::agent::AgentCmd;
 use crate::capture::LiveFeed;
 use crate::config::Config;
-use crate::shared::{FeedKind, Review, Shared, Status, TOO_SOON};
+use crate::shared::{FeedKind, Review, Shared, Status, ON_THE_MAC};
 
 const API: &str = "https://api.telegram.org";
 /// Long-poll wait, seconds.
@@ -352,11 +352,11 @@ fn now_unix() -> i64 {
 }
 
 /// What a tap on a review's button says (`approve 17`). Err, with what the user is told, when question 17 is not the one
-/// that is `waiting` now (the buttons of an older one stay in the chat for a moment), or for a yes that comes too soon.
+/// that is `waiting` now (the buttons of an older one stay in the chat for a moment), or for a yes that is the Mac's.
 fn review_answer(data: &str, waiting: Option<&Review>) -> Result<AgentCmd, &'static str> {
     let (say, id) = data.split_once(' ').unwrap_or_default();
     match waiting.filter(|r| id.parse() == Ok(r.id)) {
-        Some(r) if say == "approve" && !r.takes(Instant::now()) => Err(TOO_SOON),
+        Some(r) if say == "approve" && r.waits => Err(ON_THE_MAC),
         Some(r) if say == "approve" => Ok(AgentCmd::ApproveReview(r.id)),
         Some(r) if say == "cancel" => Ok(AgentCmd::CancelReview(r.id)),
         _ => Err("That step isn't waiting any more"),
@@ -554,7 +554,7 @@ fn decode_audio(bytes: &[u8], rate: u32) -> Result<Vec<f32>> {
     let ff = ffmpeg().ok_or_else(|| anyhow!("ffmpeg isn't installed (brew install ffmpeg)"))?;
     let tmp = std::env::temp_dir().join(format!("open-skydive-voice-{}-{}.oga", std::process::id(), now_unix()));
     std::fs::write(&tmp, bytes)?;
-    let out = std::process::Command::new(ff)
+    let out = crate::apart::command(ff)
         .args(["-v", "error", "-i"])
         .arg(&tmp)
         .args(["-f", "f32le", "-ac", "1", "-ar", &rate.to_string(), "pipe:1"])
@@ -656,16 +656,19 @@ impl Reporter {
             Status::Review(rv) => {
                 if self.review.as_ref().is_none_or(|(r, _)| *r != rv) {
                     let secs = shared.config.read().behavior.review_seconds;
-                    let wait = if rv.waits || hold_reviews() && secs > 0.0 {
+                    let wait = if rv.waits {
+                        ON_THE_MAC.to_string()
+                    } else if hold_reviews() && secs > 0.0 {
                         "I'll wait for your answer.".to_string()
                     } else {
                         format!("I'll go ahead in {secs:.0} s unless you cancel.")
                     };
                     let caption = format!("Needs you: {}\n{}\n\n{wait}", rv.description, rv.reason);
-                    let buttons = json!({"inline_keyboard": [[
-                        {"text": "✅ Approve", "callback_data": format!("approve {}", rv.id)},
-                        {"text": "✋ Cancel", "callback_data": format!("cancel {}", rv.id)}
-                    ]]});
+                    let mut row = vec![json!({"text": "✋ Cancel", "callback_data": format!("cancel {}", rv.id)})];
+                    if !rv.waits {
+                        row.insert(0, json!({"text": "✅ Continue", "callback_data": format!("approve {}", rv.id)}));
+                    }
+                    let buttons = json!({"inline_keyboard": [row]});
                     let sent = match screenshot(shared) {
                         Some(jpeg) => link.bot.send_photo(link.chat, jpeg, &caption, Some(&buttons)),
                         None => link
@@ -766,18 +769,18 @@ mod tests {
     }
 
     #[test]
-    fn a_tap_on_an_older_question_or_too_soon_answers_nothing() {
-        let asked = |started| Review { id: 17, description: String::new(), reason: String::new(), started, duration: Duration::ZERO, waits: true };
-        let read = asked(Instant::now() - Duration::from_secs(2));
+    fn a_tap_on_an_older_question_answers_nothing_and_a_yes_to_a_send_is_given_on_the_mac() {
+        let asked = |waits| Review { id: 17, description: String::new(), reason: String::new(), started: Instant::now() - Duration::from_secs(2), duration: Duration::ZERO, waits };
+        let read = asked(false);
         assert!(matches!(review_answer("approve 17", Some(&read)), Ok(AgentCmd::ApproveReview(17))));
         assert!(matches!(review_answer("cancel 17", Some(&read)), Ok(AgentCmd::CancelReview(17))));
         for (data, waiting) in [("approve 16", Some(&read)), ("approve 17", None), ("approve", Some(&read)), ("approve x", Some(&read)), ("yes 17", Some(&read))] {
             assert!(review_answer(data, waiting).is_err(), "{data} {waiting:?}");
         }
-        // The button took the place of another one just now.
-        let new = asked(Instant::now());
-        assert_eq!(review_answer("approve 17", Some(&new)).err(), Some(TOO_SOON));
-        assert!(review_answer("cancel 17", Some(&new)).is_ok());
+        // One that sends: only a no from here.
+        let sends = asked(true);
+        assert_eq!(review_answer("approve 17", Some(&sends)).err(), Some(ON_THE_MAC));
+        assert!(review_answer("cancel 17", Some(&sends)).is_ok());
     }
 
     #[test]

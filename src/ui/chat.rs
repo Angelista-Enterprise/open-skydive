@@ -720,12 +720,9 @@ impl ChatWindow {
                     .inner_margin(Margin::symmetric(14, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        super::review_text(ui, pal, &r);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{} · {}", r.description, r.short()))
-                                    .size(13.0)
-                                    .color(pal.text),
-                            );
+                            ui.label(RichText::new(r.hint()).size(12.0).color(pal.muted));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if pill(ui, pal, r.go(), true).clicked() {
                                     self.send(AgentCmd::ApproveReview(r.id));

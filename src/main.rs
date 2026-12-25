@@ -8,6 +8,7 @@
 mod advisor;
 mod agent;
 mod answer;
+mod apart;
 mod apps;
 mod blender;
 mod awake;
@@ -115,6 +116,10 @@ DEBUG BUILDS ONLY:
 ";
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == apart::ARG) {
+        return Err(apart::become_it(std::env::args_os().skip(2)));
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("open_skydive=info"))
         .init();
 

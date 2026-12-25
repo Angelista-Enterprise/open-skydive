@@ -116,7 +116,8 @@ struct KeyWatch {
 
 impl KeyWatch {
     /// One poll of the held keys. `own_esc_possible`: true when an Escape
-    /// press may be the agent's own (the device_query path passes `busy`);
+    /// press may be the agent's own (the device_query path asks whether the
+    /// hands just pressed it: while they type, the user's Escape counts);
     /// the evdev path passes false, because it never sees the agent's device.
     fn step(
         &mut self,
@@ -192,7 +193,7 @@ fn run(shared: Arc<Shared>) {
         let mouse = dev.get_mouse();
         let busy = shared.agent_busy.load(Ordering::SeqCst);
         let running = shared.running.load(Ordering::SeqCst);
-        keywatch.step(&shared, keys, busy, running);
+        keywatch.step(&shared, keys, shared.escape_is_ours(), running);
 
         // --- Takeover ------------------------------------------------
         let moved = mouse.coords != last_mouse;
@@ -228,7 +229,7 @@ fn run(shared: Arc<Shared>) {
             let (ax, ay) = shared.agent_pos();
             let far = (mouse.coords.0 - ax).abs() > TAKEOVER_DISTANCE
                 || (mouse.coords.1 - ay).abs() > TAKEOVER_DISTANCE;
-            if !yielding && ((moved && far) || (user_click && far)) {
+            if !yielding && far && (moved || user_click) {
                 log::info!("user took over at {:?}", mouse.coords);
                 shared.takeover.store(true, Ordering::SeqCst);
                 shared.set_status(Status::Paused);

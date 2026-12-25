@@ -55,12 +55,16 @@ PLIST
 
 # Sign with the stable local identity (scripts/make-signing-cert.sh) so macOS
 # keeps the permissions across rebuilds; fall back to an ad-hoc signature.
+# The hardened runtime: no other program can put its code in the app and use its permissions.
 IDENTITY="${OPEN_SKYDIVE_SIGN:-Open Skydive Local Signing}"
-if security find-certificate -c "$IDENTITY" >/dev/null 2>&1 \
-  && codesign --force --deep --sign "$IDENTITY" "$APP" >/dev/null 2>&1; then
+sign() { codesign --force --options runtime --entitlements scripts/open-skydive.entitlements --sign "$1" "$APP"; }
+if [ -n "${OPEN_SKYDIVE_SIGN:-}" ]; then
+  sign "$IDENTITY"  # A named signer that fails (its key asks, and no one answers) stops the build.
+  echo "Signed with $IDENTITY"
+elif security find-certificate -c "$IDENTITY" >/dev/null 2>&1 && sign "$IDENTITY" 2>/dev/null; then
   echo "Signed with $IDENTITY"
 else
-  codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+  sign - 2>/dev/null || true
   echo "Signed ad-hoc (run scripts/make-signing-cert.sh to keep permissions across rebuilds)"
 fi
 echo "Built $APP"

@@ -571,13 +571,19 @@ impl Target {
     }
 }
 
-/// A text as a question shows it: on one line, and only its start and its end when it is long.
+/// A text as a question shows it: on one line, and whole. Of a very long one the start and the end ([`cut`]).
 pub fn shown(text: &str) -> String {
-    let (all, start, end) = (400, 250, 120);
+    let (all, start, end) = (4000, 3000, 900);
     let line: Vec<char> = crate::textmode::one_line(text.trim()).chars().collect();
     let part = |c: &[char]| c.iter().collect::<String>();
     let hidden = line.len().saturating_sub(start + end);
     if line.len() <= all { part(&line) } else { format!("{} [\u{2026} {hidden} more letters \u{2026}] {}", part(&line[..start]), part(&line[line.len() - end..])) }
+}
+
+/// Whether a question leaves out some of what goes out: the middle of a very long text, or one that only the asking app
+/// has (`place::given`). A text that says so itself counts too.
+pub fn cut(question: &str) -> bool {
+    [" more letters \u{2026}]", "[the given text, "].iter().any(|mark| question.contains(mark))
 }
 
 /// The one rule for an input as it goes out: it goes (`Allow`), it waits for the owner (`Confirm`) or it never goes
@@ -953,8 +959,11 @@ mod tests {
         assert!(press(&to).ends_with(", after typing \u{201c}BOX-484\u{201d}"), "{}", press(&to));
         (to.name, to.wrote) = (String::new(), String::new());
         assert_eq!(press(&to), "Click something with no name, which the model calls \u{201c}the blue button\u{201d} in Slack | Mira Bakker");
-        let long = shown(&"lid ".repeat(200));
-        assert!(long.chars().count() < 420 && long.contains("429 more letters"), "{long}");
+        let draft = "lid ".repeat(900);
+        assert!(shown(&draft) == draft.trim() && !cut(&shown(&draft)), "a message goes in whole");
+        let long = shown(&"lid ".repeat(1100));
+        assert!(long.chars().count() < 4000 && long.contains("499 more letters") && cut(&long), "{long}");
+        assert!(cut(&crate::place::given("Hi Mira")) && !cut("Click \u{201c}Send\u{201d}"));
     }
 
     #[test]

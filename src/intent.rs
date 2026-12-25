@@ -6,7 +6,7 @@
 //! new direction.
 
 use crate::agent::AgentCmd;
-use crate::shared::{FeedKind, Shared, Status, TOO_SOON};
+use crate::shared::{FeedKind, Shared, Status, ON_THE_MAC, TOO_SOON};
 use crossbeam_channel::Sender;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -163,11 +163,15 @@ pub fn classify(text: &str, reviewing: bool, paused: bool) -> Option<Intent> {
 /// Act on `text` if it is a control command for the current task or reply.
 /// Returns true when it was handled (and must not be sent to the model).
 pub fn handle(shared: &Shared, agent: &Sender<AgentCmd>, text: &str) -> bool {
-    spoken(shared, agent, text, Instant::now())
+    act(shared, agent, text, false)
 }
 
-/// [`handle`] for a phrase that began at `began`: a yes that began before a question is not for it.
-pub fn spoken(shared: &Shared, agent: &Sender<AgentCmd>, text: &str, began: Instant) -> bool {
+/// [`handle`] for a phrase the microphone heard: it is no yes to a step that sends.
+pub fn spoken(shared: &Shared, agent: &Sender<AgentCmd>, text: &str) -> bool {
+    act(shared, agent, text, true)
+}
+
+fn act(shared: &Shared, agent: &Sender<AgentCmd>, text: &str, heard: bool) -> bool {
     let running = shared.running.load(Ordering::SeqCst);
     let chatting = shared.chatting.load(Ordering::SeqCst);
     if !running && !chatting {
@@ -201,10 +205,10 @@ pub fn spoken(shared: &Shared, agent: &Sender<AgentCmd>, text: &str, began: Inst
             let _ = agent.send(AgentCmd::Resume);
         }
         Intent::Yes => {
-            if let Some(r) = review.filter(|r| r.takes(began)) {
-                let _ = agent.send(AgentCmd::ApproveReview(r.id));
-            } else {
-                shared.push_feed(FeedKind::System, TOO_SOON);
+            match review {
+                Some(r) if heard && r.waits => shared.push_feed(FeedKind::System, ON_THE_MAC),
+                Some(r) if r.takes(Instant::now()) => drop(agent.send(AgentCmd::ApproveReview(r.id))),
+                _ => shared.push_feed(FeedKind::System, TOO_SOON),
             }
         }
         Intent::No => {
@@ -246,21 +250,24 @@ mod tests {
     }
 
     #[test]
-    fn a_yes_counts_only_when_it_began_after_the_question_could_be_read() {
+    fn a_yes_to_a_send_is_typed_after_the_question_could_be_read_and_never_spoken() {
         use crate::shared::{Review, SOON};
         let shared = Shared::new(crate::config::Config::default());
         shared.running.store(true, Ordering::SeqCst);
         let (tx, rx) = crossbeam_channel::unbounded();
-        let started = Instant::now() - SOON * 3;
-        let (description, reason) = ("Click \u{201c}Pay\u{201d}".to_string(), String::new());
-        shared.set_status(Status::Review(Review { id: 7, description, reason, started, duration: SOON, waits: true }));
-        // The phrase began before the question or with it, and ended long after.
-        for began in [started - SOON, started, started + SOON / 2] {
-            assert!(spoken(&shared, &tx, "yes", began) && rx.try_recv().is_err(), "{:?}", started.elapsed());
-        }
-        assert!(spoken(&shared, &tx, "no", started) && matches!(rx.try_recv(), Ok(AgentCmd::CancelReview(7))), "a no always counts");
-        assert!(spoken(&shared, &tx, "yes", started + SOON) && matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(7))));
+        let ask = |started, waits| {
+            let (description, reason) = ("Click \u{201c}Pay\u{201d}".to_string(), String::new());
+            shared.set_status(Status::Review(Review { id: 7, description, reason, started, duration: SOON, waits }));
+        };
+        let read = Instant::now() - SOON * 3;
+        ask(read, true);
+        assert!(spoken(&shared, &tx, "yes") && rx.try_recv().is_err(), "any program can play it aloud");
+        assert!(spoken(&shared, &tx, "no") && matches!(rx.try_recv(), Ok(AgentCmd::CancelReview(7))), "a no always counts");
         assert!(handle(&shared, &tx, "yes") && matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(7))), "typed");
+        ask(read, false);
+        assert!(spoken(&shared, &tx, "yes") && matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(7))), "it goes on by itself too");
+        ask(Instant::now(), true);
+        assert!(handle(&shared, &tx, "yes") && rx.try_recv().is_err(), "no one has read it yet");
     }
 
     #[test]
