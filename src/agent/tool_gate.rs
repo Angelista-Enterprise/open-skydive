@@ -24,8 +24,8 @@ const LOOKS: &[&str] = &[
     "go", "back", "tab", "tabs", "hover", "scroll", "wheel", "resize", "console", "network", "resolve", "docs", "tree", "info", "convert",
     "thinking", "sequentialthinking",
 ];
-/// Tools that change only a note, a folder or a window of this Mac.
-const OWN: &[&str] = &["create_entities", "create_relations", "add_observations", "open_nodes", "create_directory", "browser_close"];
+/// Tools that change only a note, a folder or a window of this Mac, and Gnomon's that only read.
+const OWN: &[&str] = &["now", "recall", "self", "create_entities", "create_relations", "add_observations", "open_nodes", "create_directory", "browser_close"];
 
 const READ_AGAIN: &str = "not run: since you read this page it can be another one, and its marks too. Read it again (a snapshot), then use the new mark.";
 
@@ -403,14 +403,14 @@ mod tests {
         for name in [
             "send_message", "sendMessage", "DELETE_FILE", "calendar-deleteEvent", "write_file", "edit_file", "create_event", "create_issue", "add_comment",
             "browser_evaluate", "browser_run_code_unsafe", "browser_file_upload", "browser_handle_dialog", "browser_drop", "execute_command", "query", "do_it",
-            "create_check_run", "update_input",
+            "create_check_run", "update_input", "act", "send_now",
         ] {
             assert!(waits(&seen, name, json!({})), "{name}");
         }
         for name in [
             "read_file", "list_directory", "directory_tree", "get_comments", "search_nodes", "create_entities", "get-library-docs", "resolve-library-id",
             "get_current_time", "convert_time", "sequentialthinking", "fetch", "browser_snapshot", "browser_take_screenshot", "browser_wait_for",
-            "browser_select_dropdown", "browser_close", "browser_tabs",
+            "browser_select_dropdown", "browser_close", "browser_tabs", "now", "recall", "self", "find",
         ] {
             assert!(!waits(&seen, name, json!({})), "{name}");
         }
