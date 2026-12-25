@@ -615,6 +615,9 @@ impl Agent {
                 other => log::info!("agent: {other:?} came with nothing to act on, no effect"),
             }
             if from_app {
+                // One that ended before a turn, or with none (`report_instant`): its last line says how.
+                let failed = self.shared.ui.lock().feed.back().is_some_and(|f| f.kind == FeedKind::Error);
+                self.shared.run_ends(failed);
                 crate::bridge::APP_TASKS_DONE.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -1021,6 +1024,7 @@ impl Agent {
 
         let outcome = self.turns(&cfg, started);
         self.recheck_placed();
+        self.shared.run_ends(outcome.is_err());
         let ended = match &outcome {
             Err(_) => "failed",
             Ok(()) if self.shared.stop_requested() => "stopped by the user",
@@ -1363,6 +1367,7 @@ impl Agent {
             }
         }
         self.shared.push_feed(FeedKind::System, "Reached the turn limit for this task.");
+        *self.shared.ended.lock() = Some("limit");
         Ok(())
     }
 

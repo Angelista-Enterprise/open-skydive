@@ -33,6 +33,11 @@ impl OpenAiCompatible {
         Ok(Self { cfg, http, prefix: RefCell::default() })
     }
 
+    /// A model server on this Mac: it can be starting again.
+    fn is_local(&self) -> bool {
+        ["127.0.0.1", "localhost"].iter().any(|h| self.cfg.base_url.contains(h))
+    }
+
     fn is_official_openai(&self) -> bool {
         self.cfg.base_url.contains("api.openai.com")
     }
@@ -93,7 +98,7 @@ impl OpenAiCompatible {
         }
         // A local Qwen (OMLX, llama.cpp) thinks by default: 149 of 172 tokens on a one-line act, 2.3 s against 0.9 s
         // (2026-12-19). A computer-use turn picks one action; it needs no thinking.
-        if ["127.0.0.1", "localhost"].iter().any(|h| self.cfg.base_url.contains(h)) {
+        if self.is_local() {
             body["chat_template_kwargs"] = json!({"enable_thinking": false});
         }
         if native && !req.tools.is_empty() {
@@ -145,6 +150,9 @@ fn native_assistant(text: &str, calls: &[ToolCall]) -> Value {
     }
     msg
 }
+
+/// The longest wait for a model server on this Mac that starts again (Kapitsa takes about 12 s).
+const RESTART: Duration = Duration::from_secs(60);
 
 struct Prefix {
     token: String,
@@ -262,7 +270,21 @@ impl ChatModel for OpenAiCompatible {
         crate::turnlog::dump(&body);
         let started = Instant::now();
         let delta = self.prefix.take().and_then(|p| p.append(&body));
-        let mut resp = self.post(delta.as_ref().unwrap_or(&body))?;
+        let first = delta.as_ref().unwrap_or(&body);
+        let mut resp = self.post(first);
+        // Not there yet: nothing of this turn has run, so the same request goes again.
+        while self.is_local() && started.elapsed() < RESTART && match &resp {
+            Ok(r) => matches!(r.status().as_u16(), 502 | 503),
+            Err(e) => e.is_connect(),
+        } {
+            log::info!("the model server does not answer yet");
+            if on_event(StreamEvent::Thinking("")) == Flow::Abort {
+                return Ok(Turn { aborted: true, ..Turn::default() });
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            resp = self.post(first);
+        }
+        let mut resp = resp?;
         if delta.is_some() && matches!(resp.status().as_u16(), 400 | 404 | 409 | 422) {
             resp = self.post(&body)?;
         }
@@ -286,6 +308,7 @@ impl ChatModel for OpenAiCompatible {
         let mut tags = TagParser::new();
         let mut partial: BTreeMap<u64, PartialCall> = BTreeMap::new();
         let mut aborted = false;
+        let mut whole = false;
 
         // Handles one parsed chunk (a streamed delta, or a whole message for
         // servers that ignore `stream`).
@@ -375,6 +398,7 @@ impl ChatModel for OpenAiCompatible {
         if is_sse {
             read_sse(resp, |_, data| {
                 if data == "[DONE]" {
+                    whole = true;
                     return Ok(false);
                 }
                 let v: Value = match serde_json::from_str(data) {
@@ -384,12 +408,17 @@ impl ChatModel for OpenAiCompatible {
                 if let Some(err) = v.get("error") {
                     bail!("model error: {}", err.get("message").unwrap_or(err));
                 }
+                whole |= v["choices"][0]["finish_reason"].is_string();
                 if handle(&v, &mut turn, &mut tags, &mut partial) == Flow::Abort {
                     aborted = true;
                     return Ok(false);
                 }
                 Ok(true)
             })?;
+            // The server died in the middle: half an answer is none.
+            if !whole && !aborted {
+                bail!("the model server stopped in the middle of its answer");
+            }
         } else {
             let v: Value = resp.json()?;
             if handle(&v, &mut turn, &mut tags, &mut partial) == Flow::Abort {

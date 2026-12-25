@@ -252,6 +252,8 @@ pub struct Shared {
     /// The window the task that runs, or the last one, works in: its number, when macOS gives one, and the bundle id of
     /// its app.
     pub window: Mutex<Option<(Option<u32>, String)>>,
+    /// How the last task ended, for the app that gave it: `done`, `stopped`, `limit` or `error`. None while one runs.
+    pub ended: Mutex<Option<&'static str>>,
 }
 
 /// At most this many waiting notes: the oldest go first (a long idle stretch must not fill a turn).
@@ -291,6 +293,7 @@ impl Shared {
             notes: Mutex::new(Default::default()),
             placed: Mutex::new(None),
             window: Mutex::new(None),
+            ended: Mutex::new(None),
         })
     }
 
@@ -364,6 +367,15 @@ impl Shared {
         self.repaint();
     }
 
+    /// A task is over: what was said of its end before stays, a stop of the user counts first.
+    pub fn run_ends(&self, failed: bool) {
+        let mut ended = self.ended.lock();
+        if self.stop_requested() {
+            *ended = Some("stopped");
+        }
+        ended.get_or_insert(if failed { "error" } else { "done" });
+    }
+
     /// The hands press Escape now: for a moment an Escape is not the owner's.
     pub fn own_escape(&self) {
         *self.escaped.lock() = Some(Instant::now());
@@ -381,6 +393,7 @@ impl Shared {
     /// waited for it.
     pub fn run_begins(&self) {
         *self.window.lock() = None;
+        *self.ended.lock() = None;
         self.running.store(true, Ordering::SeqCst);
     }
 

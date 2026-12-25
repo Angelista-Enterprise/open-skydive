@@ -197,6 +197,7 @@ fn hold<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel::Recei
             HoldStep::Quiet => break,
             HoldStep::GiveUp => {
                 shared.push_feed(FeedKind::Error, "Stopped: you kept using the mouse and keyboard.");
+                *shared.ended.lock() = Some("error");
                 return ("not run: the owner kept using the mouse or keyboard, so the task ended".into(), true);
             }
         }

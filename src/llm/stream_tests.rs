@@ -232,6 +232,31 @@ fn anthropic_tool_use_blocks_stream() {
 }
 
 #[test]
+fn a_model_server_that_starts_again_is_waited_for_and_half_an_answer_is_an_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let word = data(json!({"choices":[{"delta":{"content":"Done."}}]}));
+        let ok = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        let bad = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        // It loads, it answers, it dies in the middle, it loads again.
+        for reply in [bad.to_string(), format!("{ok}{word}data: [DONE]\n\n"), format!("{ok}{word}"), bad.to_string()] {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_request(&mut socket);
+            socket.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let model = openai::OpenAiCompatible::new(ModelConfig { base_url, ..ModelConfig::default() }).unwrap();
+    let messages = [Message::user_text("start")];
+    let ask = |stop: bool| model.stream(&Request { system: "sys", messages: &messages, tools: &[] }, &mut |_| if stop { Flow::Abort } else { Flow::Continue });
+    assert_eq!(ask(false).unwrap().text, "Done.");
+    assert!(ask(false).unwrap_err().to_string().contains("in the middle"));
+    // A stop of the user ends the wait at once.
+    assert!(ask(true).unwrap().aborted);
+    server.join().unwrap();
+}
+
+#[test]
 fn stale_prefix_retries_full_history_once() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());

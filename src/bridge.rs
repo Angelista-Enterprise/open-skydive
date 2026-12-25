@@ -183,6 +183,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             shared.push_feed(crate::shared::FeedKind::System, format!("From another app: {}", crate::place::told(&text)));
             *shared.placed.lock() = exact.map(|_| crate::place::Placed::No);
             *shared.window.lock() = None;
+            *shared.ended.lock() = None;
             let _ = agent.send(AgentCmd::FromApp(text, exact.map(|e| crate::place::Exact(e.into()))));
             let mut reply = json!({"ok": true, "note": "started; poll skydive_status", "done": done});
             if exact.is_some() {
@@ -224,6 +225,9 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 if let Some(note) = placed.note() {
                     reply["placed_note"] = json!(note);
                 }
+            }
+            if let Some(ended) = *shared.ended.lock() {
+                reply["ended"] = json!(ended);
             }
             if let Some((id, bundle)) = shared.window.lock().as_ref() {
                 reply["window"] = json!({"id": id, "bundle": bundle});
@@ -284,11 +288,17 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             }
         }
         // Held until the done count passes `after` (the count `run_task` gave), then the status: the caller learns
-        // the end at once, with no polling.
+        // the end at once, with no polling. With `review` (the `what` of the question it knows of, "" for none) it is
+        // answered too when another question waits for the owner, or that one is gone.
         "wait" => {
             let after = req.get("after").and_then(Value::as_u64).unwrap_or(0);
+            let known = req.get("review").and_then(Value::as_str);
+            let asks = || match shared.status() {
+                Status::Review(r) if r.waits => r.description,
+                _ => String::new(),
+            };
             let began = std::time::Instant::now();
-            while APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst) <= after && began.elapsed() < WAIT_MAX {
+            while APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst) <= after && began.elapsed() < WAIT_MAX && known.is_none_or(|k| k == asks()) {
                 std::thread::sleep(std::time::Duration::from_millis(30));
             }
             handle(shared, agent, &json!({"op": "status"}))
@@ -525,6 +535,17 @@ mod tests {
             let r = handle(&shared, &tx, &json!({"op": "wait", "after": after}));
             assert_eq!((&r["window"], &r["working"]), (&window, &json!(false)));
         }
+        // How it ended, only when it has: a stop counts first, and what was said before stays.
+        let ended = |stop: bool, said, failed| {
+            shared.run_begins();
+            assert!(status().get("ended").is_none(), "it runs");
+            *shared.ended.lock() = said;
+            shared.stop.store(stop, std::sync::atomic::Ordering::SeqCst);
+            shared.run_ends(failed);
+            shared.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+            status()["ended"].clone()
+        };
+        assert_eq!([ended(false, None, false), ended(false, None, true), ended(false, Some("limit"), false), ended(true, Some("limit"), true)], ["done", "error", "limit", "stopped"]);
         // A run of the owner's own, or a live call, that has no window yet.
         shared.run_begins();
         assert!(status().get("window").is_none());
@@ -565,6 +586,20 @@ mod tests {
         assert!(answer("Click Send", true)["error"].is_string() && rx.try_recv().is_err(), "nothing reached the agent");
         assert_eq!(answer("Click Send (2)", true)["ok"], true);
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(8))));
+
+        // `wait` tells of a question that the caller does not know, and of one that is gone; without `review` it holds on.
+        let _one = TASKS.lock();
+        let after = APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst);
+        let wait = |known: &str| handle(&shared, &tx, &json!({"op": "wait", "after": after, "review": known}));
+        assert_eq!(wait("")["review"]["what"], "Click Send (2)");
+        assert_eq!(wait("Click Send")["review"]["what"], "Click Send (2)");
+        std::thread::scope(|s| {
+            let holds = s.spawn(|| wait("Click Send (2)"));
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            assert!(!holds.is_finished(), "it knows this one");
+            shared.set_status(Status::Thinking);
+            assert_eq!(holds.join().unwrap()["review"], Value::Null);
+        });
 
         // A yes in the first moment is one to something else; a no always counts.
         ask(9, "Click Pay", std::time::Instant::now());
