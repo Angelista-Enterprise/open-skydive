@@ -103,7 +103,7 @@ impl Agent {
     pub(super) fn unseen(&self) -> Option<String> {
         let window = ax::screen_key(None)?;
         // Docklane's tiles name every window, private ones too, and Gnomon's panel asks the owner.
-        if crate::apps::front_bundle().is_some_and(|b| crate::guard::kept_out(&b)) {
+        if crate::apps::front_bundle().is_some_and(|b| crate::guard::kept_out(&b) || crate::guard::locked(&b)) {
             return Some(format!("an app that only the user uses ({})", window.split(" | ").next().unwrap_or_default()));
         }
         crate::guard::unseen(&window, &ax::reached(None), &self.shared.config.read().behavior.never_apps)

@@ -29,6 +29,18 @@ const KEEP_OUT: &[(&str, &str)] = &[("Docklane", "io.github.mertdurukan.docklane
 /// What the model reads then.
 pub const KEPT_OUT: &str = "refused: that would land in Docklane or Gnomon, where only the user clicks and types. Click into the window of your task instead.";
 
+/// The windows where macOS asks for a password or a finger, and the apps that keep passwords, by how their bundle ids begin.
+const LOCKED: &[&str] = &[
+    "com.apple.securityagent", "com.apple.localauthentication", "com.apple.coreauthd", "com.apple.passwords", "com.apple.keychainaccess",
+    "com.1password.", "com.agilebits.", "com.bitwarden.",
+];
+
+/// Whether only the owner may see and use that app.
+pub fn locked(bundle: &str) -> bool {
+    let bundle = bundle.to_lowercase();
+    LOCKED.iter().any(|id| bundle.starts_with(id))
+}
+
 pub fn kept_out(bundle: &str) -> bool {
     KEEP_OUT.iter().any(|(_, id)| bundle.starts_with(id))
 }
@@ -36,7 +48,13 @@ pub fn kept_out(bundle: &str) -> bool {
 /// Why the hands do nothing in `place`: an app by its bundle id, and what is in front also by its name and its page's
 /// site. `never`: `[behavior] never_apps`.
 pub fn refusal(place: &str, never: &[String]) -> Option<String> {
-    if kept_out(place) { Some(KEPT_OUT.into()) } else { listed(place, never) }
+    if kept_out(place) {
+        return Some(KEPT_OUT.into());
+    }
+    if locked(place) {
+        return Some(NO_PASSWORDS.into());
+    }
+    listed(place, never)
 }
 
 /// The line for the model when `what`, an app or a site, is on the owner's list: a name there is a word of its name, its
@@ -306,10 +324,18 @@ const CHAT_IDS: &[&str] = &[
     "com.tencent.xinwechat", "jp.naver.line", "com.skype.skype", "us.zoom.xos",
 ];
 
+const RUNS_SCRIPT: &str = "Run a script, which can do anything";
+const SEARCH_ACTS: &str = "Let the search of macOS act on this: it can open something, but also send or run it";
+
 /// Keys that send or delete in one app only: its name, its bundle id, the keys, and what they do there.
 const APP_KEYS: &[(&str, &str, &[&str], &str)] = &[
     ("mail", "com.apple.mail", &["cmd+shift+d"], "Send the mail"),
     ("finder", "com.apple.finder", &["cmd+backspace", "cmd+delete"], "Move to the Trash"),
+    ("script editor", "com.apple.scripteditor2", &["cmd+r"], RUNS_SCRIPT),
+    ("automator", "com.apple.automator", &["cmd+r"], RUNS_SCRIPT),
+    ("shortcuts", "com.apple.shortcuts", &["cmd+r"], RUNS_SCRIPT),
+    ("spotlight", "com.apple.spotlight", &["enter"], SEARCH_ACTS),
+    ("siri ai", "com.apple.campo", &["enter"], SEARCH_ACTS),
 ];
 
 /// Field names that hold secrets or money details: typing into one is
@@ -501,6 +527,14 @@ impl Target {
         matches!(self.role.as_str(), "AXButton" | "AXMenuItem") && self.name.trim().is_empty()
     }
 
+    /// Why a click on `name` runs something, in the apps that are made for it.
+    fn runs(&self, name: &str) -> Option<String> {
+        let app = self.app.to_lowercase();
+        let (.., why) = APP_KEYS.iter().find(|(n, id, _, why)| (app == *n || app == *id) && [RUNS_SCRIPT, SEARCH_ACTS].contains(why))?;
+        let run = words(name).iter().any(|w| matches!(w.as_str(), "run" | "play" | "start" | "voer" | "uitvoeren" | "speel"));
+        (*why == SEARCH_ACTS && !text_entry(&self.role) || run).then(|| why.to_string())
+    }
+
     /// Whether `input` opens the developer tools of a browser, or runs a script there. A script presses “Send” by itself,
     /// and no gate sees it (Kapitsa 4-bit did it to fill in a form, 2026-12-25).
     fn runs_script(&self, input: Input) -> bool {
@@ -579,6 +613,9 @@ impl Target {
                 _ => None,
             };
             return app_key(combo, self.kind()).or(does);
+        }
+        if let Some(why) = app_key(combo, self.kind()) {
+            return Some(why);
         }
         if self.nameless() {
             return Some(NO_NAME.into());
@@ -680,7 +717,7 @@ pub fn last_look(input: Input, to: &Target, never: &[String], sends: bool) -> Ve
         Input::Press(said) if !sends => risky_on(&to.role, said).then(|| click(said)),
         // Nothing can be read there, and the model does not say what it is.
         Input::Press("") if to.role.is_empty() && to.name.is_empty() => Some(NO_NAME.into()),
-        Input::Press(said) => [&to.name, said].into_iter().find(|n| to.sends_by(n)).map(click).or(to.ends_form().then(|| click(&to.name))).or(to.nameless().then(|| NO_NAME.into())),
+        Input::Press(said) => [&to.name, said].into_iter().find(|n| to.sends_by(n)).map(click).or_else(|| to.runs(&to.name).or_else(|| to.runs(said))).or(to.ends_form().then(|| click(&to.name))).or(to.nameless().then(|| NO_NAME.into())),
         _ if !sends => None,
         Input::Drop => {
             let trash = words(&to.name).iter().any(|w| matches!(w.as_str(), "trash" | "bin" | "prullenmand" | "airdrop"));
@@ -1108,6 +1145,18 @@ mod tests {
         for name in ["JavaScript Console", "Inspect", "Show Web Inspector", "Developer Tools"] {
             assert!(blocked(Input::Press(""), &at("Google Chrome", "AXMenuItem", name, "")), "{name}");
         }
+        // Where macOS asks for a password, and where they are kept: nothing goes there, and no one is asked.
+        for app in ["com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent", "com.1password.1password", "com.apple.Passwords"] {
+            assert!(refusal(app, &[]).is_some_and(|why| why == NO_PASSWORDS), "{app}");
+        }
+        assert!(refusal("com.apple.Safari", &[]).is_none());
+        // What runs a script or acts by itself waits for a yes.
+        let asks = |input: Input, to: &Target| matches!(last_look(input, to, &[], true), Verdict::Confirm(_));
+        let editor = at("com.apple.ScriptEditor2", "AXTextArea", "", "beep");
+        assert!(asks(Input::Key("cmd+r"), &editor) && !asks(Input::Key("cmd+a"), &editor) && !asks(Input::Text("beep"), &editor));
+        assert!(asks(Input::Press(""), &at("com.apple.shortcuts", "AXButton", "Run Shortcut", "")) && !asks(Input::Press(""), &at("com.apple.shortcuts", "AXButton", "All Shortcuts", "")));
+        let search = at("com.apple.campo", "AXTextField", "Search", "tell Mira yes");
+        assert!(asks(Input::Key("enter"), &search) && !asks(Input::Text("BOX-484"), &search) && asks(Input::Press(""), &at("com.apple.campo", "AXButton", "Tell Mira", "")));
         for name in ["Send", "Inspection report", "Settings"] {
             assert!(!blocked(Input::Press(""), &at("Google Chrome", "AXButton", name, "")), "{name}");
         }
