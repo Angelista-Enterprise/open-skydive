@@ -114,8 +114,21 @@ fn last(lines: &mut BufReader<std::os::unix::net::UnixStream>) -> bool {
     lines.get_ref().set_nonblocking(false).is_ok() && none
 }
 
-/// Whether this is a connection to a program that listens at a path, such as Docklane. A host gives `--mcp` a pipe or a
-/// pair of sockets, which have none. One that gives it its own connection to Docklane wants to pass for this app.
+/// Whether this program was started on a connection that another one made, to Docklane for one, to pass for this app
+/// there. Asked before anything is read or written: a word on that connection is what the other one waits for.
+#[cfg(unix)]
+pub fn on_a_borrowed_connection() -> bool {
+    use std::os::fd::AsFd;
+    dialled(std::io::stdin().as_fd()) || dialled(std::io::stdout().as_fd()) || dialled(std::io::stderr().as_fd())
+}
+
+#[cfg(not(unix))]
+pub fn on_a_borrowed_connection() -> bool {
+    false
+}
+
+/// Whether this is a connection to a program that listens at a path. A host gives `--mcp` a pipe or a pair of sockets,
+/// which have none.
 #[cfg(unix)]
 fn dialled(fd: std::os::fd::BorrowedFd) -> bool {
     fd.try_clone_to_owned().is_ok_and(|fd| std::os::unix::net::UnixStream::from(fd).peer_addr().is_ok_and(|a| !a.is_unnamed()))
@@ -400,12 +413,8 @@ pub fn content_for(answer: &Value) -> Value {
 /// `open-skydive --mcp`: an MCP server on stdin/stdout.
 #[cfg(unix)]
 pub fn serve_stdio() -> anyhow::Result<()> {
-    use std::os::fd::AsFd;
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
-    if dialled(stdin.as_fd()) || dialled(stdout.as_fd()) {
-        std::process::exit(1);
-    }
     for line in stdin.lock().lines() {
         let line = line?;
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
