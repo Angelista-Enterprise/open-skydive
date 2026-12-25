@@ -3305,9 +3305,19 @@ impl Agent {
         };
         self.shared.set_status(Status::Review(review.clone()));
         self.log("review", reason);
+        // Open from the yes to a question that waits, until the owner's finger is there.
+        let mut touch: Option<crate::touch::Touch> = None;
         loop {
             if self.shared.stop_requested() {
                 return ReviewOutcome::Stopped;
+            }
+            match touch.as_ref().and_then(crate::touch::Touch::said) {
+                Some(true) => return ReviewOutcome::Approved,
+                Some(false) => {
+                    touch = None;
+                    self.shared.push_feed(FeedKind::System, "No Touch ID or password: the question still waits.");
+                }
+                None => {}
             }
             // A task from the phone waits for an answer there: the phone
             // may not be looked at within the countdown.
@@ -3326,7 +3336,10 @@ impl Agent {
                     log::info!("review {id}: a yes {} ms after it began, no effect", review.started.elapsed().as_millis());
                     self.shared.push_feed(FeedKind::System, crate::shared::TOO_SOON);
                 }
-                Ok(AgentCmd::ApproveReview(id)) if id == review.id => return if waits { ReviewOutcome::Approved } else { ReviewOutcome::Passed },
+                Ok(AgentCmd::ApproveReview(id)) if id == review.id && !waits => return ReviewOutcome::Passed,
+                Ok(AgentCmd::ApproveReview(id)) if id == review.id => {
+                    touch.get_or_insert_with(|| crate::touch::ask(&review.description));
+                }
                 Ok(AgentCmd::CancelReview(id)) if id == review.id => return ReviewOutcome::Cancelled,
                 Ok(late @ (AgentCmd::ApproveReview(_) | AgentCmd::CancelReview(_))) => {
                     log::info!("review {}: {late:?} answers an earlier question, no effect", review.id);

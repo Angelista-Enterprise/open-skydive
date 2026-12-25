@@ -47,6 +47,7 @@ mod kokoro;
 mod textmode;
 mod timings;
 mod tools;
+mod touch;
 mod transcript;
 mod turnlog;
 mod ui;

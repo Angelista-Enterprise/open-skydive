@@ -171,6 +171,46 @@ fn a_review_takes_only_the_answer_with_its_own_number() {
 }
 
 #[test]
+fn a_yes_counts_only_with_the_owners_finger() {
+    use crate::touch::made_up::{asked, fingers};
+    let (mut a, tx) = agent(slack());
+    let mut ask = |waits: bool, yes: Option<bool>| with_owner(&mut a, &tx, yes, |a| a.review("Click Send", "sends", waits)).0;
+    fingers(&[]);
+    assert_eq!(ask(true, Some(true)), ReviewOutcome::Approved);
+    assert!(asked().len() == 1 && asked()[0].starts_with("Click Send ("), "{:?}", asked());
+    // The window is closed, or no one comes: the question ends with no yes.
+    for finger in [Some(false), None] {
+        fingers(&[finger]);
+        assert!(matches!(ask(true, Some(true)), ReviewOutcome::NoOwner(_)), "{finger:?}");
+        assert_eq!(asked().len(), 1);
+    }
+    fingers(&[]);
+    assert_eq!((ask(true, Some(false)), ask(false, None)), (ReviewOutcome::Cancelled, ReviewOutcome::Passed));
+    assert!(asked().is_empty(), "a no and a countdown need none");
+
+    // While the window is open, a no still counts, and a second yes opens no second window.
+    fingers(&[None]);
+    let shared = a.shared.clone();
+    let owner = std::thread::spawn(move || {
+        let id = loop {
+            if let Status::Review(r) = shared.status()
+                && r.waits
+                && r.takes(Instant::now())
+            {
+                break r.id;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        for said in [AgentCmd::ApproveReview(id), AgentCmd::ApproveReview(id), AgentCmd::CancelReview(id)] {
+            tx.send(said).unwrap();
+        }
+    });
+    assert_eq!(a.review("Click Send", "sends", true), ReviewOutcome::Cancelled);
+    owner.join().unwrap();
+    assert_eq!(asked().len(), 1);
+}
+
+#[test]
 fn no_two_questions_have_the_same_words() {
     let (mut a, tx) = agent(slack());
     let mut words = std::collections::HashSet::new();

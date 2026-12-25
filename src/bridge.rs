@@ -308,7 +308,12 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                         return json!({"error": crate::shared::TOO_SOON});
                     }
                     let _ = agent.send(if allow { AgentCmd::ApproveReview(r.id) } else { AgentCmd::CancelReview(r.id) });
-                    json!({"ok": true})
+                    let mut reply = json!({"ok": true});
+                    // The question waits on until the owner's finger is there (`touch.rs`).
+                    if allow && r.waits && cfg!(target_os = "macos") {
+                        reply["touch"] = json!(true);
+                    }
+                    reply
                 }
                 _ => json!({"error": "that review is not waiting any more"}),
             }
@@ -651,9 +656,9 @@ mod tests {
         assert!(answer("Click Delete", true)["error"].is_string(), "a yes to another review");
         assert!(handle(&shared, &tx, &json!({"op": "review", "what": "Click Send"}))["error"].is_string(), "no answer in it");
         assert!(rx.try_recv().is_err(), "nothing reached the agent");
-        assert_eq!(answer("Click Send", true)["ok"], true);
+        assert_eq!(answer("Click Send", true), if cfg!(target_os = "macos") { json!({"ok": true, "touch": true}) } else { json!({"ok": true}) });
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(7))));
-        assert_eq!(answer("Click Send", false)["ok"], true);
+        assert_eq!(answer("Click Send", false), json!({"ok": true}), "a no needs no finger");
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::CancelReview(7))));
 
         // The next click on Send is another question, with its own words (`Agent::review`): a late yes is not for it.
@@ -785,7 +790,7 @@ mod tests {
         assert_eq!(says(|_, yes| !yes, true)[0], json!({"error": NOT_GNOMON}));
         assert_eq!(says(|_, yes| !yes, false)[0], json!({"ok": true}));
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::CancelReview(7))));
-        assert_eq!(says(|_, _| true, true)[0], json!({"ok": true}));
+        assert_eq!(says(|_, _| true, true)[0]["ok"], true);
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(7))));
     }
 
