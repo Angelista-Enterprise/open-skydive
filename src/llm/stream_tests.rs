@@ -239,8 +239,8 @@ fn a_model_server_that_starts_again_is_waited_for_and_half_an_answer_is_an_error
         let word = data(json!({"choices":[{"delta":{"content":"Done."}}]}));
         let ok = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
         let bad = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        // It loads, it answers, it dies in the middle, it loads again.
-        for reply in [bad.to_string(), format!("{ok}{word}data: [DONE]\n\n"), format!("{ok}{word}"), bad.to_string()] {
+        // It dies before a word, it loads, it answers, it dies in the middle, it loads again.
+        for reply in [String::new(), bad.to_string(), format!("{ok}{word}data: [DONE]\n\n"), format!("{ok}{word}"), bad.to_string()] {
             let (mut socket, _) = listener.accept().unwrap();
             read_request(&mut socket);
             socket.write_all(reply.as_bytes()).unwrap();

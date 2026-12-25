@@ -272,10 +272,10 @@ impl ChatModel for OpenAiCompatible {
         let delta = self.prefix.take().and_then(|p| p.append(&body));
         let first = delta.as_ref().unwrap_or(&body);
         let mut resp = self.post(first);
-        // Not there yet: nothing of this turn has run, so the same request goes again.
+        // Not there yet, or it went away before a word of an answer: nothing of this turn has run, so the same request goes again.
         while self.is_local() && started.elapsed() < RESTART && match &resp {
             Ok(r) => matches!(r.status().as_u16(), 502 | 503),
-            Err(e) => e.is_connect(),
+            Err(e) => e.is_connect() || e.is_request() && !e.is_timeout(),
         } {
             log::info!("the model server does not answer yet");
             if on_event(StreamEvent::Thinking("")) == Flow::Abort {
