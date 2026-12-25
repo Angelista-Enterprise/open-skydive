@@ -38,11 +38,19 @@ pub fn at_once(what: &str) -> Option<Touch> {
     (cfg!(target_os = "macos") && !cfg!(feature = "bench")).then(|| ask(what))
 }
 
+/// How much of a question the window of macOS shows for sure.
+const FITS: usize = 160;
+
+/// Whether the window shows all of `what`. It covers the card, so a longer one is read there first.
+pub fn fits(what: &str) -> bool {
+    crate::tools::ellipsize(what, usize::MAX).chars().count() <= FITS
+}
+
 /// `what` for the window of macOS, which cuts a long text and does not say so.
 #[cfg(any(test, target_os = "macos"))]
 fn words(what: &str) -> String {
-    let short = crate::tools::ellipsize(what, 160);
-    let cut = if short.ends_with('…') { " (cut short here: first read all of it on the card)" } else { "" };
+    let short = crate::tools::ellipsize(what, FITS);
+    let cut = if fits(what) { "" } else { " (cut short here: first read all of it on the card)" };
     format!("do this{cut}: {short}")
 }
 

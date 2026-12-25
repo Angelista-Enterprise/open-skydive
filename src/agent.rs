@@ -3416,9 +3416,10 @@ impl Agent {
         };
         self.shared.set_status(Status::Review(review.clone()));
         self.log("review", reason);
-        // Opens by itself once the question could be read: the finger is the yes. After a Cancel there, a yes opens it again.
+        // Opens by itself once the question could be read: the finger is the yes. After a Cancel there, and for a question
+        // too long for that window, a yes opens it.
         let mut touch: Option<crate::touch::Touch> = None;
-        let mut unopened = waits;
+        let mut unopened = waits && crate::touch::fits(&review.description);
         loop {
             if self.shared.stop_requested() {
                 return ReviewOutcome::Stopped;

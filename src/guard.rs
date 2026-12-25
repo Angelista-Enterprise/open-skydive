@@ -428,9 +428,12 @@ pub fn message_box(focus: Option<(&str, &str)>, app: Option<&str>) -> bool {
 
 /// Whether typing `text` can do no more than fill in a box, whatever the model flagged: one line into an ordinary
 /// field (`focus`: its role, name and whether it is secure), or a sum anywhere (a calculator has no field). Not in a
-/// message box or a secret field, and not with no field in focus: letters are shortcuts there.
+/// message box or a secret field, and not with no field in focus: letters are shortcuts there. Line breaks only in a
+/// named box of many lines in a browser (the last gate reads each one): elsewhere they can run or send something.
 pub fn only_fills(text: &str, focus: Option<(&str, &str, bool)>, app: Option<&str>) -> bool {
-    if text.chars().any(char::is_control) {
+    let note = matches!(focus, Some(("AXTextArea", label, _)) if !label.trim().is_empty() && !label.to_lowercase().contains("terminal"))
+        && app.is_some_and(crate::apps::is_browser);
+    if text.chars().any(|c| c.is_control() && !(note && c == '\n')) {
         return false;
     }
     match focus {
@@ -1381,6 +1384,13 @@ mod tests {
         // A line break may send or submit.
         assert!(!only_fills("Mira\n", field("AXTextField", "Name"), Some("Safari")));
         assert!(!only_fills("12\t34", None, None));
+        // A story in a note on a page: its line breaks stay in the box.
+        let story = |label, app| only_fills("The puzzle box\n\nIt opened.", field("AXTextArea", label), Some(app));
+        assert!(story("Note", "Google Chrome") && story("Note", "Safari"));
+        for (label, app) in [("Message", "Safari"), ("", "Safari"), ("Terminal input", "Safari"), ("Note", "Terminal"), ("Note", "Slack")] {
+            assert!(!story(label, app), "{label} in {app}");
+        }
+        assert!(!only_fills("a\tb", field("AXTextArea", "Note"), Some("Safari")));
         // Message boxes and secrets, by name, by app or by kind.
         assert!(!only_fills("hi", field("AXTextArea", "Add a comment"), Some("Safari")));
         assert!(!only_fills("hi", field("AXTextArea", ""), Some("Slack")));

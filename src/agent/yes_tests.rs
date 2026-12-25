@@ -233,6 +233,14 @@ fn the_finger_alone_is_the_yes() {
         let (said, windows) = ask(&[Some(true)], true, None);
         assert!(matches!(said, ReviewOutcome::NoOwner(_)) && windows == 0, "{bundle}: {said:?} {windows}");
     }
+    // The window covers the card: a question it cannot show whole is read first, and a yes opens it.
+    show(slack());
+    let long = format!("Click Send with the text {}", "BOX-484 ".repeat(40));
+    for (yes, windows) in [(None, 0), (Some(true), 1)] {
+        fingers(&[Some(true)]);
+        let said = with_owner(&mut a, &tx, yes, |a| a.review(&long, "sends", true)).0;
+        assert_eq!((said == ReviewOutcome::Approved, asked().len()), (yes.is_some(), windows), "{yes:?}");
+    }
     by_itself(false);
 }
 
