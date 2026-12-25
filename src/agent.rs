@@ -224,6 +224,8 @@ pub struct Agent {
     around: crate::textmode::Around,
     /// This task was told once to type a number, not click its digits.
     digits_told: bool,
+    /// The last turn called no tool, and the model was told so.
+    prodded: bool,
     /// `[behavior] live_session`: events mid-task, `wait`, the list as its changes, slices.
     live: stream::Live,
     /// Commands that came while something else ran: the main loop takes them before the channel, none is dropped.
@@ -576,6 +578,7 @@ impl Agent {
             listed_in: None,
             around: Default::default(),
             digits_told: false,
+            prodded: false,
             live: Default::default(),
             later: Default::default(),
             seen: None,
@@ -1066,6 +1069,7 @@ impl Agent {
         self.loop_stop = false;
         self.nudge = None;
         self.digits_told = false;
+        self.prodded = false;
         self.live_reset(cfg);
 
         for _ in 0..cfg.behavior.max_turns.max(1) {
@@ -1332,6 +1336,16 @@ impl Agent {
                     Stuck::Go => {}
                 }
             }
+
+            // A task of another app that only says what comes next is not over (Kapitsa 4-bit: "Let me paste the draft",
+            // and no call, 2026-12-25). Told once; a second turn with no call ends it as before.
+            let talked = self.for_app && after == After::Continue && executed.is_empty() && !turn.aborted;
+            if talked && !self.prodded {
+                self.prodded = true;
+                self.nudge = Some("You called no tool, so nothing happened. If the task is finished, call done. If not, call the next tool now.".into());
+                continue;
+            }
+            self.prodded = talked;
 
             self.drain_commands();
             let mut more_from_user = !self.pending.is_empty();
