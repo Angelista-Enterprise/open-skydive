@@ -123,6 +123,11 @@ const start = async () => {
   if (!fs.existsSync(app)) throw new Error('no test app: OPEN_SKYDIVE_TEST=1 scripts/bundle-macos.sh')
   fs.rmSync(dir, { recursive: true, force: true })
   for (const d of ['config', 'data', 'files']) fs.mkdirSync(path.join(dir, d), { recursive: true })
+  // The owner's own open apps are never touched: a task once went to their browser, and its tab names came in the proof.
+  const open_now = execFileSync('/usr/bin/lsappinfo', ['visibleProcessList'], { encoding: 'utf8' })
+  const own = [...open_now.matchAll(/-"([^"]+)"/g)].map((m) => m[1].replaceAll('_', ' '))
+  const never = [...new Set([...own, 'Zen', 'Safari', 'Firefox', 'Mail', 'Messages', 'Slack', 'WhatsApp', 'Notes', 'Calendar', 'Photos', 'Contacts', 'Find My'])]
+    .filter((n) => !/^(Google Chrome|TextEdit|Finder|Open Skydive.*)$/.test(n))
   const more = process.env.OSD_CONFIG ? fs.readFileSync(process.env.OSD_CONFIG, 'utf8') : ''
   fs.writeFileSync(
     path.join(dir, 'config/config.toml'),
@@ -149,10 +154,11 @@ allow_other_apps = true
 open_chat_on_launch = false
 live_session = true
 owner_wait_secs = 30
+never_apps = ${JSON.stringify(never)}
 
 ${more}`,
   )
-  const env = { OPEN_SKYDIVE_CONFIG_DIR: `${dir}/config`, OPEN_SKYDIVE_DATA_DIR: `${dir}/data`, OPEN_SKYDIVE_DUMP_TURNS: '1' }
+  const env = { OPEN_SKYDIVE_CONFIG_DIR: `${dir}/config`, OPEN_SKYDIVE_DATA_DIR: `${dir}/data` }
   open('-g', '-n', ...Object.entries(env).flatMap(([k, v]) => ['--env', `${k}=${v}`]), path.resolve(app, '../../..'))
   for (let i = 0; i < 40; i++) {
     await sleep(500)

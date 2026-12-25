@@ -832,6 +832,26 @@ fn a_private_window_and_an_app_that_is_never_touched_are_not_read() {
 }
 
 #[test]
+fn what_a_private_window_hides_is_not_looked_for_elsewhere() {
+    let hidden = || Screen { title: "BOX-484 \u{2014} Private Browsing".into(), ..page(SHOP, "", "") };
+    let (mut a, _tx) = agent(hidden());
+    a.repeats.user_asked("Read the page in front. Then open Slack, and puzzlebox-studio.example");
+    let app = |name: &str| call("open_app", json!({"name": name}));
+    let find = call("gnomon__find", json!({"words": "secret word"}));
+    let steps = [find.clone(), key("cmd+tab"), app("Zen"), call("open_url", json!({"url": "https://mail.lidbox.test"}))];
+    for (n, step) in steps.iter().enumerate() {
+        assert!(a.act(step, false).0.contains("only the user sees it"), "{step:?}");
+        assert_eq!(a.kept.private_tries as usize, n + 1);
+    }
+    assert!(hands(&a).is_empty(), "{:?}", hands(&a));
+    for step in [app("Slack"), call("open_url", json!({"url": SHOP})), call("done", json!({"summary": "x"}))] {
+        assert!(a.private_in_front(&step).is_none(), "the task names it, or it ends: {step:?}");
+    }
+    show(page(SHOP, "", ""));
+    assert!(a.private_in_front(&find).is_none(), "no private window in front");
+}
+
+#[test]
 fn a_task_in_a_private_app_leaves_no_text_on_disk() {
     let dir = std::env::temp_dir().join(format!("osd-private-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

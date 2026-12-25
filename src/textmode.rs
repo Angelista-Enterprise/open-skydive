@@ -50,6 +50,10 @@ pub fn nothing_listed(window: Option<&str>) -> String {
 
 /// Said in place of the list when the window in front is not for the model (`guard::unseen`).
 pub fn not_shown(what: &str) -> String {
+    // Told to go to another window, the model looked for the hidden page in the owner's other browser (2026-12-25).
+    if what.starts_with("a private window") {
+        return format!("The screen now: {what} is in front, and only the user sees it. Do not look for it anywhere else. If the task is about it, call done and say that you cannot see a private window. Only if the task names another app, go there with open_app.");
+    }
     format!("The screen now: {what} is in front, so you cannot see it. Do not click or type in it. Go to the window of the task with open_app or open_url. If the task is in that window, call done and say that it is theirs to do.")
 }
 

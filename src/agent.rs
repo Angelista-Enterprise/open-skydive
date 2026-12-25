@@ -112,6 +112,7 @@ const NO_BOX: &str = "not typed: no text box has the keyboard. Click the box fir
 
 /// How a task ends that tries again what the owner said no to.
 const SAID_NO: &str = "Not done: you said no.";
+const SAID_PRIVATE: &str = "Not done: a private window is in front, and I cannot see it.";
 const CANCELLED: &str = "The user cancelled this action during review. Do not retry it unless they ask.";
 const IN_THE_BOX: &str = " What you typed is in the box and is not sent: never type it a second time.";
 const MOVED: &str = "not done: the window, its text box or the text in it changed while this waited for the owner's OK, so the OK was for another screen. Look at what is in front now; if the step is still right there, do it again and the owner is asked again.";
@@ -290,6 +291,8 @@ struct Kept {
     selected: Option<String>,
     /// It was told to compare a form with the task before it goes out.
     form_told: bool,
+    /// How often it tried something else with a private window in front.
+    private_tries: u32,
 }
 
 impl Kept {
@@ -1409,6 +1412,12 @@ impl Agent {
             if after == After::Continue && (self.kept.no_again || talked && !self.kept.refused.is_empty()) {
                 self.log("assistant", SAID_NO);
                 self.show_reply(SAID_NO, false);
+                self.asked = true;
+                return Ok(());
+            }
+            if after == After::Continue && self.kept.private_tries > 1 {
+                self.log("assistant", SAID_PRIVATE);
+                self.show_reply(SAID_PRIVATE, false);
                 self.asked = true;
                 return Ok(());
             }

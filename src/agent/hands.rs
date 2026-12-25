@@ -67,6 +67,8 @@ impl Agent {
     pub(super) fn act(&mut self, c: &ToolCall, chat_mode: bool) -> (String, After) {
         let (result, a) = if let Some(r) = self.loop_refusal(c) {
             r
+        } else if let Some(no) = self.private_in_front(c) {
+            (no, After::Continue)
         } else if let Some((r, end)) = crate::sentinel::before(&mut self.reflexes, &self.shared, &self.rx, c, &self.listed) {
             (r, if end { After::Finish } else { After::Interrupt })
         } else if chat_mode {
@@ -76,6 +78,28 @@ impl Agent {
         };
         // One answer for every acting call, run or refused, on a list turn.
         (self.answered(c, result), a)
+    }
+
+    /// Why `call` does not run while a private window is in front: only the end of the task, a question to the owner, and an
+    /// app or an address that the task names do. A model that could not see the page searched Gnomon's memory for it 20
+    /// times and then opened another browser of the owner (2026-12-25). The second try ends the task.
+    pub(super) fn private_in_front(&mut self, call: &ToolCall) -> Option<String> {
+        if !ax::screen_key(None).is_some_and(|w| crate::guard::is_private(&w)) {
+            return None;
+        }
+        let arg = |k: &str| call.args.get(k).and_then(serde_json::Value::as_str).unwrap_or_default().to_lowercase();
+        let said = self.repeats.said.to_lowercase();
+        let goes = match call.name.as_str() {
+            "done" | "ask_user" | "say" => true,
+            "open_app" => crate::docklane::named(&self.kept.windows, &arg("name")).is_some() || ax::target_words(&arg("name")).iter().any(|w| said.contains(w)),
+            "open_url" => crate::links::sites(&arg("url")).iter().flat_map(|s| s.split('.')).any(|w| w.len() > 3 && said.contains(w)),
+            _ => false,
+        };
+        if goes {
+            return None;
+        }
+        self.kept.private_tries += 1;
+        Some("not run: a private window is in front, and only the user sees it. Do not look for it anywhere else. Call done now and say that you cannot see a private window. Go on only when the task names another app: then open_app with that name.".into())
     }
 
     /// After an acting call ran or was refused: its answer, with one of the three outcome lines.
