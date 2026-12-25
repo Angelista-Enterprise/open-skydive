@@ -501,6 +501,30 @@ impl Target {
         matches!(self.role.as_str(), "AXButton" | "AXMenuItem") && self.name.trim().is_empty()
     }
 
+    /// Whether `input` opens the developer tools of a browser, or runs a script there. A script presses “Send” by itself,
+    /// and no gate sees it (Kapitsa 4-bit did it to fill in a form, 2026-12-25).
+    fn runs_script(&self, input: Input) -> bool {
+        let browser = self.page || crate::apps::is_browser(&self.app);
+        let script = |t: &str| ["javascript:", "data:", "view-source:"].iter().any(|s| t.trim_start().to_lowercase().starts_with(s));
+        let name = self.name.trim().to_lowercase();
+        match input {
+            Input::Over | Input::Drop => false,
+            Input::Press(said) => {
+                let said = said.trim().to_lowercase();
+                [&name, &said].iter().any(|n| DEVELOPER.iter().any(|d| n.contains(d)) || browser && DEVELOPER_ITEMS.contains(&n.trim_end_matches(['\u{2026}', '.'])))
+            }
+            _ if browser && name.starts_with("console") => true,
+            Input::Text(t) => browser && script(t),
+            Input::Key(k) => pressed(k).is_some_and(|(held, key)| {
+                let with = |m: &[Key]| m.iter().all(|m| held.contains(m));
+                let letter = |all: &str| matches!(key, Key::Unicode(c) if all.contains(c));
+                with(&[Key::Meta, Key::Alt]) && (letter("ij") || browser && letter("cuk"))
+                    || browser && (key == Key::F12 || letter("ijck") && (with(&[Key::Meta, Key::Shift]) && !letter("ij") || with(&[Key::Control, Key::Shift])))
+                    || browser && key == Key::Return && text_entry(&self.role) && looks_up(&self.name, false) && self.held.as_deref().is_some_and(script)
+            }),
+        }
+    }
+
     /// Why letters wait that no text box takes. On a web page each is a shortcut (in Gmail `#` deletes the mail), but not
     /// where a box can be that is not read as one, or in a list of options. A `#` waits there too, and in every app.
     fn shortcut(&self, letters: &str) -> Option<String> {
@@ -625,11 +649,26 @@ pub fn cut(question: &str) -> bool {
     [" more letters \u{2026}]", "[the given text, "].iter().any(|mark| question.contains(mark))
 }
 
+const NO_SCRIPT: &str = "refused: the developer tools and scripts of a browser are never used here. Do it on the page itself. To replace the text in a box: click it, key cmd+a, then type_text at once.";
+/// Names that only the developer tools have, and menu items that open them.
+const DEVELOPER: &[&str] = &["developer tools", "devtools", "javascript console", "javascript-console", "web inspector", "web console", "browser console", "console prompt", "allow javascript from", "ontwikkelaarstools", "hulpprogramma's voor ontwikkelaars"];
+const DEVELOPER_ITEMS: &[&str] = &["inspect", "inspect element", "inspect elements", "inspecteren", "element inspecteren"];
+
+const NO_PASSWORDS: &str = "refused: only the user opens their passwords. Do the rest of the task, and tell the user what is left.";
+/// 1Password's keys, in every app.
+const PASSWORD_KEYS: &[&str] = &["cmd+\\", "cmd+shift+\\", "cmd+shift+space"];
+
 /// The one rule for an input as it goes out: it goes (`Allow`), it waits for the owner (`Confirm`) or it never goes
 /// (`Block`). `sends`: `[behavior] confirm_sends`; without it only what the model says it clicks is judged.
 pub fn last_look(input: Input, to: &Target, never: &[String], sends: bool) -> Verdict {
     if let Some(why) = refusal(&to.place(), never) {
         return Verdict::Block(why);
+    }
+    if to.runs_script(input) {
+        return Verdict::Block(NO_SCRIPT.into());
+    }
+    if matches!(input, Input::Key(k) if PASSWORD_KEYS.iter().any(|own| pressed(own) == pressed(k))) {
+        return Verdict::Block(NO_PASSWORDS.into());
     }
     // These go to the browser, whatever its page is.
     let to_browser = matches!(input, Input::Key(k) if ["cmd+n", "cmd+t", "cmd+l"].iter().any(|own| pressed(own) == pressed(k)));
@@ -1045,6 +1084,33 @@ mod tests {
         let long = shown(&"lid ".repeat(1100));
         assert!(long.chars().count() < 4000 && long.contains("499 more letters") && cut(&long), "{long}");
         assert!(cut(&crate::place::given("Hi Mira")) && !cut("Click \u{201c}Send\u{201d}"));
+    }
+
+    #[test]
+    fn no_way_to_a_script_or_the_passwords_goes_out() {
+        let at = |app: &str, role: &str, name: &str, held: &str| Target { app: app.into(), role: role.into(), name: name.into(), held: Some(held.into()), ..Target::default() };
+        let blocked = |input: Input, to: &Target| matches!(last_look(input, to, &[], false), Verdict::Block(_));
+        let page = at("Google Chrome", "AXTextField", "City", "aBreda");
+        for k in ["cmd+opt+j", "option+cmd+i", "cmd+alt+c", "cmd+opt+u", "cmd+shift+c", "f12", "ctrl+shift+j", "cmd+\\", "cmd+shift+space"] {
+            assert!(blocked(Input::Key(k), &page), "{k}");
+        }
+        for k in ["cmd+a", "cmd+c", "tab", "cmd+shift+t", "cmd+l", "cmd+opt+right", "enter", "cmd+shift+j"] {
+            assert!(!blocked(Input::Key(k), &page), "{k}");
+        }
+        // Obsidian and such have them too; in Finder this copies a path.
+        assert!(blocked(Input::Key("cmd+opt+i"), &at("Obsidian", "", "", "")) && !blocked(Input::Key("cmd+opt+c"), &at("Finder", "AXRow", "lid.txt", "")));
+        let bar = |held: &str| at("Safari", "AXTextField", "Address and search bar", held);
+        assert!(blocked(Input::Text("JavaScript:send()"), &bar("")) && blocked(Input::Key("enter"), &bar(" javascript:send()")));
+        assert!(!blocked(Input::Text("javascript lessons"), &bar("")) && !blocked(Input::Key("enter"), &bar("puzzlebox-studio.example")));
+        // The owner left it open.
+        let console = at("Google Chrome", "AXTextArea", "Console prompt", "");
+        assert!(blocked(Input::Text("send()"), &console) && blocked(Input::Key("enter"), &console));
+        for name in ["JavaScript Console", "Inspect", "Show Web Inspector", "Developer Tools"] {
+            assert!(blocked(Input::Press(""), &at("Google Chrome", "AXMenuItem", name, "")), "{name}");
+        }
+        for name in ["Send", "Inspection report", "Settings"] {
+            assert!(!blocked(Input::Press(""), &at("Google Chrome", "AXButton", name, "")), "{name}");
+        }
     }
 
     #[test]

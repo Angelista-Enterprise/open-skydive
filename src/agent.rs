@@ -284,6 +284,8 @@ struct Kept {
     no_again: bool,
     /// The model clicked a text box in this task.
     box_clicked: bool,
+    /// The text box whose text the last step selected.
+    selected: Option<String>,
     /// It was told to compare a form with the task before it goes out.
     form_told: bool,
 }
@@ -2418,6 +2420,10 @@ impl Agent {
             self.digits_told = true;
             return ("not clicked: enter numbers by typing them with type_text, not by clicking digit buttons one at a time (a digit gets lost that way). Type each step with its own =, in order: {\"text\": \"12+34=*5=\"} adds 12 and 34, then multiplies the result by 5. If this app takes no typing, click the digit again.".into(), After::Continue);
         }
+        let selected = self.kept.selected.take();
+        if call.name == "click" && selected.is_some() && call.args.get("target").and_then(|t| t.as_str()) == selected.as_deref() {
+            return (format!("not clicked: all text in this box {}.", crate::answer::SELECTED), After::Continue);
+        }
         self.kept.box_clicked |= call.name == "click" && crate::textmode::on_text_box(call, &self.listed);
         let mut planned = match tools::parse(call) {
             Ok(p) => p,
@@ -2948,6 +2954,15 @@ impl Agent {
                 self.focus_for_keys()?;
                 let front = if quits { crate::apps::front() } else { None };
                 self.press_key(combo)?;
+                if pressed(combo) == pressed("cmd+a")
+                    && let Some((e, Some(held), false)) = ax::focused()
+                    && ax::takes_text(&e.role)
+                    && !held.trim().is_empty()
+                {
+                    let said = format!("ok; all text in {} {}", e.describe(), crate::answer::SELECTED);
+                    self.kept.selected = Some(e.label);
+                    return ok(&said);
+                }
                 match front {
                     Some(app) => ok(&format!("ok; that quit {app}, the app in front. To quit a named app use quit_app.")),
                     None => ok(&key_result()),

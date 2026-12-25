@@ -541,6 +541,20 @@ fn a_question_says_which_of_the_buttons_with_one_name() {
 }
 
 #[test]
+fn a_click_does_not_end_the_selection_that_the_next_text_replaces() {
+    let city = boxed("AXTextField", "City: aBreda", "aBreda");
+    let (mut a, _tx) = agent(Screen { focus: city.clone(), under: city.clone().map(|c| c.0), ..page(SHOP, "", "") });
+    a.listed = city.into_iter().map(|c| c.0).collect();
+    a.seen = Some(crate::answer::Seen { list: a.read_list().0, around: a.around() });
+    let (said, _) = a.act(&key("cmd+a"), false);
+    assert!(said.starts_with(crate::answer::CHANGED) && said.contains(crate::answer::SELECTED), "{said}");
+    let again = call("click", json!({"id": 1, "target": "City: aBreda"}));
+    assert!(a.execute_inner(&again).0.starts_with("not clicked: ") && did(&a).iter().all(|h| !h.starts_with("click ")), "{:?}", hands(&a));
+    a.execute_inner(&again);
+    assert!(did(&a).iter().any(|h| h.starts_with("click ")), "it insists: {:?}", hands(&a));
+}
+
+#[test]
 fn a_text_with_no_box_to_go_in_is_a_slip_and_no_question() {
     let types = |role: &str, text: &str| {
         let (mut a, tx) = agent(page(SHOP, role, "BOX-484 note"));

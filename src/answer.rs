@@ -15,6 +15,9 @@ use serde_json::Value;
 pub const CHANGED: &str = "The screen changed.";
 pub const NO_EFFECT: &str = "Nothing changed on screen after this.";
 pub const NOT_RUN: &str = "Not run.";
+/// After cmd+a in a text box. It does not show in the list, and “nothing changed” made a 35B click the box again, which
+/// ended the selection (2026-12-25).
+pub const SELECTED: &str = "is selected now. Type the new text at once, with no click: it takes its place";
 pub const LOOP: &str = "This does not work here; choose another way.";
 const OTHER_WAYS: &str = "Other ways: the keyboard (key, type_text), another control from the list, or done with a note on what blocks you.";
 /// The longest cycle of calls that changed nothing which counts as a loop (A,B,C,A,B,C). A 35B alternated a
@@ -119,6 +122,8 @@ pub fn answer(raw: &str, before: &Seen, hands: &mut impl Hands, typing: bool) ->
     }
     let (o, text) = if differs(before, &after) {
         (Outcome::Changed, format!("{CHANGED}\n{}\n{raw}", what_changed(before, &after)))
+    } else if raw.contains(SELECTED) {
+        (Outcome::Changed, format!("{CHANGED}\n{raw}"))
     } else if typing && after.around.secure {
         (Outcome::Changed, format!("{CHANGED}\ntyped into a secure field, whose text cannot be read\n{raw}"))
     } else {
