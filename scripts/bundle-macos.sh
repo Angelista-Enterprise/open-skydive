@@ -5,13 +5,22 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build --release
-APP="target/Open Skydive.app"
-BIN="target/release/open-skydive"
+# OPEN_SKYDIVE_TEST=1: the app for scripts/screen-round.mjs. A script can say yes to it, so it has a name, an id and
+# permissions of its own, and it is never installed.
+if [ -n "${OPEN_SKYDIVE_TEST:-}" ]; then
+  NAME="Open Skydive Test" ID="dev.openskydive.test"
+  export CARGO_TARGET_DIR=target/test-app
+  cargo build --release --features bench
+else
+  NAME="Open Skydive" ID="dev.openskydive.app"
+  cargo build --release
+fi
+APP="target/$NAME.app"
+BIN="${CARGO_TARGET_DIR:-target}/release/open-skydive"
 VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
 
 # Start from a clean bundle (only paths inside target/ are removed).
-rm -rf -- "target/Open Skydive.app" "target/OpenSkydive.iconset"
+rm -rf -- "$APP" "target/OpenSkydive.iconset"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/open-skydive"
 
@@ -31,9 +40,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Open Skydive</string>
-  <key>CFBundleDisplayName</key><string>Open Skydive</string>
-  <key>CFBundleIdentifier</key><string>dev.openskydive.app</string>
+  <key>CFBundleName</key><string>${NAME}</string>
+  <key>CFBundleDisplayName</key><string>${NAME}</string>
+  <key>CFBundleIdentifier</key><string>${ID}</string>
   <key>CFBundleExecutable</key><string>open-skydive</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -68,4 +77,4 @@ else
   echo "Signed ad-hoc (run scripts/make-signing-cert.sh to keep permissions across rebuilds)"
 fi
 echo "Built $APP"
-echo "Install with: cp -R \"$APP\" /Applications/"
+[ -n "${OPEN_SKYDIVE_TEST:-}" ] || echo "Install with: cp -R \"$APP\" /Applications/"

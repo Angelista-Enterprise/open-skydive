@@ -120,6 +120,11 @@ fn main() -> anyhow::Result<()> {
     if bridge::on_a_borrowed_connection() {
         std::process::exit(1);
     }
+    // A test app takes a yes from a script: it never works with the owner's settings, or at the place where Gnomon looks.
+    let own_place = ["OPEN_SKYDIVE_CONFIG_DIR", "OPEN_SKYDIVE_DATA_DIR"].iter().all(|v| std::env::var_os(v).is_some());
+    if cfg!(feature = "bench") && !own_place && std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/")) {
+        anyhow::bail!("a test app needs OPEN_SKYDIVE_CONFIG_DIR and OPEN_SKYDIVE_DATA_DIR");
+    }
     #[cfg(target_os = "macos")]
     if std::env::args_os().nth(1).is_some_and(|a| a == apart::ARG) {
         return Err(apart::become_it(std::env::args_os().skip(2)));

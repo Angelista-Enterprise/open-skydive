@@ -48,7 +48,12 @@ pub fn ask(what: &str) -> Touch {
     // which it copies.
     let window: Retained<NSObject> = unsafe {
         let window: Retained<NSObject> = msg_send![class!(LAContext), new];
-        let _: () = msg_send![&*window, evaluatePolicy: OWNER, localizedReason: &*what, reply: &*reply];
+        // A test build runs with no one there (`scripts/screen-round.mjs`).
+        if cfg!(feature = "bench") {
+            reply.call((Bool::YES, std::ptr::null_mut()));
+        } else {
+            let _: () = msg_send![&*window, evaluatePolicy: OWNER, localizedReason: &*what, reply: &*reply];
+        }
         window
     };
     Touch { said, window }
