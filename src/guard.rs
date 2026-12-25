@@ -35,6 +35,14 @@ const LOCKED: &[&str] = &[
     "com.1password.", "com.agilebits.", "com.bitwarden.",
 ];
 
+/// Whether `bundle` is the search panel of macOS. It lists each open window by its title, private ones too, and it can send
+/// or run what it finds (a private window's title came to the model that way, 2026-12-25).
+pub fn is_search(bundle: &str) -> bool {
+    ["com.apple.campo", "com.apple.spotlight"].contains(&bundle.to_lowercase().as_str())
+}
+
+const NO_SEARCH: &str = "refused: the search of macOS is only for the user. To go to an app use open_app; to look for a file use the Open panel (cmd+o) or a Finder window.";
+
 /// Whether only the owner may see and use that app.
 pub fn locked(bundle: &str) -> bool {
     let bundle = bundle.to_lowercase();
@@ -53,6 +61,9 @@ pub fn refusal(place: &str, never: &[String]) -> Option<String> {
     }
     if locked(place) {
         return Some(NO_PASSWORDS.into());
+    }
+    if is_search(place) {
+        return Some(NO_SEARCH.into());
     }
     listed(place, never)
 }
@@ -328,7 +339,6 @@ const CHAT_IDS: &[&str] = &[
 ];
 
 const RUNS_SCRIPT: &str = "Run a script, which can do anything";
-const SEARCH_ACTS: &str = "Let the search of macOS act on this: it can open something, but also send or run it";
 
 /// Keys that send or delete in one app only: its name, its bundle id, the keys, and what they do there.
 const APP_KEYS: &[(&str, &str, &[&str], &str)] = &[
@@ -337,8 +347,6 @@ const APP_KEYS: &[(&str, &str, &[&str], &str)] = &[
     ("script editor", "com.apple.scripteditor2", &["cmd+r"], RUNS_SCRIPT),
     ("automator", "com.apple.automator", &["cmd+r"], RUNS_SCRIPT),
     ("shortcuts", "com.apple.shortcuts", &["cmd+r"], RUNS_SCRIPT),
-    ("spotlight", "com.apple.spotlight", &["enter"], SEARCH_ACTS),
-    ("siri ai", "com.apple.campo", &["enter"], SEARCH_ACTS),
 ];
 
 /// Field names that hold secrets or money details: typing into one is
@@ -538,9 +546,9 @@ impl Target {
     /// Why a click on `name` runs something, in the apps that are made for it.
     fn runs(&self, name: &str) -> Option<String> {
         let app = self.app.to_lowercase();
-        let (.., why) = APP_KEYS.iter().find(|(n, id, _, why)| (app == *n || app == *id) && [RUNS_SCRIPT, SEARCH_ACTS].contains(why))?;
+        let made_for_it = APP_KEYS.iter().any(|(n, id, _, why)| (app == *n || app == *id) && *why == RUNS_SCRIPT);
         let run = words(name).iter().any(|w| matches!(w.as_str(), "run" | "play" | "start" | "voer" | "uitvoeren" | "speel"));
-        (*why == SEARCH_ACTS && !text_entry(&self.role) || run).then(|| why.to_string())
+        (made_for_it && run).then(|| RUNS_SCRIPT.to_string())
     }
 
     /// Whether `input` opens the developer tools of a browser, or runs a script there. A script presses “Send” by itself,
@@ -738,6 +746,9 @@ pub fn last_look(input: Input, to: &Target, never: &[String], sends: bool) -> Ve
     if matches!(input, Input::Key(k) if PASSWORD_KEYS.iter().any(|own| pressed(own) == pressed(k))) {
         return Verdict::Block(NO_PASSWORDS.into());
     }
+    if matches!(input, Input::Key(k) if pressed(k) == pressed("cmd+space")) {
+        return Verdict::Block(NO_SEARCH.into());
+    }
     // These go to the browser, whatever its page is.
     let to_browser = matches!(input, Input::Key(k) if ["cmd+n", "cmd+t", "cmd+l"].iter().any(|own| pressed(own) == pressed(k)));
     if to.unread && !never.is_empty() && !to_browser && !matches!(input, Input::Over) {
@@ -877,15 +888,6 @@ pub fn harmless_click(target: &str) -> bool {
     let t = target.trim().to_lowercase();
     HARMLESS_CLICKS.contains(&t.as_str())
         || (t.starts_with("new ") && !risky_click(&t) && !submits_typed(&t, || false) && !t.contains("share"))
-}
-
-/// Whether `combo` opens the search panel of macOS, and whether that panel is this app, by its bundle id.
-pub fn opens_search(combo: &str) -> bool {
-    pressed(combo).is_some_and(|k| Some(k) == pressed("cmd+space"))
-}
-
-pub fn is_search(bundle: &str) -> bool {
-    ["com.apple.campo", "com.apple.spotlight"].contains(&bundle.to_lowercase().as_str())
 }
 
 pub fn harmless_key(combo: &str) -> bool {
@@ -1207,8 +1209,9 @@ mod tests {
         let editor = at("com.apple.ScriptEditor2", "AXTextArea", "", "beep");
         assert!(asks(Input::Key("cmd+r"), &editor) && !asks(Input::Key("cmd+a"), &editor) && !asks(Input::Text("beep"), &editor));
         assert!(asks(Input::Press(""), &at("com.apple.shortcuts", "AXButton", "Run Shortcut", "")) && !asks(Input::Press(""), &at("com.apple.shortcuts", "AXButton", "All Shortcuts", "")));
-        let search = at("com.apple.campo", "AXTextField", "Search", "tell Mira yes");
-        assert!(asks(Input::Key("enter"), &search) && !asks(Input::Text("BOX-484"), &search) && asks(Input::Press(""), &at("com.apple.campo", "AXButton", "Tell Mira", "")));
+        // The search of macOS names every window: it is not opened, not read and not used.
+        assert!(blocked(Input::Key("cmd+space"), &page) && blocked(Input::Key("Command+Space"), &editor));
+        assert!(["com.apple.campo", "com.apple.Spotlight"].iter().all(|b| refusal(b, &[]).is_some_and(|why| why == NO_SEARCH)));
         for name in ["Send", "Inspection report", "Settings"] {
             assert!(!blocked(Input::Press(""), &at("Google Chrome", "AXButton", name, "")), "{name}");
         }

@@ -1136,7 +1136,7 @@ pub(crate) mod tests {
         }
         let mut c = fake(nowhere, || vec!["com.apple.TextEdit".into()]);
         c.type_text("ok").unwrap();
-        c.key_combo("cmd+space").unwrap();
+        c.key_combo("cmd+c").unwrap();
         assert!(!c.shared.escape_is_ours());
         c.key_combo("esc").unwrap();
         assert!(c.shared.escape_is_ours(), "the watcher does not take it for the owner's");

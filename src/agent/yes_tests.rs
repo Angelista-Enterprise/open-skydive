@@ -596,21 +596,13 @@ fn a_long_text_that_was_there_before_the_task_is_not_taken_away_without_a_yes() 
 }
 
 #[test]
-fn a_task_closes_the_search_panel_that_it_opened() {
-    let escapes = |opened: bool, bundle: &'static str, stopped: bool| {
-        let (mut a, _tx) = agent(Screen { app: "Search", bundle, ..Screen::default() });
-        if opened {
-            a.press_key("cmd+space").unwrap();
-        }
-        let before = hands(&a).len();
-        a.shared.stop.store(stopped, Ordering::SeqCst);
-        a.close_search();
-        hands(&a).split_off(before).iter().filter(|h| h.contains("Escape")).count()
-    };
-    assert_eq!(escapes(true, "com.apple.campo", false), 2);
-    assert_eq!(escapes(false, "com.apple.campo", false), 0, "the owner opened it");
-    assert_eq!(escapes(true, "com.apple.finder", false), 0, "it is closed already");
-    assert_eq!(escapes(true, "com.apple.campo", true), 0, "nothing after a stop");
+fn the_search_panel_of_macos_is_not_opened_read_or_used() {
+    let row = el("AXRow", "BOX-484 secret").unwrap();
+    let (mut a, tx) = agent(Screen { app: "Siri", bundle: "com.apple.campo", under: Some(row.clone()), others: vec![row], ..Screen::default() });
+    assert!(a.unseen().is_some() && a.read_list().0.is_empty(), "it names the private windows too");
+    show(page(SHOP, "AXTextArea", "Text"));
+    let ((said, _), asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&key("cmd+space")));
+    assert!(said.contains("only for the user") && asked.is_empty() && hands(&a).is_empty(), "{said} {asked:?}");
 }
 
 #[test]

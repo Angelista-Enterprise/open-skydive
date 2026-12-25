@@ -106,6 +106,10 @@ impl Agent {
         if crate::apps::front_bundle().is_some_and(|b| crate::guard::kept_out(&b) || crate::guard::locked(&b)) {
             return Some(format!("an app that only the user uses ({})", window.split(" | ").next().unwrap_or_default()));
         }
+        // A panel: it has the keyboard while another app is in front.
+        if ax::apps_with_keys().iter().any(|b| crate::guard::is_search(b)) {
+            return Some("the search of macOS, which only the user uses".into());
+        }
         crate::guard::unseen(&window, &ax::reached(None), &self.shared.config.read().behavior.never_apps)
     }
 

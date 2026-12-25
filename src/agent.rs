@@ -290,8 +290,6 @@ struct Kept {
     selected: Option<String>,
     /// It was told to compare a form with the task before it goes out.
     form_told: bool,
-    /// It opened the search panel of macOS.
-    searched: bool,
 }
 
 impl Kept {
@@ -1068,7 +1066,6 @@ impl Agent {
         }
 
         let outcome = self.turns(&cfg, started);
-        self.close_search();
         self.recheck_placed();
         self.shared.run_ends(outcome.is_err());
         let ended = match &outcome {
@@ -2373,29 +2370,12 @@ impl Agent {
     }
 
     fn press_key(&mut self, combo: &str) -> Result<()> {
-        self.kept.searched |= guard::opens_search(combo);
         self.gated(|a| {
             a.focus_for_keys()?;
             a.ctl_mut()?.key_combo(combo)
         })
     }
 
-    /// At the end of a task: the search panel of macOS that it opened is closed. Left open it lay over Finder, and the drag
-    /// of the next task went nowhere (2026-12-25). Nothing after a stop, or while the owner types.
-    fn close_search(&mut self) {
-        // The first Esc can only clear its words.
-        for _ in 0..2 {
-            let there = self.kept.searched && ax::apps_with_keys().iter().any(|b| guard::is_search(b));
-            if !there || self.shared.stop_requested() || crate::sentinel::busy_hands() {
-                return;
-            }
-            if let Err(e) = self.ctl_mut().and_then(|c| c.key_combo("escape")) {
-                log::warn!("the search panel stays open: {e:#}");
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    }
 
     /// `review` for a step that goes to a point (`at`) or to the window in front.
     fn review_here(&mut self, desc: &str, reason: &str, waits: bool, at: Option<(i32, i32)>) -> ReviewOutcome {
