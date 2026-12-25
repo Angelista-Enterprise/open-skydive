@@ -198,7 +198,8 @@ fn pick(task: &str, said: &str) -> String {
         return said.to_string();
     }
     let found = |w: &str| w.contains("://") || w.starts_with(crate::instant::SETTINGS) || crate::links::app_link(w);
-    if task.split_whitespace().any(found) {
+    // Not when the user gave a link too: "open <link> and click Next page until the end" became "open <link>" (2026-12-25).
+    if task.split_whitespace().any(found) && !said.split_whitespace().any(found) {
         return task.to_string();
     }
     // The note is the app's own reading of its memory, which can be old: a 35B computed 17 x 84 from a Calculator
@@ -847,6 +848,8 @@ mod tests {
         assert_eq!(pick("open https://www.youtube.com/results", "search YouTube for lofi"), "search YouTube for lofi", "instant as said");
         assert_eq!(pick("open https://en.wikipedia.org/wiki/Rust", "go to Wikipedia and look up Rust"), "open https://en.wikipedia.org/wiki/Rust");
         assert_eq!(pick("play spotify:track:0U9", "play the last song I listened to"), "play spotify:track:0U9");
+        let book = "Open http://127.0.0.1:8794 in Chrome and click \"Next page\" until the end";
+        assert_eq!(pick("open http://127.0.0.1:8794", book), format!("{book}\n({NOTE}open http://127.0.0.1:8794)"));
         assert_eq!(pick("open Calculator", "in Calculator, compute 12 times 7"), format!("in Calculator, compute 12 times 7\n({NOTE}open Calculator)"));
         assert_eq!(pick("open ~/a/order.txt in TextEdit", "add the total to that note"), format!("add the total to that note\n({NOTE}open ~/a/order.txt in TextEdit)"));
         assert_eq!(pick("open LinkedIn", ""), "open LinkedIn");

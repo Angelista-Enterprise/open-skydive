@@ -205,9 +205,12 @@ fn link(text: &str) -> Option<Cmd> {
     }
     let n = ["open ", "go to ", "visit ", "navigate to ", "load "].iter().find(|p| lower.starts_with(**p))?.len();
     let name = t[n..].trim();
-    // "github.com in Google Chrome": a browser named after the address.
+    // "github.com in Google Chrome": a browser named after the address, and nothing more. "in Chrome and click …" is a
+    // task for the model.
+    let only_a_name = |app: &str| app.split(' ').count() <= 3 && app.split(' ').all(|w| !matches!(w, "and" | "then") && w.chars().all(char::is_alphanumeric));
     if let Some((url, app)) = name.rsplit_once(" in ")
         && !url.contains(char::is_whitespace)
+        && only_a_name(app)
         && crate::apps::is_browser(app)
     {
         return crate::links::web_link(url).map(|u| Cmd::LinkIn(u, app.to_string()));
@@ -410,6 +413,9 @@ mod tests {
             Some(Cmd::LinkIn("https://github.com".into(), "Google Chrome".into()))
         );
         assert_eq!(p("open github.com in my notes"), None);
+        for more in ["Chrome and click Next", "Chrome then scroll", "Chrome, click Next", "Chrome click Next page"] {
+            assert_eq!(p(&format!("open github.com in {more}")), None, "{more}");
+        }
         let home = std::env::var("HOME").unwrap();
         assert_eq!(p("open Finder and navigate to ~/"), Some(Cmd::Link(format!("{home}/"))));
         assert_eq!(p("open ~/ and delete the old files"), None);
