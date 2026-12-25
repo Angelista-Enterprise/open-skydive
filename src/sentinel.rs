@@ -209,6 +209,13 @@ fn hold<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel::Recei
     ("not run: the owner is using the mouse or keyboard".into(), false)
 }
 
+/// Whether the owner pressed a key or a button within the last second.
+pub fn busy_hands() -> bool {
+    let idle = io::idle();
+    // The tests have made-up screens, and the owner's own hands.
+    !cfg!(test) && idle.keys.min(idle.buttons) < Duration::from_secs(1)
+}
+
 #[cfg(target_os = "macos")]
 mod io {
     use super::Idle;

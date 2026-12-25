@@ -211,6 +211,32 @@ fn a_yes_counts_only_with_the_owners_finger() {
 }
 
 #[test]
+fn the_finger_alone_is_the_yes() {
+    use crate::touch::made_up::{asked, by_itself, fingers};
+    let (mut a, tx) = agent(slack());
+    by_itself(true);
+    let mut ask = |next: &[Option<bool>], waits: bool, yes: Option<bool>| {
+        fingers(next);
+        (with_owner(&mut a, &tx, yes, |a| a.review("Click Send", "sends", waits)).0, asked().len())
+    };
+    assert_eq!(ask(&[Some(true)], true, None), (ReviewOutcome::Approved, 1), "no click before it");
+    assert_eq!(ask(&[Some(true)], false, None), (ReviewOutcome::Passed, 0), "a countdown opens none");
+    // Closed: nothing goes out, the window does not come back by itself, and a yes opens it again.
+    let (said, windows) = ask(&[Some(false)], true, None);
+    assert!(matches!(said, ReviewOutcome::NoOwner(_)) && windows == 1, "{said:?} {windows}");
+    assert_eq!(ask(&[None], true, Some(false)).0, ReviewOutcome::Cancelled, "a no while it is open");
+    let (said, windows) = ask(&[None], true, Some(true));
+    assert!(matches!(said, ReviewOutcome::NoOwner(_)) && windows == 1, "a click is no finger: {said:?} {windows}");
+    // The owner's finger may be on its way to that window.
+    for bundle in ["com.apple.SecurityAgent", "com.apple.loginwindow"] {
+        show(Screen { bundle, ..slack() });
+        let (said, windows) = ask(&[Some(true)], true, None);
+        assert!(matches!(said, ReviewOutcome::NoOwner(_)) && windows == 0, "{bundle}: {said:?} {windows}");
+    }
+    by_itself(false);
+}
+
+#[test]
 fn no_two_questions_have_the_same_words() {
     let (mut a, tx) = agent(slack());
     let mut words = std::collections::HashSet::new();

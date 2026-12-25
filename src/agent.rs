@@ -3416,11 +3416,16 @@ impl Agent {
         };
         self.shared.set_status(Status::Review(review.clone()));
         self.log("review", reason);
-        // Open from the yes to a question that waits, until the owner's finger is there.
+        // Opens by itself once the question could be read: the finger is the yes. After a Cancel there, a yes opens it again.
         let mut touch: Option<crate::touch::Touch> = None;
+        let mut unopened = waits;
         loop {
             if self.shared.stop_requested() {
                 return ReviewOutcome::Stopped;
+            }
+            if unopened && review.takes(Instant::now()) && no_finger_elsewhere() {
+                unopened = false;
+                touch = crate::touch::at_once(&review.description);
             }
             match touch.as_ref().and_then(crate::touch::Touch::said) {
                 Some(true) => return ReviewOutcome::Approved,
@@ -3449,6 +3454,7 @@ impl Agent {
                 }
                 Ok(AgentCmd::ApproveReview(id)) if id == review.id && !waits => return ReviewOutcome::Passed,
                 Ok(AgentCmd::ApproveReview(id)) if id == review.id => {
+                    unopened = false;
                     touch.get_or_insert_with(|| crate::touch::ask(&review.description));
                 }
                 Ok(AgentCmd::CancelReview(id)) if id == review.id => return ReviewOutcome::Cancelled,
@@ -3474,6 +3480,13 @@ impl Agent {
             }
         }
     }
+}
+
+/// Whether the owner's finger is not meant for something else: they typed or clicked nothing just now, and no password
+/// window or lock screen is in front.
+fn no_finger_elsewhere() -> bool {
+    let front = crate::apps::front_bundle().unwrap_or_default();
+    !crate::sentinel::busy_hands() && !guard::locked(&front) && front != "com.apple.loginwindow"
 }
 
 /// The app in front, as the guard knows it.
