@@ -596,6 +596,24 @@ fn a_long_text_that_was_there_before_the_task_is_not_taken_away_without_a_yes() 
 }
 
 #[test]
+fn a_task_closes_the_search_panel_that_it_opened() {
+    let escapes = |opened: bool, bundle: &'static str, stopped: bool| {
+        let (mut a, _tx) = agent(Screen { app: "Search", bundle, ..Screen::default() });
+        if opened {
+            a.press_key("cmd+space").unwrap();
+        }
+        let before = hands(&a).len();
+        a.shared.stop.store(stopped, Ordering::SeqCst);
+        a.close_search();
+        hands(&a).split_off(before).iter().filter(|h| h.contains("Escape")).count()
+    };
+    assert_eq!(escapes(true, "com.apple.campo", false), 2);
+    assert_eq!(escapes(false, "com.apple.campo", false), 0, "the owner opened it");
+    assert_eq!(escapes(true, "com.apple.finder", false), 0, "it is closed already");
+    assert_eq!(escapes(true, "com.apple.campo", true), 0, "nothing after a stop");
+}
+
+#[test]
 fn a_question_says_which_of_the_buttons_with_one_name() {
     let (mut a, tx) = agent(Screen { under: el("AXButton", "Approve"), ..page(SHOP, "AXTextArea", "Text") });
     let button = el("AXButton", "Approve").unwrap();

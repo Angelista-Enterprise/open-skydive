@@ -879,6 +879,15 @@ pub fn harmless_click(target: &str) -> bool {
         || (t.starts_with("new ") && !risky_click(&t) && !submits_typed(&t, || false) && !t.contains("share"))
 }
 
+/// Whether `combo` opens the search panel of macOS, and whether that panel is this app, by its bundle id.
+pub fn opens_search(combo: &str) -> bool {
+    pressed(combo).is_some_and(|k| Some(k) == pressed("cmd+space"))
+}
+
+pub fn is_search(bundle: &str) -> bool {
+    ["com.apple.campo", "com.apple.spotlight"].contains(&bundle.to_lowercase().as_str())
+}
+
 pub fn harmless_key(combo: &str) -> bool {
     let n = pressed(combo);
     n.is_some() && HARMLESS_KEYS.iter().any(|k| pressed(k) == n)
