@@ -209,7 +209,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             drop(ui);
             let status = shared.status();
             let review = match &status {
-                Status::Review(r) => json!({"what": r.description, "why": r.reason, "cut": crate::guard::cut(&r.description)}),
+                Status::Review(r) => json!({"what": r.description, "why": r.reason, "waits": r.waits, "cut": crate::guard::cut(&r.description)}),
                 _ => Value::Null,
             };
             let mut reply = json!({
@@ -551,7 +551,7 @@ mod tests {
         };
         assert!(answer("Click Send", true)["error"].is_string(), "nothing waits");
         ask(7, "Click Send", read);
-        assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"what": "Click Send", "why": "sends a message", "cut": false}));
+        assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"what": "Click Send", "why": "sends a message", "waits": true, "cut": false}));
         assert!(answer("Click Delete", true)["error"].is_string(), "a yes to another review");
         assert!(handle(&shared, &tx, &json!({"op": "review", "what": "Click Send"}))["error"].is_string(), "no answer in it");
         assert!(rx.try_recv().is_err(), "nothing reached the agent");

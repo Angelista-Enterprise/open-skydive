@@ -149,6 +149,26 @@ mod mac {
             assert!(state(&here).is_some_and(|f| !closed(f)), "a test has no hardened runtime");
         }
 
+        /// After `scripts/bundle-macos.sh`: the signed app itself is the program at the other end (`--mcp`, no window).
+        #[test]
+        #[ignore]
+        fn an_app_signed_by_the_bundle_script_is_closed() {
+            let dir = std::env::temp_dir().join(format!("osd-closed-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(dir.join("bridge.sock")).unwrap();
+            let app = concat!(env!("CARGO_MANIFEST_DIR"), "/target/Open Skydive.app/Contents/MacOS/open-skydive");
+            let mut mcp = std::process::Command::new(app).arg("--mcp").env("OPEN_SKYDIVE_DATA_DIR", &dir).stdin(std::process::Stdio::piped()).spawn().unwrap();
+            let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"skydive_status"}}"#;
+            std::io::Write::write_all(mcp.stdin.as_mut().unwrap(), format!("{call}\n").as_bytes()).unwrap();
+            let (conn, _) = listener.accept().unwrap();
+            let flags = state(&conn).unwrap();
+            let known = fits(&conn, "identifier \"dev.openskydive.app\" and anchor apple generic");
+            mcp.kill().unwrap();
+            mcp.wait().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(closed(flags) && known, "{flags:#x}");
+        }
+
         #[test]
         fn gnomon_has_the_signer_of_this_app() {
             let own = "identifier \"dev.openskydive.app\" and anchor apple generic and certificate leaf[subject.OU] = PUZZLEBOX";
