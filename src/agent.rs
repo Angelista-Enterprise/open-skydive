@@ -284,6 +284,8 @@ struct Kept {
     no_again: bool,
     /// The model clicked a text box in this task.
     box_clicked: bool,
+    /// It was told to compare a form with the task before it goes out.
+    form_told: bool,
 }
 
 impl Kept {
@@ -2314,14 +2316,17 @@ impl Agent {
         let which = which.map(|w| format!(" at \u{201c}{w}\u{201d}")).unwrap_or_default();
         let key = format!("{:?} {} {}{which}", ask.to.window, ask.to.app, if ask.to.name.is_empty() { &ask.what } else { &ask.to.name });
         ask.what.push_str(&which);
-        if ask.to.page {
-            ask.what.push_str(&self.form());
-        }
+        let form = if ask.to.page { self.form() } else { String::new() };
+        ask.what.push_str(&form);
         // Return sends the same text that the Send button does.
         let text = ask.to.held.as_ref().filter(|t| !t.trim().is_empty()).map(|t| format!("{:?} sends {t}", ask.to.window));
         if self.kept.refused.contains(&key) || text.as_ref().is_some_and(|t| self.kept.refused.contains(t)) {
             self.kept.no_again = true;
             return Err(NotDone(CANCELLED.into()).into());
+        }
+        // It read aKade 105 as right and sent it (Kapitsa 4-bit, 2026-12-25). Once in a task, before the owner is asked.
+        if !form.is_empty() && !ask.to.typed && !std::mem::replace(&mut self.kept.form_told, true) {
+            return Err(NotDone(format!("not done yet: you typed nothing in this form{form}. Compare each box with the task, letter for letter. Correct what differs. If all is right, do this step again.")).into());
         }
         log::info!("guard: {}: waiting for an OK", ask.why);
         match self.review_here(&ask.what, &ask.why, true, ask.at) {

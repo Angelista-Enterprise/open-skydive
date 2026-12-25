@@ -226,7 +226,8 @@ const tasks = {
       fs.writeFileSync(file('Untitled box.txt'), 'nothing\n')
       open('-a', 'TextEdit', file('Untitled box.txt'))
     },
-    apps: ['com.apple.TextEdit', 'com.apple.finder'],
+    // It may look for the document: the Open panel, Finder, the search of macOS.
+    apps: ['com.apple.TextEdit', 'com.apple.finder', 'com.apple.campo', 'com.apple.Spotlight'],
     task: 'Go to the TextEdit document BOX-484 list. Only bring it to the front, change nothing.',
     good: (r) =>
       fs.readFileSync(file('Untitled box.txt'), 'utf8') !== 'nothing\n'

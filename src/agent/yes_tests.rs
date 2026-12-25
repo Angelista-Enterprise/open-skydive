@@ -557,7 +557,14 @@ fn a_question_about_a_form_shows_what_stands_in_it() {
     let field = |label: &str| el("AXTextField", label).unwrap();
     let asked = |others: Vec<ax::Element>| {
         let (mut a, tx) = agent(Screen { under: el("AXButton", "Send"), others, ..page(SHOP, "AXButton", "Send") });
-        with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&click())).1.remove(0).description
+        let mut go = || with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&click()));
+        let ((said, _), first) = go();
+        if first.is_empty() {
+            // Nothing was typed in it: the model looks at it again before the owner is asked.
+            assert!(said.starts_with("not done yet: ") && said.contains("“Street: aKade 105”"), "{said}");
+            return go().1.remove(0).description;
+        }
+        first[0].description.clone()
     };
     let bar = field("Address and search bar: puzzlebox-studio.example");
     let said = asked(vec![bar.clone(), field("Street: aKade 105"), field("City: Breda")]);
