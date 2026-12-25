@@ -115,7 +115,7 @@ pub fn bundle_of(pid: i32) -> Option<String> {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const NOT_TARGETS: &[&str] = &[
     "Open Skydive", "loginwindow", "Dock", "Window Server", "Control Center", "Notification Center", "Spotlight",
-    "SystemUIServer",
+    "SystemUIServer", "Gnomon", "Docklane",
 ];
 
 /// App names from `lsappinfo visibleProcessList`, front first (it writes
@@ -137,6 +137,13 @@ pub fn parse_visible(list: &str) -> Vec<String> {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn behind_us_in(order: &[String]) -> Option<String> {
     order.iter().find(|n| !NOT_TARGETS.iter().any(|t| same_app(n, t))).cloned()
+}
+
+/// The app to work in: the one with the keyboard, but never Open Skydive, Gnomon or Docklane (`ours`). A panel of these
+/// has the keyboard while the app of the task is in `front`, and else that app is `behind`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn work_pid(focused: i32, front: Option<i32>, behind: impl FnOnce() -> Option<i32>, ours: impl Fn(i32) -> bool) -> Option<i32> {
+    if !ours(focused) { Some(focused) } else { front.filter(|p| *p > 0 && !ours(*p)).or_else(behind).filter(|p| *p > 0) }
 }
 
 /// The app the user was in before Open Skydive came to the front.
@@ -263,6 +270,18 @@ mod tests {
         let only_system: Vec<String> = ["Open Skydive", "Dock", "loginwindow"].map(String::from).to_vec();
         assert_eq!(behind_us_in(&only_system), None);
         assert!(parse_visible("").is_empty());
+        // The owner typed the task in Gnomon.
+        let asked: Vec<String> = ["Gnomon", "Docklane", "Google Chrome"].map(String::from).to_vec();
+        assert_eq!(behind_us_in(&asked).as_deref(), Some("Google Chrome"));
+    }
+
+    #[test]
+    fn a_panel_of_gnomon_is_never_the_place_to_work() {
+        const GNOMON: i32 = 7;
+        let work = |focused, front| work_pid(focused, front, || Some(3), |p| p == GNOMON);
+        assert_eq!(work(5, Some(5)), Some(5));
+        assert_eq!(work(GNOMON, Some(5)), Some(5), "its panel has the keyboard over Chrome");
+        assert_eq!((work(GNOMON, Some(GNOMON)), work(GNOMON, None)), (Some(3), Some(3)), "it is in front itself");
     }
 
     use super::*;

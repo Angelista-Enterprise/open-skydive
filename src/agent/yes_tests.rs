@@ -173,7 +173,7 @@ fn a_review_takes_only_the_answer_with_its_own_number() {
 #[test]
 fn a_yes_counts_only_with_the_owners_finger() {
     use crate::touch::made_up::{asked, fingers};
-    let (mut a, tx) = agent(slack());
+    let (mut a, tx) = agent(page(SHOP, "AXTextArea", "Message"));
     let mut ask = |waits: bool, yes: Option<bool>| with_owner(&mut a, &tx, yes, |a| a.review("Click Send", "sends", waits)).0;
     fingers(&[]);
     assert_eq!(ask(true, Some(true)), ReviewOutcome::Approved);
@@ -213,7 +213,8 @@ fn a_yes_counts_only_with_the_owners_finger() {
 #[test]
 fn the_finger_alone_is_the_yes() {
     use crate::touch::made_up::{asked, by_itself, fingers};
-    let (mut a, tx) = agent(slack());
+    let shop = || page(SHOP, "AXTextArea", "Message");
+    let (mut a, tx) = agent(shop());
     by_itself(true);
     let mut ask = |next: &[Option<bool>], waits: bool, yes: Option<bool>| {
         fingers(next);
@@ -229,18 +230,22 @@ fn the_finger_alone_is_the_yes() {
     assert!(matches!(said, ReviewOutcome::NoOwner(_)) && windows == 1, "a click is no finger: {said:?} {windows}");
     // The owner's finger may be on its way to that window.
     for bundle in ["com.apple.SecurityAgent", "com.apple.loginwindow"] {
-        show(Screen { bundle, ..slack() });
+        show(Screen { bundle, ..shop() });
         let (said, windows) = ask(&[Some(true)], true, None);
         assert!(matches!(said, ReviewOutcome::NoOwner(_)) && windows == 0, "{bundle}: {said:?} {windows}");
     }
     // The window covers the card: a question it cannot show whole is read first, and a yes opens it.
-    show(slack());
+    // So is one in a chat, whose words that window does not get.
     let long = format!("Click Send with the text {}", "BOX-484 ".repeat(40));
-    for (yes, windows) in [(None, 0), (Some(true), 1)] {
-        fingers(&[Some(true)]);
-        let said = with_owner(&mut a, &tx, yes, |a| a.review(&long, "sends", true)).0;
-        assert_eq!((said == ReviewOutcome::Approved, asked().len()), (yes.is_some(), windows), "{yes:?}");
+    for (on, question) in [(shop(), long.as_str()), (slack(), "Click Send to Mira")] {
+        show(on);
+        for (yes, windows) in [(None, 0), (Some(true), 1)] {
+            fingers(&[Some(true)]);
+            let said = with_owner(&mut a, &tx, yes, |a| a.review(question, "sends", true)).0;
+            assert_eq!((said == ReviewOutcome::Approved, asked().len()), (yes.is_some(), windows), "{question} {yes:?}");
+        }
     }
+    assert!(!asked()[0].contains("Mira"), "{:?}", asked());
     by_itself(false);
 }
 
@@ -878,18 +883,21 @@ fn with_confirm_sends_off_a_send_only_counts_down() {
 }
 
 #[test]
-fn the_exact_text_is_in_no_status_feed_or_question() {
+fn a_question_shows_the_exact_text_and_the_feed_only_names_it() {
     let text = "Hi Mira, BOX-484 is ready";
     let (mut a, tx) = agent(Screen { focus: boxed("AXTextArea", "Message to Mira Bakker", text), ..slack() });
     a.begin(&AgentCmd::FromApp(place::ask("send it to Mira", "", text), Some(place::Exact(text.into()))));
     let (_, asked) = with_owner(&mut a, &tx, Some(true), |a| [a.execute_inner(&typed("EXACT_TEXT")), a.execute_inner(&key("enter"))]);
     let given = place::given(text);
-    assert!(asked.len() == 1 && asked[0].description.contains(&given), "{asked:?}");
+    assert!(asked.len() == 1 && asked[0].description.contains(text) && !asked[0].description.contains(&given), "{asked:?}");
+    // A chat: macOS keeps the words of its finger window in its own log.
+    let touched = crate::touch::made_up::asked();
+    assert!(touched.len() == 1 && !touched[0].contains("Mira") && !touched[0].contains("BOX-484"), "{touched:?}");
     a.defer(AgentCmd::FromApp(place::ask("send it to Mira", "", text), Some(place::Exact(text.into()))));
     let ui = a.shared.ui.lock();
     let feed: Vec<&str> = ui.feed.iter().map(|f| f.text.as_str()).collect();
     assert!(feed.iter().any(|f| f.contains(&given)) && feed.iter().any(|f| f.ends_with("send it to Mira")), "{feed:?}");
-    assert!(!feed.iter().chain([&asked[0].description.as_str()]).any(|f| f.contains("Hi Mira") || f.contains("is ready")), "{feed:?}");
+    assert!(!feed.iter().any(|f| f.contains("Hi Mira") || f.contains("is ready")), "{feed:?}");
 }
 
 #[test]

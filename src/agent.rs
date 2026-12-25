@@ -758,7 +758,7 @@ impl Agent {
         self.shared.push_feed(FeedKind::User, text.trim().to_string());
         let refused = self.refused(&guard::as_action(&cmd));
         if let Some(c) = &mut self.ctl {
-            c.know.new_step(None);
+            c.know.new_step();
             // The owner's own words are the yes.
             c.know.own = !from_app;
         }
@@ -1081,7 +1081,8 @@ impl Agent {
 
         if self.shared.stop_requested() {
             self.shared.push_feed(FeedKind::System, "Stopped.");
-            self.log("system", "stopped by user");
+            let by = *self.shared.stopped_by.lock();
+            self.log("system", &format!("stopped by user ({by}, {})", chrono::Local::now().format("%H:%M:%S")));
             crate::speech::stop();
         }
         self.save_task();
@@ -1200,6 +1201,8 @@ impl Agent {
                 if !cfg.privacy.private_mode && !guiding(cfg) {
                     let told = self.kept.dock.tell(&said.join("\n"), &mut parts);
                     self.kept.windows.extend(told);
+                    let got = self.kept.dock.got.get().map_or("no list".into(), |n| format!("{n} windows"));
+                    self.log("docklane", &got);
                 }
                 let window = ax::screen_key(None).unwrap_or_default();
                 if let Some((app, title)) = window.split_once(" | ").filter(|_| self.unseen().is_none())
@@ -2463,7 +2466,7 @@ impl Agent {
 
         self.confirmed = false;
         if let Some(c) = &mut self.ctl {
-            c.know.new_step(self.kept.exact.clone());
+            c.know.new_step();
         }
         let secret = self.secret_field(&planned.action);
         let verdict = match self.refused(&planned.action).map_or_else(|| guard::check(&planned), Verdict::Block) {
@@ -2633,7 +2636,7 @@ impl Agent {
         let first = self.kept.placed_in.clone().filter(|(b, _)| at.as_ref().is_some_and(|(now, ..)| place::same_box(b, now)));
         *self.shared.placed.lock() = Some(place::Placed::No);
         self.kept.went_on = false;
-        self.ctl_mut()?.know.wrote = place::given(&text);
+        self.ctl_mut()?.know.wrote = text.clone();
         let mut on = place::Focused::new(self.ctl_mut()?);
         let (placed, lost) = (place::put_once(&mut on, &text, first.as_ref().map(|(_, was)| was.as_deref())), on.lost);
         let lost = self.clipboard_lost(lost);
@@ -3419,14 +3422,17 @@ impl Agent {
         // Opens by itself once the question could be read: the finger is the yes. After a Cancel there, and for a question
         // too long for that window, a yes opens it.
         let mut touch: Option<crate::touch::Touch> = None;
-        let mut unopened = waits && crate::touch::fits(&review.description);
+        // macOS writes the words of its window in its own log: of a private place it gets none.
+        let private = self.shared.private.load(Ordering::SeqCst);
+        let finger_for = if private { "the step on the card, which is private: first read it there" } else { &review.description };
+        let mut unopened = waits && !private && crate::touch::fits(finger_for);
         loop {
             if self.shared.stop_requested() {
                 return ReviewOutcome::Stopped;
             }
             if unopened && review.takes(Instant::now()) && no_finger_elsewhere() {
                 unopened = false;
-                touch = crate::touch::at_once(&review.description);
+                touch = crate::touch::at_once(finger_for);
             }
             match touch.as_ref().and_then(crate::touch::Touch::said) {
                 Some(true) => return ReviewOutcome::Approved,
@@ -3456,7 +3462,7 @@ impl Agent {
                 Ok(AgentCmd::ApproveReview(id)) if id == review.id && !waits => return ReviewOutcome::Passed,
                 Ok(AgentCmd::ApproveReview(id)) if id == review.id => {
                     unopened = false;
-                    touch.get_or_insert_with(|| crate::touch::ask(&review.description));
+                    touch.get_or_insert_with(|| crate::touch::ask(finger_for));
                 }
                 Ok(AgentCmd::CancelReview(id)) if id == review.id => return ReviewOutcome::Cancelled,
                 Ok(late @ (AgentCmd::ApproveReview(_) | AgentCmd::CancelReview(_))) => {

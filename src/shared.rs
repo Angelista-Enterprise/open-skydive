@@ -257,6 +257,8 @@ pub struct Shared {
     pub private: AtomicBool,
     /// How the last task ended, for the app that gave it: `done`, `stopped`, `limit` or `error`. None while one runs.
     pub ended: Mutex<Option<&'static str>>,
+    /// The source file that asked for the last stop: `src/bridge.rs` is another app, `src/watch.rs` Esc or the mouse.
+    pub stopped_by: Mutex<&'static str>,
 }
 
 /// At most this many waiting notes: the oldest go first (a long idle stretch must not fill a turn).
@@ -298,6 +300,7 @@ impl Shared {
             window: Mutex::new(None),
             private: AtomicBool::new(false),
             ended: Mutex::new(None),
+            stopped_by: Mutex::new(""),
         })
     }
 
@@ -388,8 +391,11 @@ impl Shared {
         self.escaped.lock().is_some_and(|t| t.elapsed() < Duration::from_millis(250))
     }
 
+    #[track_caller]
     pub fn request_stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        if !self.stop.swap(true, Ordering::SeqCst) {
+            *self.stopped_by.lock() = std::panic::Location::caller().file();
+        }
         self.repaint();
     }
 

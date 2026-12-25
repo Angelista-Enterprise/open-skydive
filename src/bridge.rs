@@ -551,6 +551,7 @@ mod tests {
         // Stop always goes through.
         shared.live.store(true, SeqCst);
         assert_eq!(handle(&shared, &tx, &json!({"op": "stop"}))["ok"], true);
+        assert!(shared.stopped_by.lock().ends_with("bridge.rs"));
     }
 
     #[test]

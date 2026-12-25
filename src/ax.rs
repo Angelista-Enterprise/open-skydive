@@ -2102,7 +2102,8 @@ mod mac {
     /// The app with focus. The system-wide question gives nothing to some processes (one started from a shell,
     /// 2026-12-19): then the app in front by its process id.
     /// Never Open Skydive itself: with its own bar in front the list read `Open Skydive Bar` with 0 controls (bench
-    /// 2026-12-21). Then the app behind it, as the user sees it.
+    /// 2026-12-21). Then the app behind it, as the user sees it. Nor Gnomon or Docklane: the model took Gnomon's panel
+    /// for a dialog over its page and tried all its buttons (2026-12-25).
     fn focused_app() -> Option<Owned> {
         #[cfg(test)]
         if super::made_up::screen().is_some() {
@@ -2116,10 +2117,14 @@ mod mac {
         })?;
         let mut pid = 0;
         // SAFETY: `app` is a live owned AXUIElement; `pid` outlives the call.
-        if unsafe { AXUIElementGetPid(app.0, &mut pid) } != 0 || pid as u32 != std::process::id() {
+        if unsafe { AXUIElementGetPid(app.0, &mut pid) } != 0 {
             return Some(app);
         }
-        let behind = crate::apps::behind_us().and_then(|n| crate::apps::pid_of(&n)).filter(|p| *p > 0)?;
+        let ours = |p: i32| p as u32 == std::process::id() || crate::apps::bundle_of(p).is_some_and(|b| crate::guard::kept_out(&b));
+        let behind = crate::apps::work_pid(pid, crate::apps::front_pid(), || crate::apps::behind_us().and_then(|n| crate::apps::pid_of(&n)), ours)?;
+        if behind == pid {
+            return Some(app);
+        }
         // SAFETY: creates an owned AXUIElement for a process id; released on drop.
         Some(Owned(unsafe { AXUIElementCreateApplication(behind) }))
     }

@@ -42,6 +42,8 @@ pub struct Link {
     title: fn(&Window) -> Option<String>,
     /// It gave no answer in time: this task goes on without it, and does not wait for it again.
     hangs: std::cell::Cell<bool>,
+    /// How many windows it gave last. None: no good answer.
+    pub got: std::cell::Cell<Option<usize>>,
 }
 
 impl Default for Link {
@@ -52,7 +54,7 @@ impl Default for Link {
 
 impl Link {
     fn to(path: PathBuf, title: fn(&Window) -> Option<String>) -> Self {
-        Link { path, title, hangs: Default::default() }
+        Link { path, title, hangs: Default::default(), got: Default::default() }
     }
 
     fn ask(&self, req: Value, wait: Duration) -> Option<Value> {
@@ -67,7 +69,9 @@ impl Link {
 
     /// Every open window, last used first.
     fn windows(&self) -> Option<Vec<Window>> {
-        serde_json::from_value(self.ask(json!({"op": "windows"}), LIST_WAIT)?["windows"].take()).ok()
+        let all = self.ask(json!({"op": "windows"}), LIST_WAIT).and_then(|mut r| serde_json::from_value::<Vec<Window>>(r["windows"].take()).ok());
+        self.got.set(all.as_ref().map(Vec::len));
+        all
     }
 
     /// Whether the model may get this window. Docklane's title of a private browser window is the page's name only, so
@@ -264,6 +268,7 @@ mod tests {
             });
             let link = Link::to(path, title);
             assert_eq!(link.windows().map(|w| w.len()), asked.then_some(4), "{first}");
+            assert_eq!(link.got.get(), asked.then_some(4), "{first}");
             assert_eq!(docklane.join().unwrap(), asked);
         }
     }

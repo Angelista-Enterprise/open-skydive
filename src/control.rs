@@ -7,7 +7,7 @@
 use crate::config::MouseSpeed;
 use crate::guard::{Input, Target, Verdict};
 use crate::shared::Shared;
-use crate::{ax, guard, place};
+use crate::{ax, guard};
 use anyhow::{anyhow, bail, Result};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use std::sync::atomic::Ordering;
@@ -59,8 +59,6 @@ pub struct Known {
     in_task: bool,
     /// What it typed last, for a box that cannot be read.
     pub wrote: String,
-    /// The task's exact text, which a question names and does not show.
-    hide: Option<String>,
     /// The window with a page that could not be read and that the owner said yes to.
     cleared: Option<(Option<u32>, String)>,
 }
@@ -78,9 +76,9 @@ impl Known {
         self.in_task
     }
 
-    /// Another step begins. `hide`: the task's exact text.
-    pub fn new_step(&mut self, hide: Option<String>) {
-        (self.flag, self.pass, self.hide) = (None, None, hide);
+    /// Another step begins.
+    pub fn new_step(&mut self) {
+        (self.flag, self.pass) = (None, None);
         self.said.clear();
     }
 
@@ -279,9 +277,6 @@ impl Controller {
         }
         if to.held.is_none() && to.typed {
             to.wrote = self.know.wrote.clone();
-        }
-        if let (Some(held), Some(text)) = (&to.held, &self.know.hide) {
-            to.held = Some(place::hide(held, text));
         }
         to
     }

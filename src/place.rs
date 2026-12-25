@@ -50,21 +50,6 @@ pub fn given(text: &str) -> String {
     format!("[the given text, {} letters]", text.chars().count())
 }
 
-/// What a box holds, with `text` only named. The box can have other line breaks, spaces and quotes.
-pub fn hide(held: &str, text: &str) -> String {
-    let letters = |s: &str| s.char_indices().filter(|(_, c)| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}')).collect::<Vec<_>>();
-    let plain = |c| match c {
-        '\u{2018}' | '\u{2019}' => '\'',
-        '\u{201c}' | '\u{201d}' => '"',
-        c => c,
-    };
-    let (h, t) = (letters(held), letters(text));
-    let at = (!t.is_empty()).then(|| h.windows(t.len()).position(|w| w.iter().zip(&t).all(|(a, b)| plain(a.1) == plain(b.1)))).flatten();
-    let Some(i) = at else { return held.to_string() };
-    let (end, last) = h[i + t.len() - 1];
-    format!("{}{}{}", &held[..h[i].0], given(text), hide(&held[end + last.len_utf8()..], text))
-}
-
 /// The start of the text on one line, without the marks that frame it in the prompt.
 pub fn start(text: &str) -> String {
     let line = text.replace(['\u{201c}', '\u{201d}', '[', ']'], "").split_whitespace().collect::<Vec<_>>().join(" ");
@@ -541,13 +526,8 @@ mod tests {
     }
 
     #[test]
-    fn a_text_is_named_and_not_shown_wherever_it_stands() {
-        let named = given(TEXT);
-        assert_eq!(named, format!("[the given text, {} letters]", TEXT.chars().count()));
-        assert_eq!(hide(TEXT, TEXT), format!("{named}\n"));
-        let other = format!("Draft: {} Bye", TEXT.trim().replace('\n', " \u{2028}").replacen('"', "\u{201c}", 1));
-        assert_eq!(hide(&other, TEXT), format!("Draft: {named} Bye"));
-        assert_eq!((hide("other words", TEXT), hide("words", "")), ("other words".into(), "words".into()));
+    fn a_text_is_named_and_not_shown_in_the_feed() {
+        assert_eq!(given(TEXT), format!("[the given text, {} letters]", TEXT.chars().count()));
         assert_eq!(told(&ask("put it in the note", "", TEXT)), "put it in the note");
     }
 
