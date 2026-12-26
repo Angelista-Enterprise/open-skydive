@@ -1124,6 +1124,51 @@ fn a_button_of_the_browser_that_changes_costs_no_yes_and_the_finger_on_gnomons_c
     assert!(done.is_ok() && did(&a).len() == 1 && asked().is_empty(), "{done:?} {:?}", asked());
 }
 
+/// What Gnomon's card draws: the text that goes out, and only when nothing else is in the question.
+#[test]
+fn the_card_gets_the_text_in_parts_only_when_it_is_sure_what_is_sent() {
+    let on = |button: &str, held: &str| Screen { under: el("AXButton", button), focus: boxed("AXTextArea", "Message to Mira Bakker", held), ..slack() };
+    let card = |on: Screen, step: &ToolCall| {
+        let (mut a, tx) = agent(on);
+        let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(step));
+        assert_eq!(asked.len(), 1, "{step:?}: {asked:?}");
+        let card = a.shared.card.lock().clone();
+        assert_eq!(card.0, asked[0].id);
+        card.1
+    };
+    let text = "Hi Mira,\n\n\n\nBOX-484 is ready";
+    let is = |button: &str| json!({"act": "send", "button": button, "app": "Slack", "window": "Mira Bakker", "text": "Hi Mira,\n\nBOX-484 is ready", "again": null});
+    assert_eq!(card(on("Send now", text), &click()), is("Send now"));
+    assert_eq!(card(on("", text), &key("enter")), is("Return"));
+    assert_eq!(card(on("", text), &key("cmd+enter")), is("\u{2318}Return"));
+    // The whole question instead: another thing than a sending, no text that can be read, one that turns its letters
+    // around, a page or a window that is not known, and a form.
+    let form = vec![el("AXTextField", "To: Sam de Wit").unwrap(), el("AXTextArea", "Message: BOX-484").unwrap()];
+    for (what, on) in [
+        ("deletes", on("Delete post", text)),
+        ("pays", on("Send money", text)),
+        ("turned", on("Send", "BOX-484 \u{202e}ydaer")),
+        ("unread", Screen { unread: true, ..on("Send", text) }),
+        ("private", Screen { app: "Safari", bundle: "com.apple.Safari", title: "BOX-484 \u{2014} Private Browsing".into(), ..on("Send", text) }),
+        ("form", Screen { others: form, ..on("Send", "BOX-484") }),
+    ] {
+        assert!(card(on, &click()).is_null(), "{what}");
+    }
+    // A very long one says that a part is left out.
+    let long = card(on("Send", &"BOX-484 ".repeat(1000)), &click());
+    assert!(guard::cut(long["text"].as_str().unwrap()), "{long}");
+
+    // The same text once more, in the next task.
+    let (mut a, tx) = agent(Screen { presses: Some(Ok(())), ..on("Send", text) });
+    let mut send = || {
+        a.kept.gone_out.clear();
+        with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&click()));
+        a.shared.card.lock().1["again"].clone()
+    };
+    assert!(send().is_null());
+    assert_eq!(send().as_str().map(str::len), Some(5), "the time of the first yes");
+}
+
 /// The review of 2026-12-26 by Sundial, hole by hole.
 #[test]
 fn a_yes_is_for_the_whole_form_and_the_price() {

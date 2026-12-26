@@ -2546,7 +2546,20 @@ impl Agent {
         // A second task sent the same message once more, and its question did not say so (2026-12-25).
         let same = ask.to.held.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&ask.to.wrote).trim();
         let same = (!same.is_empty()).then(|| hash_of([ask.to.place(), same.to_string()].into_iter()));
-        if let Some((_, at)) = self.sent.iter().rev().find(|(h, _)| Some(*h) == same) {
+        let before = self.sent.iter().rev().find(|(h, _)| Some(*h) == same).map(|(_, at)| at.clone());
+        // “Again” with no time stands only in the whole question.
+        let sends = ask.sends.take().filter(|_| self.unseen().is_none() && (before.is_some() || !again));
+        *self.shared.card.lock() = (0, sends.map_or_else(Default::default, |button| {
+            let (app, title) = ask.to.screen.split_once(" | ").unwrap_or((&ask.to.screen, ""));
+            let named = guard::window_named(app, title);
+            let text = ask.to.held.as_deref().unwrap_or_default().trim();
+            // Many empty lines would push the rest of the text off the card.
+            let mut lines: Vec<&str> = text.lines().collect();
+            lines.dedup_by(|a, b| a.trim().is_empty() && b.trim().is_empty());
+            let text = if guard::cut(&guard::shown(text)) { guard::shown(text) } else { lines.join("\n") };
+            serde_json::json!({"act": "send", "button": button, "app": app, "window": named.split_once(" | ").map_or("", |(_, t)| t), "text": text, "again": before})
+        }));
+        if let Some(at) = before {
             ask.what = format!("AGAIN, you said yes to this text here at {at}: {}", ask.what);
         } else if again {
             ask.what = format!("AGAIN, you said yes to this step in this task before: {}", ask.what);
@@ -3743,6 +3756,9 @@ impl Agent {
             let mut short = self.shared.short.lock();
             let own = std::mem::take(&mut short.1);
             *short = (review.id, if short.0 == 0 && !own.is_empty() { own } else { crate::tools::ellipsize(desc, 80) });
+            let mut card = self.shared.card.lock();
+            let own = std::mem::take(&mut card.1);
+            *card = (review.id, if card.0 == 0 { own } else { Default::default() });
         }
         self.shared.set_status(Status::Review(review.clone()));
         self.log("review", reason);

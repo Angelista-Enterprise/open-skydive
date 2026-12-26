@@ -137,6 +137,8 @@ pub struct Ask {
     /// The question, in the words of what is really there.
     pub what: String,
     pub why: String,
+    /// The button or key that sends the text of one box, when it is sure to do that and nothing else.
+    pub sends: Option<String>,
     /// Where it goes: a point, or the keyboard.
     pub at: Option<(i32, i32)>,
     pub to: Target,
@@ -399,7 +401,7 @@ impl Controller {
             let to = self.look_whole(at);
             // The whole window took a while to read: once more what is there now.
             if pass.as_ref() != Some(&to) || !self.reach(at).still(&to) {
-                return Err(Ask { what: to.question(input), why: why.unwrap_or_default(), at, to }.into());
+                return Err(Ask { what: to.question(input), why: why.unwrap_or_default(), sends: to.sends_by_name(input), at, to }.into());
             }
         }
         if types(input) && !to.searches() {
@@ -720,7 +722,7 @@ impl Controller {
                 return Ok(());
             }
             let to = self.look_whole(Some(end));
-            Err(Ask { what: to.question(Input::Drop), why: why.unwrap_or_default(), at: Some(end), to }.into())
+            Err(Ask { what: to.question(Input::Drop), why: why.unwrap_or_default(), sends: None, at: Some(end), to }.into())
         });
         let _busy = BusyGuard::new(&self.shared);
         // The button must come up somewhere: not there, so where the drag began.

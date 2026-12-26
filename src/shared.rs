@@ -267,6 +267,9 @@ pub struct Shared {
     pub background: Mutex<Option<Option<u32>>>,
     /// The question that waits, by its number, in one short sentence for the card.
     pub short: Mutex<(u64, String)>,
+    /// The same question in its parts, for a card that shows the text to send and little else. Null: only the whole question
+    /// says all of it.
+    pub card: Mutex<(u64, serde_json::Value)>,
     /// How many runs began: the number of the one that runs.
     pub runs: AtomicU64,
     /// The task came from the owner: typed or said here, or through Gnomon. For any other program's task the finger window
@@ -321,6 +324,7 @@ impl Shared {
             face_takes_finger: AtomicBool::new(false),
             background: Mutex::new(None),
             short: Mutex::new((0, String::new())),
+            card: Mutex::default(),
             runs: AtomicU64::new(0),
             owners: AtomicBool::new(true),
         })

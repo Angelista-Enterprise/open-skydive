@@ -402,6 +402,13 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 Status::Review(r) => json!({"id": r.id.to_string(), "short": short(shared, r), "what": r.description, "why": r.reason, "waits": r.waits, "cut": crate::guard::cut(&r.description)}),
                 _ => Value::Null,
             };
+            let mut review = review;
+            if let Status::Review(r) = &status {
+                let card = shared.card.lock();
+                if card.0 == r.id && !card.1.is_null() {
+                    review["card"] = card.1.clone();
+                }
+            }
             let mut reply = json!({
                 "status": format!("{status:?}"),
                 "review": review,
@@ -825,6 +832,11 @@ mod tests {
         assert!(answer("Click Send", true)["error"].is_string(), "nothing waits");
         ask(7, "Click Send", read);
         assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"id": "7", "short": "Click Send", "what": "Click Send", "why": "sends a message", "waits": true, "cut": false}));
+        // Its parts go with their own question only.
+        for (id, there) in [(6, false), (7, true)] {
+            *shared.card.lock() = (id, json!({"act": "send"}));
+            assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"].get("card").is_some(), there);
+        }
         let named = |id: &str| handle(&shared, &tx, &json!({"op": "review", "id": id, "what": "Click Send", "allow": false}));
         assert!(named("6")["error"].is_string() && rx.try_recv().is_err(), "the same words, another question");
         assert!(named("7")["ok"] == true && matches!(rx.try_recv(), Ok(AgentCmd::CancelReview(7))));

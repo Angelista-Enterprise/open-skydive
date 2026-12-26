@@ -886,6 +886,31 @@ impl Target {
         }
     }
 
+    /// What sends the text of the one box here: the button's name or the key. None when that is not sure, or when the
+    /// question says more than this text and its place: then the owner reads the whole question.
+    pub fn sends_by_name(&self, input: Input) -> Option<String> {
+        const WITH: &[&str] = &["message", "bericht", "now", "nu", "email", "e", "mail"];
+        let text = self.held.as_deref().map(crate::textmode::one_line).filter(|t| !t.trim().is_empty())?;
+        // A letter that turns the text around makes it read as another one.
+        let turns = |c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t') || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        let one_box = self.form.len() < 2 && self.form.iter().all(|f| crate::textmode::one_line(f).trim_end().ends_with(text.trim()));
+        if self.terminal() || self.unread || self.beside.is_some() || !one_box || self.held.as_deref().is_some_and(|h| h.contains(turns)) {
+            return None;
+        }
+        match input {
+            Input::Press(_) if self.role == "AXButton" && sends_text(&self.name) => {
+                words(&self.name).iter().all(|w| sends_text(w) || WITH.contains(&w.as_str())).then(|| self.name.trim().into())
+            }
+            Input::Key(k) if text_entry(&self.role) && self.sends_typed() => match pressed(k)? {
+                (held, Key::Return) if held.is_empty() => Some("Return".into()),
+                (held, Key::Return) if held == [Key::Meta] => Some("\u{2318}Return".into()),
+                (held, Key::Return) if held == [Key::Control] => Some("Ctrl+Return".into()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The question about `input`, in the words of what is really there: the control, its window, and the text it sends.
     pub fn question(&self, input: Input) -> String {
         let quoted = |s: &str| format!("\u{201c}{}\u{201d}", s.trim());
