@@ -183,7 +183,13 @@ ${more}`,
   open('-g', '-n', ...Object.entries(env).flatMap(([k, v]) => ['--env', `${k}=${v}`]), path.resolve(app, '../../..'))
   for (let i = 0; i < 40; i++) {
     await sleep(500)
-    if (await ask({ op: 'status' }).catch(() => null)) return
+    if (!(await ask({ op: 'status' }).catch(() => null))) continue
+    // It says a moment later which permission it lacks.
+    await sleep(3000)
+    const said = (await ask({ op: 'status' })).notices.map((n) => n.text).join(' ')
+    const off = ['Screen Recording', 'Accessibility'].filter((p) => said.includes(p))
+    if (off.length) throw new Ends(`no task ran. Switch on in System Settings, Privacy & Security, ${off.join(' and ')}: ${path.resolve(app, '../../..')}`)
+    return
   }
   throw new Error('the test app does not answer')
 }
