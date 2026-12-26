@@ -1363,7 +1363,10 @@ impl Agent {
                 let looks = !blind(cfg);
                 system.push_str(crate::textmode::PROMPT);
                 system.push_str(if looks { crate::textmode::LOOK } else { "\n" });
+                // Blender's window has no controls to list, so a script is the only way in. Each one waits for the user's yes.
+                let blender = specs.iter().find(|s| s.name == "blender_script" && crate::blender::binary().is_some()).cloned();
                 specs = crate::textmode::specs(specs, looks);
+                specs.extend(blender);
                 specs.insert(0, fill::spec());
                 specs.insert(0, assess::spec());
             }

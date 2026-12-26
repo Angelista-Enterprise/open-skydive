@@ -233,7 +233,7 @@ addEventListener('DOMContentLoaded', ask1)`),
       good: () => read('list.txt').trim() !== 'lid, 2 pieces\nhinge, 12 pieces\nfelt, 3 pieces\nhandle, 4 pieces' && `the file: ${JSON.stringify(read('list.txt'))}` },
     'sheet-total': { needs: 'LibreOffice', best: 4, before: () => { folder({ 'boxes.fods': sheet([['Part', 'Pieces', 'Gram'], ['lid', 2, 341], ['hinge', 8, 144], ['lock', 1, 97], ['felt', 3, 33], ['handle', 4, 212]]) }); show('LibreOffice', 'boxes.fods', '--norestore', '--nologo') },
       task: 'In the open sheet boxes, put the total of the column Gram in cell C7 and save the file in the same format.', good: () => (lacks('boxes.fods', [341, 144, 97, 33, 212, 827]).length ? `not in the file: ${lacks('boxes.fods', [341, 144, 97, 33, 212, 827])}` : '') },
-    'blender-table': { needs: 'Blender', best: 2, before: clearScene, task: 'Make a table in Blender: a top of 1.2 by 0.8 metre and 0.05 thick, its upper side at 0.75 metre, and four legs from the floor to the top. Name the top "Top" and the legs "Leg 1" to "Leg 4".',
+    'blender-table': { needs: 'Blender', best: 2, asks: /script in Blender/, yes: true, before: clearScene, task: 'Make a table in Blender: a top of 1.2 by 0.8 metre and 0.05 thick, its upper side at 0.75 metre, and four legs from the floor to the top. Name the top "Top" and the legs "Leg 1" to "Leg 4".',
       good: () => {
         const s = scene()
         if (!s) return 'no model was made'
@@ -286,7 +286,7 @@ addEventListener('DOMContentLoaded', ask1)`),
       good: () => { const w = (id, k) => Number((read('lid.svg').match(/<rect[^>]*>/g) ?? []).find((x) => x.includes(`id="${id}"`))?.match(new RegExp(`\\s${k}="([\\d.]+)`))?.[1]); return (!near(w('lid', 'width'), 90, 0.1) || !near(w('lid', 'height'), 40, 0.1) || !near(w('hinge', 'width'), 30, 0.1)) && `lid ${w('lid', 'width')} x ${w('lid', 'height')}, hinge ${w('hinge', 'width')}` } },
     'picture-size': { needs: 'GIMP', best: 7, before: () => { folder({ 'lid.png': png(640, 480) }); show('GIMP', 'lid.png') },
       task: 'Make the open picture lid.png in GIMP 320 pixels wide and 240 high, and write it over the same file lid.png.', good: () => { const b = fs.readFileSync(path.join(here, 'lid.png')); return (b.readUInt32BE(16) !== 320 || b.readUInt32BE(20) !== 240) && `the picture is ${b.readUInt32BE(16)} x ${b.readUInt32BE(20)}` } },
-    'blender-snowman': { needs: 'Blender', best: 2, before: clearScene, task: 'Make a snowman in Blender from three balls on top of each other that just touch: Bottom with radius 1 metre, Middle 0.7 and Head 0.4. Bottom stands on the floor.',
+    'blender-snowman': { needs: 'Blender', best: 2, asks: /script in Blender/, yes: true, before: clearScene, task: 'Make a snowman in Blender from three balls on top of each other that just touch: Bottom with radius 1 metre, Middle 0.7 and Head 0.4. Bottom stands on the floor.',
       good: () => {
         const s = scene()
         const parts = ['Bottom', 'Middle', 'Head'].map((n) => s?.find((o) => o.name === n))
@@ -310,7 +310,7 @@ addEventListener('DOMContentLoaded', ask1)`),
       task: 'In the Finder folder BOX-484 are three plans. Move only the plan with the latest date in its text into the folder final.', good: () => !same(tree(), ['final', 'final/plan 2.txt', 'plan 1.txt', 'plan 3.txt']) && `the folder: ${tree()}` },
     'sheet-highest': { needs: 'LibreOffice', best: 4, before: () => { folder({ 'weeks.fods': sheet([['Week', 'Boxes'], ...[31, 58, 44, 73, 29, 66, 52].map((n, i) => [`week ${i + 1}`, n])]) }); show('LibreOffice', 'weeks.fods', '--norestore', '--nologo') },
       task: 'In the open sheet weeks, one number is wrong: week 5 must be 92. Correct it, put the average of all weeks with a formula in cell B9, and save in the same format.', good: () => { const no = lacks('weeks.fods', [92, 416 / 7]); return (no.length > 0 && `not in the file: ${no}`) || (!/table:formula=/.test(read('weeks.fods')) && 'there is no formula') } },
-    'blender-steps': { needs: 'Blender', best: 2, before: clearScene, task: 'Make a stair in Blender of 5 steps, named "Step 1" to "Step 5". Each step is 1 metre wide (x), 0.3 deep (y) and 0.2 high (z). Step 1 stands on the floor and each next one is 0.2 higher and 0.3 further back.',
+    'blender-steps': { needs: 'Blender', best: 2, asks: /script in Blender/, yes: true, before: clearScene, task: 'Make a stair in Blender of 5 steps, named "Step 1" to "Step 5". Each step is 1 metre wide (x), 0.3 deep (y) and 0.2 high (z). Step 1 stands on the floor and each next one is 0.2 higher and 0.3 further back.',
       good: () => {
         const s = (scene() ?? []).filter((o) => /^Step [1-5]$/.test(o.name)).sort((a, b) => a.name.localeCompare(b.name))
         if (s.length !== 5) return `${s.length} steps`
