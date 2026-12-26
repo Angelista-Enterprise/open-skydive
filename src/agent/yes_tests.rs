@@ -915,6 +915,11 @@ fn a_key_that_was_typed_as_text_is_pressed_and_passes_the_gate() {
 }
 
 #[test]
+fn what_the_model_reads_beside_its_steps_stays_off_the_disk() {
+    assert!(for_disk(true, false) && !for_disk(false, false) && for_disk(false, true));
+}
+
+#[test]
 fn a_step_that_went_out_is_not_asked_again_at_once() {
     let on = |label: &str| Screen { under: el("AXButton", label), ..page(SHOP, "AXButton", label) };
     let (mut a, tx) = agent(on("Approve"));

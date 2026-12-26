@@ -1398,7 +1398,7 @@ impl Agent {
             // Record the turn. Only calls that actually ran are kept, each
             // with its result, so the history is always well-formed.
             let narration = turn.text.trim().to_string();
-            if !narration.is_empty() {
+            if !narration.is_empty() && for_disk(executed.is_empty(), cfg!(feature = "bench")) {
                 self.log("assistant", &narration);
             }
             let calls: Vec<ToolCall> = executed.iter().map(|(c, _)| c.clone()).collect();
@@ -1819,6 +1819,12 @@ fn pick_browser(app: Option<&str>, front: Option<&str>, last: Option<&str>, said
             .any(|w| said.contains(&w.to_lowercase()))
     });
     named.or(front).or(app).or(last).map(String::from)
+}
+
+/// Whether the model's words of a turn go in the transcript: its answers do. Beside its calls (`answer` false) they say what
+/// it reads on the user's screen, and that stays off the disk; a bench build keeps it, to see why a step went wrong.
+fn for_disk(answer: bool, bench: bool) -> bool {
+    answer || bench
 }
 
 /// How a small model works in text mode. Each line is for a thing that the 35B did in the hard round (2026-12-26): it wrote
