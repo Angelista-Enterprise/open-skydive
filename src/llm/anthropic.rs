@@ -285,7 +285,7 @@ mod tests {
             Message::User(vec![Part::Text("frame".into()), Part::Image("AAAA".into())]),
         ];
         let tools = vec![ToolSpec { name: "click", description: "d", parameters: json!({"type": "object"}) }];
-        let body = m.build_body(&Request { system: "s", messages: &msgs, tools: &tools });
+        let body = m.build_body(&Request { system: "s", messages: &msgs, tools: &tools, force: None });
         let ms = body["messages"].as_array().unwrap();
         assert_eq!(ms.len(), 3, "tool_result and next frame share one user turn");
         assert_eq!(ms[1]["content"][1]["type"], "tool_use");

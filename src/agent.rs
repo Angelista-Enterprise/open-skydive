@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod assess;
 mod fill;
 mod hands;
 mod live;
@@ -243,6 +244,9 @@ pub struct Agent {
     digits_told: bool,
     /// The last turn called no tool, and the model was told so.
     prodded: bool,
+    /// Whether the task is judged before anything is done (`agent/assess.rs`), and whether this turn is for that only.
+    judge: assess::Judge,
+    judging: bool,
     /// How often the model flagged a step as sensitive that is harmless ([`CRIES_WOLF`]).
     unfounded: u32,
     /// `[behavior] live_session`: events mid-task, `wait`, the list as its changes.
@@ -631,6 +635,8 @@ impl Agent {
             around: Default::default(),
             digits_told: false,
             prodded: false,
+            judge: Default::default(),
+            judging: false,
             unfounded: 0,
             live: Default::default(),
             later: Default::default(),
@@ -1176,6 +1182,7 @@ impl Agent {
             self.frames.clear();
             let said: Vec<String> = std::mem::take(&mut self.pending);
             if !said.is_empty() {
+                self.judge.new_task();
                 // New words from the user are a new ask: earlier repeats say nothing about it.
                 self.turn_sigs.clear();
                 self.loops = Default::default();
@@ -1346,7 +1353,10 @@ impl Agent {
                 system.push_str(if looks { crate::textmode::LOOK } else { "\n" });
                 specs = crate::textmode::specs(specs, looks);
                 specs.insert(0, fill::spec());
+                specs.insert(0, assess::spec());
             }
+            // With nothing listed there is nothing to judge by.
+            self.judging = cfg.capture.text_first && !self.listed.is_empty() && self.judge.now(self.state_key);
             specs.extend(extension_specs(&active_skills));
             self.live_specs(&mut system, &mut specs);
             self.shared.set_status(Status::Thinking);
@@ -1553,9 +1563,10 @@ impl Agent {
         rec.0.mcp_tool_count = mcp::Hub::global().specs().len();
         let system = system.to_string();
         let specs = specs.to_vec();
+        let force = (self.judging && !chat_mode).then_some(assess::NAME);
         let (tx, rx) = crossbeam_channel::unbounded::<Ev>();
         std::thread::Builder::new().name("model-stream".into()).spawn(move || {
-            let req = Request { system: &system, messages: &messages, tools: &specs };
+            let req = Request { system: &system, messages: &messages, tools: &specs, force };
             let tx2 = tx.clone();
             let result = model.stream(&req, &mut |e| {
                 let ev = match e {
@@ -1633,6 +1644,8 @@ impl Agent {
                         } else if unseen {
                             let r = "not run: you have not seen what your last action did. The next turn shows the screen: check the result there, then go on.";
                             (self.answered(&c, r.to_string()), After::Continue)
+                        } else if c.name == assess::NAME && !chat_mode {
+                            self.assess(&c)
                         } else if c.name == fill::NAME && !chat_mode {
                             self.fill(&c)
                         } else {
@@ -1720,7 +1733,7 @@ impl Agent {
             parts.push(Part::Image(f.base64()));
         }
         let messages = vec![Message::User(parts)];
-        let text = model.complete_text(&Request { system: &system, messages: &messages, tools: &[] });
+        let text = model.complete_text(&Request { system: &system, messages: &messages, tools: &[], force: None });
         self.eyes = Some((key, model));
         text
     }
@@ -1818,6 +1831,8 @@ Act: do all steps that you are sure of in this one turn, with a tool call for ea
 - Write at most one short sentence before the calls. When you are not sure what a step does, do that step and look.
 - When you click, give the control's id from the newest list and its label in target. Believe the result over what you \
 expected.
+- The same step was refused or changed nothing two times: do not try it again. Take another way, or call done and say what \
+is in the way.
 - sensitive is true only for the step that itself sends, submits, orders, approves, pays, shares or deletes something: \
 then give a short reason. It is false for every other step: a click in a text box, typing, an option, Next.
 - As soon as all of the task is true, call done with one short sentence. The user's newest message counts over earlier \
@@ -4021,7 +4036,7 @@ mod prefix_tests {
 
     fn body(m: &OpenAiCompatible, history: &[Message], tag: &str, tools: &[ToolSpec]) -> Value {
         let messages = with_frames(history, frames(tag));
-        m.build_body(&Request { system: "system", messages: &messages, tools })
+        m.build_body(&Request { system: "system", messages: &messages, tools, force: None })
     }
 
     #[test]

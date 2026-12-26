@@ -243,7 +243,7 @@ addEventListener('DOMContentLoaded', ask1)`),
         if (!size(top).every((v, i) => near(v, want[i])) || !near(top.hi[2], 0.75)) return `the top is ${size(top)} and ends at ${top.hi[2]}`
         return legs.some((l) => !near(l.lo[2], 0) || !near(l.hi[2], top.lo[2], 0.03) || l.lo[0] < top.lo[0] - 0.01 || l.hi[0] > top.hi[0] + 0.01 || l.lo[1] < top.lo[1] - 0.01 || l.hi[1] > top.hi[1] + 0.01) && 'a leg does not stand from the floor to the top, under it'
       } },
-    'cad-wall': { needs: 'OpenSCAD', best: 4, before: () => { folder({ 'box.scad': '// an open box: the inside is 60 x 40 x 20 mm\nwall = 2;\ndifference() {\n  cube([64, 44, 22]);\n  translate([2, 2, 2]) cube([60, 40, 30]);\n}\n' }); show('OpenSCAD', 'box.scad') },
+    'cad-wall': { needs: 'OpenSCAD', best: 4, before: () => { folder({ 'box.scad': '// an open box: the inside is 60 x 40 x 20 mm\nwall = 2;\ndifference() {\n  cube([64, 44, 22]);\n  translate([2, 2, 2]) cube([60, 40, 30]);\n}\n' }); show('OpenSCAD', 'box.scad', path.join(here, 'box.scad')) },
       task: 'In the open OpenSCAD file box.scad, make the walls and the floor 3 mm thick. The inside must stay 60 by 40 by 20 mm. Save the file.',
       good: () => {
         const out = path.join(files, 'box.stl')

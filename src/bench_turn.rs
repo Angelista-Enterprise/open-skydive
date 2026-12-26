@@ -109,7 +109,7 @@ fn run(path: &str, rounds: usize, task: &str, text: bool) -> Result<()> {
             None => (format!("{SYSTEM}{}\n", crate::textmode::PROMPT), crate::textmode::specs(tools.clone(), false)),
         };
         let messages = [Message::User(parts)];
-        let mut body = client.build_body(&Request { system: &system, messages: &messages, tools: &tools });
+        let mut body = client.build_body(&Request { system: &system, messages: &messages, tools: &tools, force: None });
         body["stream_options"] = serde_json::json!({"include_usage": true});
         let mut runs = Vec::new();
         for _ in 0..rounds {

@@ -201,7 +201,7 @@ impl Advisor {
             parts.push(Part::Image(base64::engine::general_purpose::STANDARD.encode(j)));
         }
         let messages = [Message::User(parts)];
-        let req = Request { system: SYSTEM, messages: &messages, tools: &[] };
+        let req = Request { system: SYSTEM, messages: &messages, tools: &[], force: None };
         let text = self.model.complete_text(&req)?;
         Ok(strip_thinking(&text))
     }

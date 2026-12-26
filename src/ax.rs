@@ -1999,7 +1999,8 @@ mod mac {
             let role = role_of(e.0);
             // What a page scrolled out of view takes no time and no place: on a list of 180 rows the walk ended before
             // the rows in view, and a 35B made up the one it looked for (hard round, 2026-12-26).
-            if in_page && shown.zip(frame(e.0)).is_some_and(|(w, f)| super::scrolled_away(w, f)) {
+            let place = if in_page { frame(e.0) } else { None };
+            if shown.zip(place).is_some_and(|(w, f)| super::scrolled_away(w, f)) {
                 continue;
             }
             let in_page = in_page || role == "AXWebArea";
@@ -2013,7 +2014,7 @@ mod mac {
                 }
             }
             if (actionable(&role) || role == "AXStaticText")
-                && let Some(frame) = frame(e.0)
+                && let Some(frame) = place.or_else(|| frame(e.0))
             {
                 // An item shown only while option is held (Always Open With) follows the one it replaces, at its place.
                 let alternate = |last: &Element| role == "AXMenuItem" && last.role == role && super::same_frame(last.frame, frame);

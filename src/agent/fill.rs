@@ -22,10 +22,19 @@ pub fn spec() -> ToolSpec {
     }
 }
 
-/// Whether `e` still stands where the model saw it, by its name and place (what a box or an option holds may change).
+/// A control's name without what it holds: that may change while a form is filled.
+fn name(e: &Element) -> &str {
+    ax::state_of(&e.label).0
+}
+
+/// Whether `e` still stands where the model saw it.
 fn still_there(e: &Element, now: &[Element]) -> bool {
-    let name = |e: &Element| ax::state_of(&e.label).0.to_string();
     now.iter().any(|n| n.role == e.role && ax::same_frame(n.frame, e.frame) && name(n) == name(e))
+}
+
+/// Whether the keyboard is in the box `e`, which can have moved a little.
+fn has_keyboard(e: &Element) -> bool {
+    ax::focused().is_some_and(|(f, ..)| f.role == e.role && (ax::same_frame(f.frame, e.frame) || crate::place::same_box(e, &f) && name(&f) == name(e)))
 }
 
 /// The calls of each field, with the field. An error when one of them is no field: then nothing runs.
@@ -72,25 +81,30 @@ impl Agent {
         };
         let count = fields.len();
         let mut said = Vec::new();
+        // What ran before is said first, else the refusal: the stuck guard counts a call by how its result begins.
+        let ends = |said: Vec<String>, why: String, left: usize| {
+            let rest = if left > 0 { format!("\nThe {left} fields after it are not filled yet.") } else { String::new() };
+            said.into_iter().chain([why + &rest]).collect::<Vec<_>>().join("\n")
+        };
         for (n, (field, calls)) in fields.into_iter().enumerate() {
-            let name = field.describe();
+            let (name, left) = (field.describe(), count - n - 1);
             if self.shared.stop_requested() {
                 return ("stopped".into(), After::Interrupt);
             }
-            // Each call before this one read the screen again (`answered`).
-            if n > 0 && !self.seen.as_ref().is_some_and(|s| still_there(&field, &s.list)) {
-                said.push(format!("The page moved: {name} and what comes after it is not filled yet. Use the newest list for it."));
-                return (said.join("\n"), After::Continue);
+            // The list can be some seconds old at the first field; each call before a later one read the screen again.
+            let now = if n == 0 { self.read_list().0 } else { self.seen.as_ref().map(|s| s.list.clone()).unwrap_or_default() };
+            if !still_there(&field, &now) {
+                return (ends(said, format!("not filled: the page moved, {name} is not at its place any more. Use the newest list for it."), left), After::Continue);
             }
-            for c in calls {
+            for (i, c) in calls.into_iter().enumerate() {
+                // Without it cmd+a and the text go to the box that had the keyboard before, and take its text away.
+                if i > 0 && !has_keyboard(&field) {
+                    return (ends(said, format!("not filled: the click did not put the keyboard in {name}. Something can lie over it, or the page took the keyboard back."), left), After::Continue);
+                }
                 let (r, after) = self.act(&c, false);
                 let refused = crate::answer::refused(crate::answer::detail(&r)) || r.starts_with(crate::answer::NOT_RUN);
                 if refused || self.confirmed || after != After::Continue {
-                    said.push(format!("{name}: {r}"));
-                    if n + 1 < count {
-                        said.push(format!("The {} fields after it are not filled yet.", count - n - 1));
-                    }
-                    return (said.join("\n"), after);
+                    return (ends(said, format!("{r}\nThat was for {name}."), left), after);
                 }
             }
             said.push(format!("filled {name}"));
@@ -105,6 +119,19 @@ mod tests {
 
     fn el(role: &str, label: &str) -> Element {
         Element { role: role.into(), label: label.into(), frame: (10.0, 10.0, 20.0, 10.0) }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_keyboard_must_be_in_the_box_that_was_clicked() {
+        use ax::made_up::{Screen, show};
+        let at = |label: &str, y: f64| Element { frame: (10.0, y, 200.0, 20.0), ..el("AXTextField", label) };
+        let keys = |f: Option<Element>| {
+            show(Screen { app: "Safari", focus: f.map(|f| (f, None, false)), ..Screen::default() });
+            has_keyboard(&at("Width", 50.0))
+        };
+        assert!(keys(Some(at("Width: 24", 50.0))) && keys(Some(at("Width", 58.0))), "in it, also when it moved a little");
+        assert!(!keys(Some(at("Name: Tulip", 20.0))) && !keys(Some(at("Height", 58.0))) && !keys(None), "in another box, or in none");
     }
 
     fn plan(fields: Value) -> Result<Vec<Vec<String>>, String> {
