@@ -59,6 +59,8 @@ pub struct Known {
     in_task: bool,
     /// What it typed last, for a box that cannot be read.
     pub wrote: String,
+    /// The last piece it typed since the last Return: a terminal can show it late.
+    line: String,
     /// All that it typed in this task.
     mine: Vec<String>,
     /// The window with a page that could not be read and that the owner said yes to.
@@ -71,6 +73,7 @@ impl Known {
         (self.in_task, self.cleared) = (false, None);
         self.agreed.clear();
         self.wrote.clear();
+        self.line.clear();
         self.mine.clear();
     }
 
@@ -272,6 +275,9 @@ impl Controller {
         let mut to = ax::reached(at.map(|(x, y)| (x as f64, y as f64)));
         let k = &self.know;
         to.typed = k.typed.as_ref().is_some_and(|(t, window, app)| t.elapsed() < TYPED_POSTS_WITHIN && (k.in_task || *window == to.window && *app == to.app));
+        if to.command().is_some() {
+            to.wrote = k.line.clone();
+        }
         to.agreed = to.runs_only(&k.agreed);
         for own in &k.mine {
             to.picked = to.picked.replace(own, "");
@@ -290,12 +296,26 @@ impl Controller {
         if to.held.is_none() && to.typed {
             to.wrote = self.know.wrote.clone();
         }
+        to
+    }
+
+    /// [`Self::look`] with all that a yes is about: what stands beside the control, what the boxes of its window hold, and
+    /// the price. It is read for the question, after the yes and as the input goes out, and all three must be the same.
+    pub fn look_whole(&self, at: Option<(i32, i32)>) -> Target {
+        let mut to = self.look(at);
+        let all = crate::textmode::whole(ax::window_list().0);
+        // The list shows the end of a long text only.
+        let long = |e: &ax::Element| {
+            let (name, held) = e.label.split_once(": ")?;
+            held.starts_with('…').then(|| ax::held_in(e)).flatten().map(|h| format!("{name}: {h}"))
+        };
+        to.form = crate::textmode::filled(&all, to.page).into_iter().map(|e| long(e).unwrap_or_else(|| e.label.clone())).collect();
         // The list moved while the owner read the question, and their yes for the row of Mira Bakker went to the one of
         // Sam de Wit: the same name at the same place (2026-12-26). A key presses the button that has the keyboard.
         if !to.name.is_empty() && !guard::text_entry(&to.role) {
             let (x, y, w, h) = to.frame;
             let point = at.map_or((x + w / 2.0, y + h / 2.0), |(x, y)| (x.into(), y.into()));
-            to.beside = crate::textmode::which(&to.name, point, &crate::textmode::whole(ax::window_list().0));
+            to.beside = crate::textmode::which(&to.name, point, &all).or_else(|| guard::pays(&to.name).then(|| crate::textmode::price(point, &all)).flatten());
         }
         to
     }
@@ -312,8 +332,24 @@ impl Controller {
         match guard::last_look(input, &to, &b.never_apps, b.confirm_sends) {
             Verdict::Block(why) => bail!("{why}"),
             Verdict::Confirm(why) | Verdict::Review(why) => Ok((to, Some(why))),
-            Verdict::Allow => Ok((to, None)),
+            Verdict::Allow => {
+                let why = if b.confirm_sends { self.says_yes_to(input, at, &to) } else { None };
+                Ok((to, why))
+            }
         }
+    }
+
+    /// Why a “Yes” waits: the words above it say that it deletes, sends or pays.
+    fn says_yes_to(&self, input: Input, at: Option<(i32, i32)>, to: &Target) -> Option<String> {
+        let presses = matches!(input, Input::Press(_)) || matches!(input, Input::Key(k) if pressed(k).is_some_and(|(_, k)| matches!(k, Key::Return | Key::Space)));
+        if !presses || guard::text_entry(&to.role) || !guard::says_yes(&to.name) {
+            return None;
+        }
+        let (x, y, w, h) = to.frame;
+        let point = at.map_or((x + w / 2.0, y + h / 2.0), |(x, y)| (x.into(), y.into()));
+        let all = ax::window_list().0;
+        let risky = crate::textmode::above(point, &all).into_iter().find(|t| guard::risky_words(t))?;
+        Some(format!("Click “{}” under “{}”", to.name.trim(), crate::tools::ellipsize(risky, 120)))
     }
 
     /// The one last gate. Every input passes it just before it goes out, whoever asks for it and by whatever way: it goes,
@@ -326,10 +362,15 @@ impl Controller {
         let pass = self.know.pass.take_if(|_| !matches!(input, Input::Over));
         let asks = !self.know.own && (why.is_some() || pass.is_some());
         if asks {
-            let to = self.look(at);
+            let to = self.look_whole(at);
             if pass.as_ref() != Some(&to) {
                 return Err(Ask { what: to.question(input), why: why.unwrap_or_default(), at, to }.into());
             }
+        }
+        match input {
+            Input::Text(t) => self.know.line = t.to_string(),
+            Input::Key(k) if pressed(k).is_some_and(|(_, k)| k == Key::Return) => self.know.line.clear(),
+            _ => {}
         }
         if types(input) && !to.searches() {
             (self.know.typed, self.know.in_task) = (Some((Instant::now(), to.window, to.app)), true);
@@ -603,6 +644,12 @@ impl Controller {
 
     pub fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
         let to = self.clamp(to.0, to.1);
+        self.free_at(from.0, from.1)?;
+        // A file that is dropped on a chat or a page is shared. In the Dock the gate asks for the Trash by its name.
+        let over = (self.app_at)(to.0, to.1);
+        if over.as_deref() != Some("com.apple.dock") && (self.app_at)(from.0, from.1) != over {
+            self.know.flag.get_or_insert_with(|| "Drop it in another app, which can share it".into());
+        }
         // The owner is asked before the drag: with the button down they could not answer.
         let asked = self.gate(Input::Drop, Some(to))?;
         let agreed = self.look(Some(to));
@@ -621,7 +668,7 @@ impl Controller {
             if now.still(&agreed) || self.know.own || !asked && why.is_none() {
                 return Ok(());
             }
-            let to = self.look(Some(end));
+            let to = self.look_whole(Some(end));
             Err(Ask { what: to.question(Input::Drop), why: why.unwrap_or_default(), at: Some(end), to }.into())
         });
         let _busy = BusyGuard::new(&self.shared);
@@ -1105,9 +1152,20 @@ pub(crate) mod tests {
         assert!(sent(&c).is_empty());
         // A tile comes up at the end of a drag: both ends and the start were free before.
         LOOKS.set(0);
-        let mut c = fake(|_, _| at(3).then(|| DOCKLANE.into()), Vec::new);
+        let mut c = fake(|_, _| at(6).then(|| DOCKLANE.into()), Vec::new);
         assert!(c.drag((400, 300), (600, 300)).is_err());
         assert_eq!(sent(&c), ["Press (400, 300)", "Release (400, 300)"]);
+    }
+
+    #[test]
+    fn a_drop_in_another_app_waits_and_one_in_the_same_app_does_not() {
+        let apps = |x: i32, _: i32| Some(if x < 500 { "com.apple.finder" } else { "com.tinyspeck.slackmacgap" }.to_string());
+        let mut c = fake(apps, Vec::new);
+        let no = c.drag((400, 300), (600, 300)).unwrap_err();
+        assert!(no.is::<Ask>() && no.to_string().contains("another app") && sent(&c).is_empty(), "{no}");
+        let mut c = fake(apps, Vec::new);
+        c.drag((400, 300), (450, 300)).unwrap();
+        assert!(!sent(&c).is_empty());
     }
 
     #[cfg(target_os = "macos")]
@@ -1121,7 +1179,7 @@ pub(crate) mod tests {
         // The Dock moves while the pointer is on its way.
         let look = |_: i32, _: i32| {
             LOOKS.set(LOOKS.get() + 1);
-            if LOOKS.get() == 4 {
+            if LOOKS.get() == 7 {
                 show(on("Trash"));
             }
             None

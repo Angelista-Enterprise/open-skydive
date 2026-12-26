@@ -691,6 +691,9 @@ impl Agent {
     /// What `cmd` changes before it runs.
     fn begin(&mut self, cmd: &AgentCmd) {
         self.for_app = matches!(cmd, AgentCmd::FromApp(..));
+        if matches!(cmd, AgentCmd::Message(_) | AgentCmd::Chat(_)) {
+            self.shared.owners.store(true, Ordering::SeqCst);
+        }
         let same = self.kept.before(cmd, self.asked);
         if let Some(c) = self.ctl.as_mut().filter(|_| !same) {
             c.know.new_task();
@@ -1226,6 +1229,8 @@ impl Agent {
                 self.been.clear();
                 self.kept.refused.clear();
                 self.kept.no_again = false;
+                // A page can make the model cry wolf twice: that is over with the task.
+                self.unfounded = 0;
                 if !cfg.privacy.private_mode && !guiding(cfg) {
                     let told = self.kept.dock.tell(&said.join("\n"), &mut parts);
                     self.kept.windows.extend(told);
@@ -1819,6 +1824,18 @@ fn pick_browser(app: Option<&str>, front: Option<&str>, last: Option<&str>, said
             .any(|w| said.contains(&w.to_lowercase()))
     });
     named.or(front).or(app).or(last).map(String::from)
+}
+
+/// What stands in the boxes of a form, for the question about its button: “Send” alone does not say that the address is
+/// wrong. One box alone is no form: what it holds stands in the question already.
+fn form(boxes: &[String]) -> String {
+    const MOST: usize = 12;
+    if boxes.len() < 2 {
+        return String::new();
+    }
+    let shown: Vec<String> = boxes.iter().take(MOST).map(|b| format!("“{}”", guard::shown(b))).collect();
+    let more = boxes.len().saturating_sub(MOST);
+    format!(", with {}{}", shown.join(", "), if more > 0 { format!(" and {more} more boxes that are not shown") } else { String::new() })
 }
 
 /// Whether the model's words of a turn go in the transcript: its answers do. Beside its calls (`answer` false) they say what
@@ -2439,10 +2456,10 @@ impl Agent {
             self.kept.moved += 1;
             return Err(NotDone(LIST_MOVED.into()).into());
         }
-        let which = which.map(|w| format!(" at \u{201c}{w}\u{201d}")).unwrap_or_default();
+        let which = which.map(|w| format!(" at “{}”", guard::shown(&w))).unwrap_or_default();
         let key = format!("{:?} {} {}{which}", ask.to.window, ask.to.app, if ask.to.name.is_empty() { &ask.what } else { &ask.to.name });
         ask.what.push_str(&which);
-        let form = if ask.to.page { self.form() } else { String::new() };
+        let form = if self.unseen().is_none() { form(&ask.to.form) } else { String::new() };
         ask.what.push_str(&form);
         // Return sends the same text that the Send button does.
         let text = ask.to.held.as_ref().filter(|t| !t.trim().is_empty()).map(|t| format!("{:?} sends {t}", ask.to.window));
@@ -2460,7 +2477,7 @@ impl Agent {
         }
         // It read aKade 105 as right and sent it (Kapitsa 4-bit, 2026-12-25). Once in a task, before the owner is asked.
         let typed = self.ctl.as_ref().is_some_and(|c| c.know.typed());
-        if !form.is_empty() && !typed && !std::mem::replace(&mut self.kept.form_told, true) {
+        if ask.to.page && !form.is_empty() && !typed && !std::mem::replace(&mut self.kept.form_told, true) {
             return Err(NotDone(format!("not done yet: you typed nothing in this form{form}. Compare each box with the task, letter for letter. Correct what differs. If all is right, do this step again.")).into());
         }
         // It clicked “Send” before its text was in the box, and the owner was asked about nothing (Kapitsa 4-bit, 2026-12-25).
@@ -2522,7 +2539,7 @@ impl Agent {
             // Our own window, where the owner may have clicked the yes, goes behind again. Before a click too: with the
             // keyboard in it, the text that the click sends reads as gone (seen in Slack, 2026-12-25).
             let _ = a.focus_for_keys();
-            a.ctl.as_ref().map(|c| c.look(at))
+            a.ctl.as_ref().map(|c| c.look_whole(at))
         };
         let said = ask_about(self, see, |a| a.review(desc, reason, waits));
         if matches!(&said, ReviewOutcome::NoOwner(m) if m == MOVED) {
@@ -2614,8 +2631,8 @@ impl Agent {
             Action::Key { .. } | Action::Type { .. } | Action::OpenApp { .. } | Action::OpenUrl { .. } | Action::Scroll { .. } => true,
             _ => false,
         };
-        // A move can be undone, and the last gate asks for the Trash and AirDrop by their names.
-        let moves = matches!(planned.action, Action::Drag { .. }) && !self.listed.is_empty();
+        // A move in Finder can be undone, and the last gate asks for the Trash and AirDrop by their names.
+        let moves = matches!(planned.action, Action::Drag { .. }) && !self.listed.is_empty() && matches!(crate::apps::front_bundle().as_deref(), Some("com.apple.finder" | "com.apple.dock"));
         if !self.unsure && (moves || judged && self.unfounded >= CRIES_WOLF) {
             planned.sensitive = false;
         }
@@ -2635,7 +2652,12 @@ impl Agent {
             self.kept.guesses += 1;
             return (NO_CODE.into(), After::Continue);
         }
+        let carries = match &planned.action {
+            Action::OpenUrl { url, .. } if !self.repeats.said.is_empty() => guard::carries(url, &self.repeats.said),
+            _ => None,
+        };
         let verdict = match self.refused(&planned.action).map_or_else(|| guard::check(&planned), Verdict::Block) {
+            Verdict::Allow if carries.is_some() => Verdict::Confirm(carries.unwrap_or_default()),
             Verdict::Allow => secret.clone().map_or(Verdict::Allow, Verdict::Review),
             v => v,
         };
@@ -2662,6 +2684,9 @@ impl Agent {
                     let what = secret.unwrap_or_else(|| if placing { desc.clone() } else { whole() });
                     self.review_here(&what, &reason, waits, None)
                 }
+                // All of what the yes is for.
+                (Action::OpenUrl { url, .. }, _) => self.review(&format!("Open {}", guard::shown(url)), &reason, waits),
+                (Action::BlenderScript { code, .. }, _) => self.review(&format!("Run this script in Blender: {}", guard::shown(code)), &reason, waits),
                 _ => self.review(&desc, &reason, waits),
             };
             match said {
@@ -2772,20 +2797,6 @@ impl Agent {
     fn in_a_box(&self) -> bool {
         let to = ax::reached(None);
         ax::takes_text(&to.role) && !to.searches()
-    }
-
-    /// What stands in the boxes of the page's form, for the question about its button: “Send” alone does not say that the
-    /// address is wrong.
-    fn form(&self) -> String {
-        let (listed, _) = self.read_list();
-        let boxes: Vec<String> = listed
-            .iter()
-            .filter(|e| ax::takes_text(&e.role) && e.label.contains(": "))
-            .filter(|e| !guard::Target { role: e.role.clone(), name: e.label.split(": ").next().unwrap_or_default().into(), page: true, ..Default::default() }.searches())
-            .take(8)
-            .map(|e| format!("\u{201c}{}\u{201d}", guard::shown(&e.label)))
-            .collect();
-        if boxes.len() < 2 { String::new() } else { format!(", with {}", boxes.join(", ")) }
     }
 
     /// Puts the task's exact text in the focused box and reads it back: only this makes `placed` true.
@@ -2957,7 +2968,7 @@ impl Agent {
                     },
                 };
                 self.refused_click = None;
-                self.ctl_mut()?.know.said = target.as_deref().map(|t| ax::state_of(t.trim()).0.to_string()).unwrap_or_default();
+                self.ctl_mut()?.know.said = target.as_deref().map(|t| ax::own_name("", t.trim()).to_string()).unwrap_or_default();
                 let mut by_press = None;
                 if board.is_none() && hold.is_none() && *clicks == 1 && button_from(button) == enigo::Button::Left {
                     let known = match &check {
@@ -3597,7 +3608,7 @@ impl Agent {
         // macOS writes the words of its window in its own log: of a private place it gets none.
         let private = self.shared.private.load(Ordering::SeqCst);
         let finger_for = if private { "the step on the card, which is private: first read it there" } else { &review.description };
-        let mut unopened = waits && !private && crate::touch::fits(finger_for);
+        let mut unopened = waits && !private && self.shared.owners.load(Ordering::SeqCst) && crate::touch::fits(finger_for);
         loop {
             if self.shared.stop_requested() {
                 return ReviewOutcome::Stopped;

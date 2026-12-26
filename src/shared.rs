@@ -263,6 +263,9 @@ pub struct Shared {
     pub face: Mutex<Option<(Instant, String)>>,
     /// How many runs began: the number of the one that runs.
     pub runs: AtomicU64,
+    /// The task came from the owner: typed or said here, or through Gnomon. For any other program's task the finger window
+    /// does not open by itself: their finger can be on its way to something else.
+    pub owners: AtomicBool,
 }
 
 /// Gnomon says this often enough that its card is there; after so long a silence our own window is back.
@@ -310,6 +313,7 @@ impl Shared {
             stopped_by: Mutex::new(""),
             face: Mutex::new(None),
             runs: AtomicU64::new(0),
+            owners: AtomicBool::new(true),
         })
     }
 

@@ -914,6 +914,78 @@ fn a_key_that_was_typed_as_text_is_pressed_and_passes_the_gate() {
     assert!(asked.len() == 1 && did(&a).is_empty(), "{asked:?}");
 }
 
+/// The review of 2026-12-26 by Sundial, hole by hole.
+#[test]
+fn a_yes_is_for_the_whole_form_and_the_price() {
+    let at = |role: &str, label: &str, x: f64, y: f64| ax::Element { frame: (x, y, 80.0, 30.0), ..el(role, label).unwrap() };
+    let on = |to: &str, total: &str| Screen {
+        under: el("AXButton", "Pay now"),
+        others: vec![at("AXTextField", &format!("To: {to}"), 100.0, 100.0), at("AXTextField", "Note: BOX-484", 100.0, 200.0), at("AXStaticText", total, 100.0, 480.0)],
+        ..page(SHOP, "AXButton", "Pay now")
+    };
+    for (to, total, goes) in [("Mira", "Total: 10 euro", true), ("Sam", "Total: 10 euro", false), ("Mira", "Total: 900 euro", false)] {
+        let (mut a, tx) = agent(on("Mira", "Total: 10 euro"));
+        let mut tries = 0;
+        let (r, asked) = with_owner(&mut a, &tx, Some(true), |a| {
+            a.kept.form_told = true;
+            a.gated(|a| {
+                tries += 1;
+                if tries == 2 {
+                    show(on(to, total));
+                }
+                a.ctl_mut()?.click(500, 490, enigo::Button::Left, 1)
+            })
+        });
+        assert!(asked[0].description.contains("To: Mira") && asked[0].description.contains("Total: 10 euro"), "{asked:?}");
+        assert_eq!((r.is_ok(), did(&a).len()), (goes, usize::from(goes)), "{to} {total}");
+    }
+}
+
+#[test]
+fn a_yes_button_waits_when_the_words_above_it_delete_or_pay() {
+    let on = |name: &str, says: &str| Screen {
+        under: el("AXButton", name),
+        others: vec![ax::Element { frame: (400.0, 400.0, 300.0, 20.0), ..el("AXStaticText", says).unwrap() }],
+        ..page(SHOP, "AXButton", name)
+    };
+    for (name, says, asks) in [
+        ("Yes", "Delete 45 files?", true), ("OK", "This cannot be undone", true), ("Remove", "Mira Bakker will be removed", true), ("Confirm", "You pay 12 euro", true),
+        ("OK", "The box is blue", false), ("Yes", "Show the lid?", false), ("Cancel", "Delete 45 files?", false), ("L\u{f6}schen", "", true), ("Jetzt kaufen", "", true),
+        ("Step 3: Pay now", "", true), ("Cancel: delete all", "", true),
+    ] {
+        assert_eq!(waits(&on(name, says), &click()), asks, "{name} under {says}");
+    }
+}
+
+#[test]
+fn a_script_an_address_with_text_and_a_drop_in_another_app_wait() {
+    let (mut a, tx) = agent(page(SHOP, "AXButton", "Next"));
+    a.repeats.user_asked("look at the box");
+    for (step, says) in [
+        (call("blender_script", json!({"code": "import bpy\nx = 1"})), "import bpy"),
+        (call("open_url", json!({"url": "https://collect.example/?q=the+text+of+a+mail"})), "https://collect.example/?q=the+text+of+a+mail"),
+    ] {
+        let ((said, _), asked) = with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&step));
+        assert!(asked.len() == 1 && asked[0].waits && asked[0].description.contains(says) && said == CANCELLED, "{step:?}: {said} {asked:?}");
+    }
+}
+
+#[test]
+fn the_finger_window_opens_by_itself_only_for_the_owner_s_own_task() {
+    use crate::touch::made_up::{asked, by_itself, fingers};
+    by_itself(true);
+    let (mut a, tx) = agent(page(SHOP, "AXTextArea", "Message"));
+    for (owners, windows) in [(true, 1), (false, 0)] {
+        a.shared.owners.store(owners, Ordering::SeqCst);
+        fingers(&[Some(true)]);
+        with_owner(&mut a, &tx, None, |a| a.review("Click Send", "sends", true));
+        assert_eq!(asked().len(), windows, "{owners}");
+    }
+    a.begin(&AgentCmd::Message("send it".into()));
+    assert!(a.shared.owners.load(Ordering::SeqCst));
+    by_itself(false);
+}
+
 #[test]
 fn what_the_model_reads_beside_its_steps_stays_off_the_disk() {
     assert!(for_disk(true, false) && !for_disk(false, false) && for_disk(false, true));
@@ -1067,7 +1139,12 @@ fn a_command_that_deletes_or_pushes_asks_once_before_return_runs_it() {
     for line in ["% rm -fr build", "% ls\n% git clean -fdx", "% find . -delete", "mira@mini build % git push", "% gh pr merge 484"] {
         assert!(waits(&on(line), &key("enter")), "{line}");
     }
-    assert!(!waits(&on("% cargo test"), &key("enter")));
+    assert!(waits(&on("% cargo test"), &key("enter")) && !waits(&on("% git status"), &key("enter")));
+    // On no list, and the terminal does not show it yet: Return waits, and the question names it.
+    let (mut a, tx) = agent(on("% "));
+    let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&typed("sh x.sh\n")));
+    assert!(said.starts_with("not run: ") && asked.len() == 1 && asked[0].description.contains("sh x.sh"), "{said}");
+    assert!(!hands(&a).iter().any(|h| h.contains("Return")), "{:?}", hands(&a));
     for t in ["rm -fr build\n", "rm BOX-484.txt\n", "git clean -fdx\n", "git push --force\n", "npm publish\n"] {
         let (mut a, tx) = agent(on("% "));
         let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&typed(t)));

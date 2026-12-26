@@ -88,7 +88,8 @@ pub fn check_script(code: &str) -> Result<(), String> {
     if code.len() > MAX_SCRIPT {
         return Err(format!("the script is {} characters; keep it under {MAX_SCRIPT}", code.len()));
     }
-    for line in code.lines() {
+    // `x = 1; import os` and `if x: import os` are imports too. The owner reads the script before it runs all the same.
+    for line in code.split(['\n', '\r', ';', ':']) {
         let l = line.trim();
         let imported: Vec<&str> = if let Some(rest) = l.strip_prefix("import ") {
             rest.split(',').filter_map(|m| m.split_whitespace().next()).collect()
@@ -420,6 +421,8 @@ mod tests {
         for bad in [
             "import os\nos.system('rm -rf ~')",
             "import subprocess",
+            "x = 1; import os; os.system('id')",
+            "if True: import os",
             "import bpy, socket",
             "from urllib import request",
             "__import__('os')",

@@ -163,14 +163,24 @@ pub fn state_of(label: &str) -> (&str, String) {
     (name, st)
 }
 
+/// A control's whole name for the guard. Only what is surely a state goes off its end: “Step 3: Pay now” is no “Step 3”.
+pub fn own_name<'a>(role: &str, label: &'a str) -> &'a str {
+    if role == "AXPopUpButton" {
+        return state_of(label).0;
+    }
+    let label = label.strip_suffix(DISABLED).unwrap_or(label);
+    let state = |s: &str| s.split(", ").all(|w| matches!(w, "on" | "off" | "mixed" | "selected" | "expanded" | "collapsed"));
+    label.rsplit_once(": ").filter(|(_, s)| state(s)).map_or(label, |(name, _)| name)
+}
+
 /// A focused control's name for the send guards (`guard::Target`, `return_sends`): its name without its state, and
 /// never what a text box holds. A box with no name is listed by what it holds (`mac::name`): its name is empty, so a
 /// reminder that reads "Send the invoice" is not a message box. `held` is the box's value.
 pub fn field_name<'a>(e: &'a Element, held: Option<&str>) -> &'a str {
-    let name = state_of(&e.label).0;
     if !takes_text(&e.role) {
-        return name;
+        return own_name(&e.role, &e.label);
     }
+    let name = state_of(&e.label).0;
     let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace() && !matches!(c, '\u{23ce}' | '\u{2026}')).collect::<String>();
     let held = held.map(squash).unwrap_or_default();
     // All it holds, or its end after a cut (`…` first).
@@ -1296,12 +1306,14 @@ mod mac {
         } else {
             "AXValue"
         };
+        // What a button does can stand at the end of a long name, and the guard reads all of it.
+        let most = if super::pressable(role) { 300 } else { 80 };
         // A text is what it says: Calculator's display is described as "Edit field", so the sum never showed in the
         // list and a 35B said 84 over a 7 (bench 2026-12-19).
         let order = if role == "AXStaticText" { [value, "AXTitle", "AXDescription", "AXHelp"] } else { ["AXTitle", "AXDescription", value, "AXHelp"] };
         for n in order {
             if let Some(s) = attr_string(e, n) {
-                return crate::tools::ellipsize(&s, 80);
+                return crate::tools::ellipsize(&s, most);
             }
         }
         // A text box with no name is still a place to type (TextEdit's page, 2026-12-19: the model could not find
@@ -1321,7 +1333,7 @@ mod mac {
             for k in children(e).iter().take(4) {
                 for a in ["AXValue", "AXTitle", "AXDescription"] {
                     if let Some(s) = attr_string(k.0, a) {
-                        return crate::tools::ellipsize(&s, 80);
+                        return crate::tools::ellipsize(&s, most);
                     }
                 }
             }

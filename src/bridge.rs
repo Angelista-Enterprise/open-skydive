@@ -67,17 +67,21 @@ pub fn start(shared: Arc<Shared>, agent: Sender<AgentCmd>) {
 /// Who gives the owner's answer: Gnomon. In a test build a script too (`scripts/screen-round.mjs`), and its yes only on a
 /// page of this Mac.
 #[cfg(unix)]
-fn may_answer(conn: &std::os::unix::net::UnixStream, yes: bool) -> bool {
-    crate::signer::answers(conn, yes) || cfg!(feature = "bench") && (!yes || crate::ax::reached(None).site.as_deref() == Some("127.0.0.1"))
+fn may_answer(who: &crate::signer::Token, yes: bool) -> bool {
+    crate::signer::answers(who, yes) || cfg!(feature = "bench") && (!yes || crate::ax::reached(None).site.as_deref() == Some("127.0.0.1"))
 }
 
 /// Answers one program until it goes. `may` says whether it may give the owner's yes (true) or no (false).
 #[cfg(unix)]
-fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<AgentCmd>, may: fn(&std::os::unix::net::UnixStream, bool) -> bool) {
+fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<AgentCmd>, may: fn(&crate::signer::Token, bool) -> bool) {
     let Ok(mut out) = conn.try_clone() else { return };
-    // The word that `hello` gave on this connection, and who got it. A program can send its line and then turn into the
-    // real Gnomon (exec) before the signature is read, so after that check it must still be the one that got the word.
-    let mut hello: Option<(String, Option<[u32; 8]>)> = None;
+    // Who opened the connection, read once: every check is about that one, and each line counts only while it is still the
+    // one that used the connection last. A program can send its line and then turn into the real Gnomon (exec), or take
+    // turns with it.
+    let who = crate::signer::token(&out);
+    let may = |yes| who.is_some_and(|w| may(&w, yes));
+    // The word that `hello` gave on this connection.
+    let mut hello: Option<String> = None;
     let mut lines = BufReader::new(conn);
     let mut line = String::new();
     let mut face = false;
@@ -85,35 +89,38 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
         let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
         line.clear();
         // A no needs no hello: it only stops something.
-        let greeted = |on: &_| hello.as_ref().is_some_and(|(word, who)| req["word"] == **word && who.is_some() && crate::signer::token(on) == *who);
-        let same = |on: &_| req["allow"] == false || greeted(on);
+        let still = || who.is_some() && crate::signer::token(&out) == who;
+        let greeted = still() && hello.as_deref().is_some_and(|word| req["word"] == *word);
         let answer = if req["op"] == "hello" {
-            let who = crate::signer::token(&out);
             match word() {
-                Ok(w) if last(&mut lines) => {
-                    hello = Some((w.clone(), who));
+                Ok(w) if still() && last(&mut lines) && still() => {
+                    hello = Some(w.clone());
                     json!({"ok": true, "v": 1, "word": w})
                 }
                 Ok(_) => json!({"error": "wait for the answer to hello"}),
                 Err(e) => json!({"error": format!("no word: {e}")}),
             }
-        } else if req["op"] == "review" && !(may(&out, req["allow"] != false) && same(&out) && last(&mut lines)) {
+        } else if req["op"] == "review" && !(may(req["allow"] != false) && (req["allow"] == false || greeted) && last(&mut lines) && still()) {
             log::warn!("bridge: an answer to a question came from a program that is not Gnomon");
-            no(&out)
+            json!({"error": NOT_GNOMON})
         } else if req["op"] == "face" {
             // Gnomon's service sends it: a face says no yes, it only takes our own card off the screen.
-            // Each second: the signature is read once, after that it is the same program (`greeted`).
-            if (face || may(&out, false)) && greeted(&out) && last(&mut lines) {
+            // Each second: the signature is read once.
+            if (face || may(false)) && greeted && last(&mut lines) && still() {
                 face = true;
                 *shared.face.lock() = Some((std::time::Instant::now(), req["review"].as_str().unwrap_or_default().into()));
                 json!({"ok": true})
             } else {
-                no(&out)
+                json!({"error": NOT_GNOMON})
             }
         } else if req["op"] == "resume" {
-            if may(&out, true) && greeted(&out) && last(&mut lines) { resume(shared, agent, &req) } else { no(&out) }
+            if may(true) && greeted && last(&mut lines) && still() { resume(shared, agent, &req) } else { json!({"error": NOT_GNOMON}) }
         } else {
-            handle(shared, agent, &req)
+            let answer = handle(shared, agent, &req);
+            if req["op"] == "run_task" && answer["ok"] == true {
+                shared.owners.store(may(false) && still(), std::sync::atomic::Ordering::SeqCst);
+            }
+            answer
         };
         if writeln!(out, "{answer}").is_err() {
             break;
@@ -123,11 +130,6 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
         *shared.face.lock() = None;
         shared.repaint();
     }
-}
-
-#[cfg(unix)]
-fn no(_: &std::os::unix::net::UnixStream) -> Value {
-    json!({"error": NOT_GNOMON})
 }
 
 /// The owner lets the hands go on: only the task that they saw paused.
@@ -511,7 +513,7 @@ pub fn serve_stdio() -> anyhow::Result<()> {
 
 /// Says whether the program at the other end is the one that is meant.
 #[cfg(unix)]
-pub type Known = fn(&std::os::unix::net::UnixStream) -> bool;
+pub type Known = fn(&crate::signer::Token) -> bool;
 #[cfg(not(unix))]
 pub type Known = fn(&()) -> bool;
 #[cfg(unix)]
@@ -526,10 +528,10 @@ pub const DOCKLANE: Known = |_| false;
 pub fn ask_socket(path: &std::path::Path, req: &Value, ready: Option<(std::time::Duration, Known)>, wait: std::time::Duration) -> anyhow::Result<Value> {
     let mut s = std::os::unix::net::UnixStream::connect(path)?;
     if let Some((ready, known)) = ready {
-        let who = crate::signer::token(&s);
-        anyhow::ensure!(known(&s), "another program listens there");
+        let who = crate::signer::token(&s).filter(known);
+        anyhow::ensure!(who.is_some(), "another program listens there");
         let said = read_answer(&mut s, ready);
-        anyhow::ensure!(known(&s) && crate::signer::token(&s) == who, "another program listens there now");
+        anyhow::ensure!(crate::signer::token(&s) == who && who.as_ref().is_some_and(known), "another program listens there now");
         match said {
             // It let us in, or it is an older one that waits for us.
             Ok(said) if said["event"] == "ready" => {}
@@ -830,7 +832,7 @@ mod tests {
 
     /// The answer to a yes on a new connection, with `hello` first or not, and with `behind` right after its line.
     #[cfg(unix)]
-    fn yes_line(shared: &Shared, tx: &Sender<AgentCmd>, may: fn(&std::os::unix::net::UnixStream, bool) -> bool, hello: bool, behind: &str) -> Value {
+    fn yes_line(shared: &Shared, tx: &Sender<AgentCmd>, may: fn(&crate::signer::Token, bool) -> bool, hello: bool, behind: &str) -> Value {
         let (mut here, there) = std::os::unix::net::UnixStream::pair().unwrap();
         std::thread::scope(|s| {
             s.spawn(|| serve(there, shared, tx, may));
@@ -937,7 +939,7 @@ mod tests {
         let shared = asking();
         let (tx, rx) = crossbeam_channel::unbounded();
         // What each line gets, from a program that is Gnomon or not. The real check, on this test, says that it is not.
-        let says = |may: fn(&UnixStream, bool) -> bool, allow: bool| {
+        let says = |may: fn(&crate::signer::Token, bool) -> bool, allow: bool| {
             let (mut here, there) = UnixStream::pair().unwrap();
             let review = json!({"op": "review", "what": "Click Send", "allow": allow});
             writeln!(here, "{review}").unwrap();

@@ -1,27 +1,34 @@
 //! Who is at the other end of the bridge. Any program of this user can reach the socket, so the owner's answer to a
 //! question counts only from Gnomon, signed by who signed this app. A yes counts only from Gnomon's own app, and only
 //! when macOS lets no other program put code in it (the hardened runtime). Its service may pass on a no from the phone.
+//! Each check is about a [`Token`] that was read once: two programs that share a connection can take turns on it, and a
+//! token that is read again in the middle of a check can be the other one's.
+
+/// A program as the kernel knows it (its audit token).
+#[cfg(unix)]
+pub type Token = [u32; 8];
 
 #[cfg(target_os = "macos")]
 pub use mac::{answers, docklane, token};
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn answers(_: &std::os::unix::net::UnixStream, _yes: bool) -> bool {
+pub fn answers(_: &Token, _yes: bool) -> bool {
     false
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn docklane(_: &std::os::unix::net::UnixStream) -> bool {
+pub fn docklane(_: &Token) -> bool {
     false
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn token(_: &std::os::unix::net::UnixStream) -> Option<[u32; 8]> {
+pub fn token(_: &std::os::unix::net::UnixStream) -> Option<Token> {
     None
 }
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use super::Token;
     use objc2::rc::Retained;
     use objc2_foundation::{NSData, NSDictionary, NSObject, NSString};
     use std::ffi::c_void;
@@ -50,17 +57,17 @@ mod mac {
         fn csops_audittoken(pid: i32, op: u32, out: *mut c_void, size: usize, token: *const [u32; 8]) -> i32;
     }
 
-    /// Whether the program at the other end may give the owner's yes, or their no.
-    pub fn answers(conn: &UnixStream, yes: bool) -> bool {
+    /// Whether that program may give the owner's yes, or their no.
+    pub fn answers(who: &Token, yes: bool) -> bool {
         let Some(own) = own_rule() else { return false };
-        let is = |id| rule_for(&own, id).is_some_and(|rule| fits(conn, &rule));
-        if yes { is(GNOMON) && state(conn).is_some_and(closed) } else { is(GNOMON) || is(SERVICE) }
+        let is = |id| rule_for(&own, id).is_some_and(|rule| fits(who, &rule));
+        if yes { is(GNOMON) && state(who).is_some_and(closed) } else { is(GNOMON) || is(SERVICE) }
     }
 
-    /// Whether the real Docklane is at the other end: what it says of the open windows goes to the model.
-    pub fn docklane(conn: &UnixStream) -> bool {
+    /// Whether that is the real Docklane: what it says of the open windows goes to the model.
+    pub fn docklane(who: &Token) -> bool {
         let rule = own_rule().and_then(|own| rule_for(&own, DOCKLANE));
-        rule.is_some_and(|rule| fits(conn, &rule)) && state(conn).is_some_and(closed)
+        rule.is_some_and(|rule| fits(who, &rule)) && state(who).is_some_and(closed)
     }
 
     /// Whether a program with these code signing flags runs with the hardened runtime, with no debugger in it now or allowed.
@@ -72,13 +79,13 @@ mod mac {
         flags & (VALID | RUNTIME | DEBUG_ALLOWED | DEBUGGED) == VALID | RUNTIME
     }
 
-    /// The code signing flags that the kernel keeps of the program at the other end.
-    fn state(conn: &UnixStream) -> Option<u32> {
+    /// The code signing flags that the kernel keeps of that program.
+    fn state(token: &Token) -> Option<u32> {
         const STATUS: u32 = 0;
-        let (token, mut flags) = (token(conn)?, 0u32);
+        let mut flags = 0u32;
         // The sixth number of an audit token is the pid; the call also looks at its last one, so a new program with
         // that pid does not count.
-        let r = unsafe { csops_audittoken(token[5] as i32, STATUS, (&raw mut flags).cast(), 4, &token) };
+        let r = unsafe { csops_audittoken(token[5] as i32, STATUS, (&raw mut flags).cast(), 4, token) };
         (r == 0).then_some(flags)
     }
 
@@ -109,7 +116,7 @@ mod mac {
 
     /// The audit token of the program at the other end, and not its pid: a pid can be another program's by now. It is
     /// another one too when the program turns into another (exec).
-    pub fn token(conn: &UnixStream) -> Option<[u32; 8]> {
+    pub fn token(conn: &UnixStream) -> Option<Token> {
         const SOL_LOCAL: i32 = 0;
         const LOCAL_PEERTOKEN: i32 = 6;
         let (mut token, mut len) = ([0u32; 8], 32);
@@ -117,8 +124,8 @@ mod mac {
         (got == 0 && len == 32).then_some(token)
     }
 
-    fn peer(conn: &UnixStream) -> Option<Retained<NSObject>> {
-        let token: Vec<u8> = token(conn)?.iter().flat_map(|n| n.to_ne_bytes()).collect();
+    fn peer(token: &Token) -> Option<Retained<NSObject>> {
+        let token: Vec<u8> = token.iter().flat_map(|n| n.to_ne_bytes()).collect();
         unsafe {
             let who = NSDictionary::from_slices(&[kSecGuestAttributeAudit], &[&*NSData::with_bytes(&token)]);
             made(|out| SecCodeCopyGuestWithAttributes(null(), at(&*who), 0, out))
@@ -126,10 +133,10 @@ mod mac {
     }
 
     /// Whether that program runs unchanged and is signed as `rule` says.
-    fn fits(conn: &UnixStream, rule: &str) -> bool {
+    fn fits(who: &Token, rule: &str) -> bool {
         let text = NSString::from_str(rule);
         let rule = made::<NSObject>(|out| unsafe { SecRequirementCreateWithString(at(&*text), 0, out) });
-        peer(conn).zip(rule).is_some_and(|(code, rule)| unsafe { SecCodeCheckValidity(at(&*code), 0, at(&*rule)) == 0 })
+        peer(who).zip(rule).is_some_and(|(code, rule)| unsafe { SecCodeCheckValidity(at(&*code), 0, at(&*rule)) == 0 })
     }
 
     #[cfg(test)]
@@ -142,7 +149,8 @@ mod mac {
             let _ = std::fs::remove_file(&path);
             let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
             let mut nc = std::process::Command::new("/usr/bin/nc").arg("-U").arg(&path).stdin(std::process::Stdio::piped()).spawn().unwrap();
-            let (conn, _) = listener.accept().unwrap();
+            let (open, _) = listener.accept().unwrap();
+            let conn = token(&open).unwrap();
             assert!(fits(&conn, "identifier \"com.apple.nc\" and anchor apple"));
             // Another id, the right id with another signer, and no rule at all.
             let other_signer = "identifier \"com.apple.nc\" and certificate leaf[subject.CN] = \"Mira Bakker\"";
@@ -164,7 +172,7 @@ mod mac {
                 assert!(!closed(open), "{open:#x}");
             }
             let (here, _there) = UnixStream::pair().unwrap();
-            assert!(state(&here).is_some_and(|f| !closed(f)), "a test has no hardened runtime");
+            assert!(state(&token(&here).unwrap()).is_some_and(|f| !closed(f)), "a test has no hardened runtime");
         }
 
         /// After `scripts/bundle-macos.sh`: the signed app itself is the program at the other end (`--mcp`, no window).
@@ -178,7 +186,8 @@ mod mac {
             let mut mcp = std::process::Command::new(app).arg("--mcp").env("OPEN_SKYDIVE_DATA_DIR", &dir).stdin(std::process::Stdio::piped()).spawn().unwrap();
             let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"skydive_status"}}"#;
             std::io::Write::write_all(mcp.stdin.as_mut().unwrap(), format!("{call}\n").as_bytes()).unwrap();
-            let (conn, _) = listener.accept().unwrap();
+            let (open, _) = listener.accept().unwrap();
+            let conn = token(&open).unwrap();
             let flags = state(&conn).unwrap();
             let known = fits(&conn, "identifier \"dev.openskydive.app\" and anchor apple generic");
             mcp.kill().unwrap();

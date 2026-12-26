@@ -379,6 +379,7 @@ fn main() -> anyhow::Result<()> {
     phone::start(shared.clone(), agent.clone(), feed.clone());
     if let Some(t) = task {
         // Any program can start us with a task: judged as another app's.
+        shared.owners.store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = agent.send(agent::AgentCmd::FromApp(t, None));
     }
     if listen {

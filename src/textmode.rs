@@ -514,6 +514,35 @@ pub fn which(name: &str, at: (f64, f64), elements: &[Element]) -> Option<String>
     named().any(|o| !o.contains(e.center()) && !e.contains(o.center())).then(|| beside(e, elements))?
 }
 
+/// The boxes of the window that hold something, with what they hold: “<name>: <text>”. Not a search or an address.
+pub fn filled(elements: &[Element], page: bool) -> Vec<&Element> {
+    let looks_up = |e: &Element| {
+        let name = e.label.split(": ").next().unwrap_or_default().to_string();
+        crate::guard::Target { role: e.role.clone(), name, page, ..Default::default() }.searches()
+    };
+    elements.iter().filter(|e| crate::ax::takes_text(&e.role) && e.label.contains(": ") && !looks_up(e)).collect()
+}
+
+/// The words that say what a button at `at` pays for or approves: those beside it, and each total of the window.
+pub fn price(at: (f64, f64), elements: &[Element]) -> Option<String> {
+    let e = elements.iter().find(|e| crate::ax::actionable(&e.role) && e.contains(at))?;
+    let total = |t: &&Element| t.role == "AXStaticText" && ["total", "totaal", "amount", "bedrag"].iter().any(|w| t.label.to_lowercase().contains(w));
+    let mut words: Vec<String> = beside(e, elements).into_iter().collect();
+    for t in elements.iter().filter(total).take(3) {
+        // Its number can be a text of its own, on the same line.
+        words.extend(beside(t, elements).into_iter().chain([t.label.clone()]).filter(|w| !words.contains(w)).collect::<Vec<_>>());
+    }
+    (!words.is_empty()).then(|| words.join(", "))
+}
+
+/// The texts above the button at `at`, nearest first: what a “Yes” says yes to.
+pub fn above(at: (f64, f64), elements: &[Element]) -> Vec<&str> {
+    let near = |t: &&Element| t.role == "AXStaticText" && (0.0..300.0).contains(&(at.1 - t.center().1)) && (t.center().0 - at.0).abs() < 500.0;
+    let mut texts: Vec<&Element> = elements.iter().filter(near).collect();
+    texts.sort_by(|a, b| b.center().1.total_cmp(&a.center().1));
+    texts.into_iter().take(5).map(|t| t.label.as_str()).collect()
+}
+
 /// The copy of `e` a click reaches. An open menu lists its items twice in some apps: Chrome's `<select>` has its
 /// options in the page and in the native menu over them, and the page's copies are covered while it is open. A 35B
 /// clicked the page's “Medium” 100 times, each refused as covered (bench 2026-12-21). When `e` is covered, a listed
