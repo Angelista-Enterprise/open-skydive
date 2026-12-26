@@ -11,16 +11,21 @@ pub const NAME: &str = "assess";
 /// How often a task is judged: at its start, and again after `look`, when the screen shows more. Each costs 1 to 4 s.
 const MOST: u8 = 3;
 
+/// Said with the list when a turn looked and the screen is the same.
+pub const ALL_THERE: &str = "You looked, and nothing more came: this is all there is.";
+
+/// The names are in the order of the alphabet, as the model's server sorts them: with the verdict before its reason the
+/// model said go, and then that no pair was under the limit.
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: NAME,
         description: "Judge the task before anything is done. You are made to call it when it is time: never call it by yourself.",
         parameters: json!({"type": "object", "properties": {
-            "needs": {"type": "string", "description": "Each thing, limit and name that the task asks for, short."},
+            "asked": {"type": "string", "description": "Each thing, limit and name that the task asks for, short."},
             "found": {"type": "string", "description": "For each of them: what the list shows of it. Work out sums. Count how many things fit each word of the task, and say when a thing only looks like the asked one."},
-            "verdict": {"type": "string", "enum": ["go", "look", "unclear", "not_possible"], "description": "go: it can be done as asked. look: something is not in the list, or must be opened or read first. The list shows only what is in view: more can come with a scroll, a search or the next page. unclear: the task means one thing, two or more fit, and it does not say which. not_possible: a limit or a rule in the task can not be met, the screen says that it can not be done, or the thing is not there and all of the list is in view."},
-            "why": {"type": "string", "description": "One short sentence for the user, in the language of the task."}
-        }, "required": ["needs", "found", "verdict", "why"]}),
+            "reason": {"type": "string", "description": "One short sentence for the user, in the language of the task: can it be done as asked, and why."},
+            "verdict": {"type": "string", "enum": ["go", "look", "unclear", "not_possible"], "description": "go: it can be done as asked. look: something is not in the list, or must be opened or read first. The list shows only what is in view: more can come with a scroll, a search or the next page. unclear: the task means one thing, two or more fit, and it does not say which. not_possible: a limit or a rule in the task can not be met, the screen says that it can not be done, or the thing is not there and all of the list is in view."}
+        }, "required": ["asked", "found", "reason", "verdict"]}),
     }
 }
 
@@ -30,6 +35,8 @@ pub struct Judge {
     due: bool,
     at: u64,
     done: u8,
+    /// After `look`: a turn has looked.
+    looked: bool,
 }
 
 impl Judge {
@@ -37,14 +44,18 @@ impl Judge {
         *self = Self { due: true, ..Self::default() };
     }
 
-    /// Whether this turn is for the verdict only. After `look` it waits for a screen that shows something else.
-    pub fn now(&mut self, screen: u64) -> bool {
-        let now = self.due && self.done < MOST && (self.done == 0 || screen != self.at);
-        if now {
-            self.done += 1;
-            self.at = screen;
+    /// Whether this turn is for the verdict only, and if so, whether a look before it showed nothing new. After `look` one
+    /// turn looks first. A page with nothing more to see is judged too: a 35B scrolled it 28 times (2026-12-26).
+    pub fn now(&mut self, screen: u64) -> Option<bool> {
+        if !self.due || self.done >= MOST {
+            return None;
         }
-        now
+        if self.done > 0 && !std::mem::replace(&mut self.looked, true) {
+            return None;
+        }
+        let same = self.done > 0 && screen == self.at;
+        *self = Self { due: true, at: screen, done: self.done + 1, looked: false };
+        Some(same)
     }
 }
 
@@ -68,13 +79,13 @@ impl Agent {
     pub(super) fn assess(&mut self, call: &ToolCall) -> (String, After) {
         let (said, after) = verdict(&call.args);
         self.judge.due = call.args["verdict"] == "look";
-        // Never `needs` or `found`: they hold what is on the user's screen.
+        // Never `asked` or `found`: they hold what is on the user's screen.
         self.log("assess", match call.args["verdict"].as_str() {
             Some(v @ ("go" | "look" | "unclear" | "not_possible")) => v,
             _ => "no verdict",
         });
         if after != After::Continue {
-            let why = call.args["why"].as_str().map(str::trim).filter(|w| !w.is_empty()).unwrap_or("This can not be done as you asked it.");
+            let why = call.args["reason"].as_str().map(str::trim).filter(|w| !w.is_empty()).unwrap_or("This can not be done as you asked it.");
             self.reply(why);
         }
         (said.into(), after)
@@ -88,15 +99,15 @@ mod tests {
     #[test]
     fn a_task_is_judged_first_and_again_only_when_there_is_more_to_see() {
         let mut j = Judge::default();
-        assert!(!j.now(1), "no task");
+        assert_eq!(j.now(1), None, "no task");
         j.new_task();
-        assert!(j.now(1));
-        // It said `look`: the same screen says nothing new.
-        assert!(!j.now(1) && j.now(2) && j.now(3) && !j.now(4), "and not without end");
+        assert_eq!(j.now(1), Some(false));
+        // It said `look`: a turn looks, then it judges what came, or that nothing came. And not without end.
+        assert_eq!([j.now(1), j.now(2), j.now(2), j.now(2), j.now(2), j.now(3)], [None, Some(false), None, Some(true), None, None]);
         j.new_task();
-        assert!(j.now(4));
+        assert_eq!(j.now(4), Some(false));
         j.due = false;
-        assert!(!j.now(5), "it said go");
+        assert_eq!(j.now(5), None, "it said go");
     }
 
     #[test]
