@@ -2148,6 +2148,10 @@ mod mac {
     /// The frame of the web page in the front window (its AXWebArea), in
     /// screen points: where a browser's viewport is.
     pub fn web_area() -> Option<(f64, f64, f64, f64)> {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return s.page.map(|_| (0.0, 80.0, 2000.0, 2000.0));
+        }
         frame(web_page_in(&front_window()?)?.0).filter(|f| f.2 > 50.0 && f.3 > 50.0)
     }
 

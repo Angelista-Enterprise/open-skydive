@@ -85,6 +85,9 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
     let mut lines = BufReader::new(conn);
     let mut line = String::new();
     let mut face = false;
+    // The question on the card of this connection: since when it stands there, and when that was last said. `app`: the card
+    // is Gnomon's own app, which may give a yes.
+    let (mut shown, mut app) = (None::<(String, std::time::Instant, std::time::Instant)>, false);
     while lines.read_line(&mut line).is_ok_and(|n| n > 0) {
         let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
         line.clear();
@@ -103,12 +106,37 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
         } else if req["op"] == "review" && !(may(req["allow"] != false) && (req["allow"] == false || greeted) && last(&mut lines) && still()) {
             log::warn!("bridge: an answer to a question came from a program that is not Gnomon");
             json!({"error": NOT_GNOMON})
+        } else if req["op"] == "review" && req["allow"] != false && req["by"] == "finger" {
+            // Gnomon took the owner's finger on its card. It counts for the question that stood there long enough to be read,
+            // and for no other: then no window of macOS asks for it again.
+            let read = shown.as_ref().filter(|_| app).is_some_and(|(id, since, said)| {
+                req["id"] == **id && since.elapsed() >= crate::shared::SOON && said.elapsed() < crate::shared::FACE_LASTS
+            });
+            let id = req["id"].as_str().and_then(|id| id.parse().ok()).filter(|_| read);
+            match id {
+                None => json!({"error": crate::shared::TOO_SOON}),
+                Some(id) => {
+                    shared.finger.store(id, std::sync::atomic::Ordering::SeqCst);
+                    let answer = handle(shared, agent, &req);
+                    if answer["ok"] == true {
+                        json!({"ok": true})
+                    } else {
+                        shared.finger.store(0, std::sync::atomic::Ordering::SeqCst);
+                        answer
+                    }
+                }
+            }
         } else if req["op"] == "face" {
             // Gnomon's service sends it: a face says no yes, it only takes our own card off the screen.
             // Each second: the signature is read once.
             if (face || may(false)) && greeted && last(&mut lines) && still() {
+                app = if face { app } else { may(true) };
                 face = true;
-                *shared.face.lock() = Some((std::time::Instant::now(), req["review"].as_str().unwrap_or_default().into()));
+                let (now, id) = (std::time::Instant::now(), req["review"].as_str().unwrap_or_default());
+                let since = shown.take().filter(|(was, _, said)| was == id && said.elapsed() < crate::shared::FACE_LASTS).map_or(now, |s| s.1);
+                shown = Some((id.into(), since, now));
+                shared.face_takes_finger.store(app && req["finger"] == true, std::sync::atomic::Ordering::SeqCst);
+                *shared.face.lock() = Some((now, id.into()));
                 json!({"ok": true})
             } else {
                 json!({"error": NOT_GNOMON})
@@ -140,6 +168,12 @@ fn resume(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
     }
     let _ = agent.send(AgentCmd::Resume);
     json!({"ok": true})
+}
+
+/// The question in one short sentence, for a card that shows it large above the whole of it.
+fn short(shared: &Shared, r: &crate::shared::Review) -> String {
+    let kept = shared.short.lock();
+    if kept.0 == r.id { kept.1.clone() } else { crate::tools::ellipsize(&r.description, 80) }
 }
 
 fn task_id(shared: &Shared) -> String {
@@ -327,7 +361,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             drop(ui);
             let status = shared.status();
             let review = match &status {
-                Status::Review(r) => json!({"id": r.id.to_string(), "what": r.description, "why": r.reason, "waits": r.waits, "cut": crate::guard::cut(&r.description)}),
+                Status::Review(r) => json!({"id": r.id.to_string(), "short": short(shared, r), "what": r.description, "why": r.reason, "waits": r.waits, "cut": crate::guard::cut(&r.description)}),
                 _ => Value::Null,
             };
             let mut reply = json!({
@@ -742,7 +776,7 @@ mod tests {
         };
         assert!(answer("Click Send", true)["error"].is_string(), "nothing waits");
         ask(7, "Click Send", read);
-        assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"id": "7", "what": "Click Send", "why": "sends a message", "waits": true, "cut": false}));
+        assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"id": "7", "short": "Click Send", "what": "Click Send", "why": "sends a message", "waits": true, "cut": false}));
         let named = |id: &str| handle(&shared, &tx, &json!({"op": "review", "id": id, "what": "Click Send", "allow": false}));
         assert!(named("6")["error"].is_string() && rx.try_recv().is_err(), "the same words, another question");
         assert!(named("7")["ok"] == true && matches!(rx.try_recv(), Ok(AgentCmd::CancelReview(7))));
@@ -890,6 +924,41 @@ mod tests {
             serves.join().unwrap();
         });
         assert!(!shared.faced(), "it is gone");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_finger_on_gnomons_card_counts_only_for_the_question_that_stood_there() {
+        // Its app, and its service, which may show the card and give no yes.
+        for app in [true, false] {
+            let shared = asking();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let (mut here, there) = std::os::unix::net::UnixStream::pair().unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| serve(there, &shared, &tx, if app { |_, _| true } else { |_, yes| !yes }));
+                let mut answers = BufReader::new(here.try_clone().unwrap()).lines().map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap());
+                let mut says = |line: Value| {
+                    writeln!(here, "{line}").unwrap();
+                    answers.next().unwrap()
+                };
+                let word = says(json!({"op": "hello"}))["word"].clone();
+                let finger = |id: &str| json!({"op": "review", "id": id, "what": "Click Send", "allow": true, "word": word, "by": "finger"});
+                let face = |id: &str| json!({"op": "face", "review": id, "word": word, "finger": true});
+                let mut refused = |line: Value, why: &str| assert!(says(line)["error"].is_string() && shared.finger.load(std::sync::atomic::Ordering::SeqCst) == 0, "{app} {why}");
+                refused(finger("7"), "it is on no card");
+                says(face("6"));
+                std::thread::sleep(crate::shared::SOON);
+                says(face("7"));
+                let mut refused = |line: Value, why: &str| assert!(says(line)["error"].is_string() && shared.finger.load(std::sync::atomic::Ordering::SeqCst) == 0, "{app} {why}");
+                refused(finger("7"), "just now on the card");
+                std::thread::sleep(crate::shared::SOON);
+                refused(finger("6"), "another question");
+                assert!(rx.try_recv().is_err());
+                assert_eq!(says(finger("7")), if app { json!({"ok": true}) } else { json!({"error": NOT_GNOMON}) });
+                assert_eq!((rx.try_recv().is_ok(), shared.finger.load(std::sync::atomic::Ordering::SeqCst)), (app, if app { 7 } else { 0 }));
+                here.shutdown(std::net::Shutdown::Both).unwrap();
+            });
+        }
     }
 
     #[cfg(unix)]

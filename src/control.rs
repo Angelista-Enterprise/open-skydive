@@ -303,7 +303,9 @@ impl Controller {
             let (name, held) = e.label.split_once(": ")?;
             held.starts_with('…').then(|| ax::held_in(e)).flatten().map(|h| format!("{name}: {h}"))
         };
-        to.form = crate::textmode::filled(&all).into_iter().map(|e| long(e).unwrap_or_else(|| e.label.clone())).collect();
+        let browser = to.page || crate::apps::is_browser(&to.app);
+        let page = browser.then(ax::web_area).flatten();
+        to.form = crate::textmode::filled(&all, page, browser).into_iter().map(|e| long(e).unwrap_or_else(|| e.label.clone())).collect();
         // The list moved while the owner read the question, and their yes for the row of Mira Bakker went to the one of
         // Sam de Wit: the same name at the same place (2026-12-26). A key presses the button that has the keyboard.
         if !to.name.is_empty() && !guard::text_entry(&to.role) {

@@ -2471,6 +2471,12 @@ impl Agent {
         }
         let which = which.map(|w| format!(" at “{}”", guard::shown(&w))).unwrap_or_default();
         let key = format!("{:?} {} {}{which}", ask.to.window, ask.to.app, if ask.to.name.is_empty() { &ask.what } else { &ask.to.name });
+        // “Click “Send” in Slack: “BOX-484 is ready””, for the card: what, where, which one, and the text.
+        let line = ask.to.held.as_deref().unwrap_or(&ask.to.wrote);
+        let line = if ask.to.terminal() { line.trim_end().lines().last().unwrap_or_default() } else { line }.trim();
+        let line = if line.is_empty() { String::new() } else { format!(": “{}”", guard::shown(line)) };
+        let short = format!("{}{which}{line}", ask.what.split(" | ").next().unwrap_or_default());
+        *self.shared.short.lock() = (0, crate::tools::ellipsize(&short, 80));
         ask.what.push_str(&which);
         let form = if self.unseen().is_none() { form(&ask.to.form) } else { String::new() };
         ask.what.push_str(&form);
@@ -2566,10 +2572,12 @@ impl Agent {
             let _ = a.focus_for_keys();
             a.ctl.as_ref().map(|c| c.look_whole(at))
         };
+        let before = see(self);
         let said = ask_about(self, see, |a| a.review(desc, reason, waits));
         if matches!(&said, ReviewOutcome::NoOwner(m) if m == MOVED) {
+            let what = before.zip(see(self)).map(|(was, now)| was.changed(&now).join(", ")).unwrap_or_default();
             self.shared.push_feed(FeedKind::System, format!("Not done, the window or its text changed after the question: {reason}"));
-            self.log("review", &format!("not run, another screen after the yes: {reason}"));
+            self.log("review", &format!("not run, another screen after the yes ({what}): {reason}"));
         }
         said
     }
@@ -3654,6 +3662,11 @@ impl Agent {
             duration: Duration::from_secs_f32(secs),
             waits,
         };
+        {
+            let mut short = self.shared.short.lock();
+            let own = std::mem::take(&mut short.1);
+            *short = (review.id, if short.0 == 0 && !own.is_empty() { own } else { crate::tools::ellipsize(desc, 80) });
+        }
         self.shared.set_status(Status::Review(review.clone()));
         self.log("review", reason);
         // Opens by itself once the question could be read: the finger is the yes. After a Cancel there, and for a question
@@ -3667,7 +3680,7 @@ impl Agent {
             if self.shared.stop_requested() {
                 return ReviewOutcome::Stopped;
             }
-            if unopened && review.takes(Instant::now()) && no_finger_elsewhere() {
+            if unopened && review.takes(Instant::now()) && no_finger_elsewhere() && !self.shared.finger_there(&review) {
                 unopened = false;
                 touch = crate::touch::at_once(finger_for);
             }
@@ -3697,6 +3710,10 @@ impl Agent {
                     self.shared.push_feed(FeedKind::System, crate::shared::TOO_SOON);
                 }
                 Ok(AgentCmd::ApproveReview(id)) if id == review.id && !waits => return ReviewOutcome::Passed,
+                // The finger was on Gnomon's own card (`bridge`): it is not asked for a second time.
+                Ok(AgentCmd::ApproveReview(id)) if id == review.id && self.shared.finger.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() => {
+                    return ReviewOutcome::Approved;
+                }
                 Ok(AgentCmd::ApproveReview(id)) if id == review.id => {
                     unopened = false;
                     touch.get_or_insert_with(|| crate::touch::ask(finger_for));

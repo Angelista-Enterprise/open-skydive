@@ -261,6 +261,12 @@ pub struct Shared {
     pub stopped_by: Mutex<&'static str>,
     /// When Gnomon last said that its card is on the screen, and the question that stands on it (`face` on the bridge).
     pub face: Mutex<Option<(Instant, String)>>,
+    /// Whether that card takes the owner's finger itself: then no window of macOS opens for it.
+    pub face_takes_finger: AtomicBool,
+    /// The question that the owner's finger said yes to on Gnomon's card.
+    pub finger: AtomicU64,
+    /// The question that waits, by its number, in one short sentence for the card.
+    pub short: Mutex<(u64, String)>,
     /// How many runs began: the number of the one that runs.
     pub runs: AtomicU64,
     /// The task came from the owner: typed or said here, or through Gnomon. For any other program's task the finger window
@@ -269,7 +275,7 @@ pub struct Shared {
 }
 
 /// Gnomon says this often enough that its card is there; after so long a silence our own window is back.
-const FACE_LASTS: Duration = Duration::from_secs(3);
+pub const FACE_LASTS: Duration = Duration::from_secs(3);
 
 /// At most this many waiting notes: the oldest go first (a long idle stretch must not fill a turn).
 const NOTES_LIMIT: usize = 40;
@@ -312,6 +318,9 @@ impl Shared {
             ended: Mutex::new(None),
             stopped_by: Mutex::new(""),
             face: Mutex::new(None),
+            face_takes_finger: AtomicBool::new(false),
+            finger: AtomicU64::new(0),
+            short: Mutex::new((0, String::new())),
             runs: AtomicU64::new(0),
             owners: AtomicBool::new(true),
         })
@@ -427,6 +436,13 @@ impl Shared {
         self.face.lock().as_ref().is_some_and(|(at, review)| {
             at.elapsed() < FACE_LASTS && !matches!(&*self.status.lock(), Status::Review(r) if r.id.to_string() != *review)
         })
+    }
+
+    /// Whether our own finger window stays away: Gnomon's card shows this very question and takes the finger for it, or it is
+    /// on the screen and this question is so new that it can still come on it.
+    pub fn finger_there(&self, review: &Review) -> bool {
+        let card = self.face.lock().as_ref().filter(|(at, _)| at.elapsed() < FACE_LASTS).map(|(_, id)| *id == review.id.to_string());
+        self.face_takes_finger.load(Ordering::SeqCst) && card.is_some_and(|shows| shows || review.started.elapsed() < FACE_LASTS)
     }
 
     /// The task works in `window` now. Gnomon's sheet or Docklane's panel can have the keyboard for a moment (a task

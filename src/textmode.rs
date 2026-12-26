@@ -522,15 +522,21 @@ pub fn which(name: &str, at: (f64, f64), elements: &[Element]) -> Option<String>
 }
 
 /// What a form sends: its boxes with what they hold (“<name>: <text>”), its menus, and what is ticked. Not a real search field,
-/// nor the address bar. A page picks the names of its boxes, so one that is only called “search” counts.
-// ponytail: no radio buttons, the tabs of a browser are those too; it needs to know what is inside the page.
-pub fn filled(elements: &[Element]) -> Vec<&Element> {
+/// nor the address bar. A page picks the names of its boxes, so one that is only called “search” counts. `page`: in a browser,
+/// where its web page is: a button of an extension that says “Has access to this site” came and went, and each yes of the
+/// owner was lost by it (2026-12-26). What is chosen among radio buttons counts in a page only: the tabs of a window are those too.
+pub fn filled(elements: &[Element], page: Option<(f64, f64, f64, f64)>, browser: bool) -> Vec<&Element> {
+    let inside = |e: &Element| page.is_some_and(|frame| Element { frame, ..e.clone() }.contains(e.center()));
     let sends = |e: &&Element| {
+        if browser && !(inside(e) || page.is_none() && crate::ax::takes_text(&e.role)) {
+            return false;
+        }
         let Some((name, held)) = e.label.split_once(": ") else { return false };
         let bar = || crate::guard::Target { role: e.role.clone(), name: name.into(), page: true, ..Default::default() }.searches() && crate::guard::address(held);
         match e.role.as_str() {
             "AXSearchField" => false,
             "AXPopUpButton" => true,
+            "AXRadioButton" => browser && held.starts_with("selected"),
             "AXCheckBox" | "AXSwitch" | "AXToggle" => held.starts_with("on") || held.starts_with("mixed"),
             r => crate::ax::takes_text(r) && !bar(),
         }

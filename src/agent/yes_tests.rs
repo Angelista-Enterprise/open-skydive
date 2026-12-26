@@ -975,6 +975,44 @@ fn a_page_that_keeps_changing_ends_the_questions() {
     assert!(asked[0].description.contains("No amount can be read here"), "{asked:?}");
 }
 
+#[test]
+fn a_button_of_the_browser_that_changes_costs_no_yes_and_the_finger_on_gnomons_card_is_enough() {
+    let on = |extension: &str| Screen {
+        under: el("AXButton", "Send"),
+        // In the bar of the browser, above the page.
+        others: vec![ax::Element { frame: (900.0, 40.0, 30.0, 20.0), ..el("AXPopUpButton", extension).unwrap() }, el("AXTextArea", "Message: BOX-484 is ready").unwrap()],
+        focus: boxed("AXTextArea", "Message", "BOX-484 is ready"),
+        ..page(SHOP, "", "")
+    };
+    use crate::touch::made_up::{asked, fingers};
+    fingers(&[]);
+    let (mut a, tx) = agent(on("Current State: LIGHT"));
+    let shared = a.shared.clone();
+    let finger = std::thread::spawn(move || {
+        loop {
+            if let Status::Review(r) = shared.status()
+                && r.takes(Instant::now())
+            {
+                assert_eq!(shared.short.lock().1, "Click “Send” in Safari: “BOX-484 is ready”");
+                shared.finger.store(r.id, Ordering::SeqCst);
+                return tx.send(AgentCmd::ApproveReview(r.id)).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let mut tries = 0;
+    let done = a.gated(|a| {
+        tries += 1;
+        if tries == 2 {
+            show(on("Current State: LIGHT Has access to this site"));
+        }
+        a.ctl_mut()?.click(500, 490, enigo::Button::Left, 1)
+    });
+    finger.join().unwrap();
+    assert!(done.is_ok() && did(&a).len() == 1 && asked().is_empty(), "{done:?} {:?}", asked());
+    assert_eq!(a.shared.finger.load(Ordering::SeqCst), 0, "for one question");
+}
+
 /// The review of 2026-12-26 by Sundial, hole by hole.
 #[test]
 fn a_yes_is_for_the_whole_form_and_the_price() {
