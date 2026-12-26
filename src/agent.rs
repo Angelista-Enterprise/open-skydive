@@ -2689,7 +2689,8 @@ impl Agent {
                 }
                 // All of what the yes is for.
                 (Action::OpenUrl { url, .. }, _) => self.review(&format!("Open {}", guard::shown(url)), &reason, waits),
-                (Action::BlenderScript { code, .. }, _) => self.review(&format!("Run this script in Blender: {}", guard::shown(code)), &reason, waits),
+                // With its own lines, and nothing left out: harm can stand in the middle.
+                (Action::BlenderScript { code, .. }, _) => self.review(&format!("Run this script in Blender:\n{}\n", code.trim()), &reason, waits),
                 _ => self.review(&desc, &reason, waits),
             };
             match said {
