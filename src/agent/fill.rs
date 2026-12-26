@@ -73,7 +73,12 @@ fn steps(call: &ToolCall, listed: &[Element]) -> Result<Vec<(Element, Vec<ToolCa
                 // click there had ticked it (2026-12-26).
                 (r @ ("AXCheckBox" | "AXSwitch" | "AXToggle" | "AXRadioButton"), _) => {
                     let state = ax::state_of(&e.label).1;
-                    let is = state.split(", ").any(|w| w == "on" || w == "selected");
+                    let has = |s: &str| state.split(", ").any(|w| w == s);
+                    let is = has("on") || has("selected");
+                    // Half on, or it does not say: a click could make it the other way round.
+                    if r != "AXRadioButton" && !is && !has("off") {
+                        return Err(format!("error: {} does not say if it is on or off, so look at it first and use click; nothing was filled", e.describe()));
+                    }
                     let on = f["on"].as_bool().or_else(|| match f["on"].as_str()?.trim() {
                         "true" => Some(true),
                         "false" => Some(false),
@@ -169,7 +174,7 @@ mod tests {
     }
 
     fn plan(fields: Value) -> Result<Vec<Vec<String>>, String> {
-        let listed = [el("AXTextField", "Width"), el("AXCheckBox", "Gift wrap: off"), el("AXButton", "Send"), el("AXRadioButton", "oak: selected"), el("AXRadioButton", "walnut"), el("AXPopUpButton", "Colour")];
+        let listed = [el("AXTextField", "Width"), el("AXCheckBox", "Gift wrap: off"), el("AXButton", "Send"), el("AXRadioButton", "oak: selected"), el("AXRadioButton", "walnut"), el("AXPopUpButton", "Colour"), el("AXCheckBox", "All parts: mixed"), el("AXCheckBox", "Offers")];
         let call = ToolCall { id: "c".into(), name: NAME.into(), args: json!({"fields": fields}) };
         steps(&call, &listed).map(|f| f.into_iter().map(|(_, c)| c.into_iter().map(|c| c.name).collect()).collect())
     }
@@ -192,7 +197,7 @@ mod tests {
         assert_eq!(plan(json!([{"id": 2, "on": "false"}, {"id": 4, "on": true}])).unwrap(), [vec![], Vec::<String>::new()]);
         assert_eq!(plan(json!("[{\"id\": \"1\", \"text\": \"a\"}]")).unwrap(), [typed]);
         // One bad field and none of them runs.
-        for bad in [json!([{"id": 1, "text": "a"}, {"id": 3}]), json!([{"id": 9}]), json!([{"id": 0}]), json!([{"id": 1}]), json!([]), json!(null), json!([{"id": 2}]), json!([{"id": 2, "text": ""}]), json!([{"id": 4, "on": false}])] {
+        for bad in [json!([{"id": 1, "text": "a"}, {"id": 3}]), json!([{"id": 9}]), json!([{"id": 0}]), json!([{"id": 1}]), json!([]), json!(null), json!([{"id": 2}]), json!([{"id": 2, "text": ""}]), json!([{"id": 4, "on": false}]), json!([{"id": 7, "on": false}]), json!([{"id": 8, "on": true}])] {
             assert!(plan(bad.clone()).unwrap_err().starts_with("error: "), "{bad}");
         }
     }
