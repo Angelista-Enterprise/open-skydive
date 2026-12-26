@@ -85,6 +85,10 @@ fn hands_held(history: &[Message]) -> bool {
     history.iter().rev().find_map(told).unwrap_or(false)
 }
 
+/// Said for a `look` that nobody asked for: on a pretend screen the model said seven times that it must look, and did not
+/// (2026-12-26). Not for a `go`: that can come after the last step, and there it must not act again.
+const LOOK_NOW: &str = "You said that already. Look now: scroll, or click the button of the next page.";
+
 /// What the verdict does: the answer to the model, and whether the task ends with a word to the user.
 fn verdict(args: &Value) -> (&'static str, After) {
     match args["verdict"].as_str().unwrap_or_default() {
@@ -119,6 +123,9 @@ impl Agent {
 
     pub(super) fn assess(&mut self, call: &ToolCall) -> (String, After) {
         let (said, after) = verdict(&call.args);
+        if !self.judging && call.args["verdict"] == "look" {
+            return (LOOK_NOW.into(), after);
+        }
         self.judge.due = call.args["verdict"] == "look";
         // Never `asked` or `found`: they hold what is on the user's screen.
         self.log("assess", match call.args["verdict"].as_str() {

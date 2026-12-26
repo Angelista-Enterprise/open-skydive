@@ -555,8 +555,14 @@ pub fn other_row(call: &ToolCall, elements: &[Element]) -> Option<String> {
     let name = crate::ax::state_of(&e.label).0;
     let mine = which(name, e.center(), elements)?;
     let rows: Vec<(usize, String)> = elements.iter().enumerate().filter(|(_, o)| o.role == e.role && names(o, name)).filter_map(|(i, o)| Some((i + 1, beside(o, elements)?))).collect();
-    // What each row says tells nothing.
-    let fits = |row: &str| words(row).iter().filter(|w| said.contains(*w) && !rows.iter().all(|(_, r)| words(r).contains(*w))).count();
+    let numbers = |of: &std::collections::BTreeSet<String>| of.iter().filter(|w| w.chars().all(|c| c.is_ascii_digit())).cloned().collect::<std::collections::BTreeSet<_>>();
+    // What each row says tells nothing. A row with other numbers than the reason is another row, also when both say “in stock”.
+    let fits = |row: &str| {
+        let row = words(row);
+        let (here, there) = (numbers(&row), numbers(&said));
+        let clash = !here.is_empty() && !there.is_empty() && here.is_disjoint(&there);
+        if clash { 0 } else { row.iter().filter(|w| said.contains(*w) && !rows.iter().all(|(_, r)| words(r).contains(*w))).count() }
+    };
     let own = fits(&mine);
     if let Some((n, row)) = rows.iter().max_by_key(|(_, r)| fits(r)).filter(|(_, r)| fits(r) > own) {
         return Some(format!("not clicked: [{id}] is at \u{201c}{mine}\u{201d}, and your reason fits [{n}] at \u{201c}{row}\u{201d} better. Click the one that the task asks for."));
@@ -945,6 +951,8 @@ mod tests {
         let on = |id: u64, reason: &str| other_row(&call(json!({"id": id, "target": "Choose", "reason": reason})), &page);
         assert!(on(4, "selecting the most expensive in-stock part (drawer, 27 euro)").unwrap().contains("You gave [4]"), "a row of the page before");
         assert!(on(4, "the glass of 26 euro").is_none() && on(2, "the glass of 26 euro").unwrap().contains("fits [4] at “glass, 26 euro"));
+        let two: Vec<Element> = [row(0.0, "glass, 26 euro, in stock"), row(40.0, "music box, 45 euro, sold out")].concat();
+        assert!(other_row(&call(json!({"id": 2, "target": "Choose", "reason": "the most expensive in-stock part (drawer at 27 euro, on page 3)"})), &two).is_some(), "in stock too, at another price");
         // No reason names no row. With one control of that name none is needed.
         assert!(on(4, "").is_some() && other_row(&call(json!({"id": 2, "target": "Choose", "reason": "x y"})), &page[..2]).is_none());
         let people: Vec<Element> = [row(0.0, "Mira Bakker, paint, 230 euro"), row(40.0, "Sam de Wit, paint, 230 euro"), row(80.0, "Mira Bakker, glue, 45 euro")].concat();
