@@ -181,6 +181,8 @@ const RUNS_COMMAND: &str = "Run this command";
 /// A paste can hold line breaks, which run, and no question can show what the clipboard holds by the time it lands.
 pub const NO_PASTE: &str = "refused: nothing is pasted into a terminal here, for the user cannot see what was copied. Type it with type_text.";
 
+pub const STRAYS: &str = "not clicked: a window of another app is at that place, so the click would land there. Look at the newest list. If the control is in a part of a list that is not shown, scroll to it first.";
+
 /// Whether a button or a menu item of that name pastes.
 pub fn pastes(name: &str) -> bool {
     words(name).iter().any(|w| matches!(w.as_str(), "paste" | "plak" | "plakken"))

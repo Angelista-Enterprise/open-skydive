@@ -50,6 +50,8 @@ pub struct Known {
     pub flag: Option<String>,
     /// What the model calls the control it clicks.
     pub said: String,
+    /// The app that was at the place of a click when it began: the click goes to that one or nowhere.
+    pub at: Option<String>,
     /// What the owner said yes to: the next input goes there or nowhere.
     pub pass: Option<Target>,
     /// The task in the user's words: an address that it names is theirs (`guard::carries`).
@@ -86,7 +88,7 @@ impl Known {
 
     /// Another step begins.
     pub fn new_step(&mut self) {
-        (self.flag, self.pass) = (None, None);
+        (self.flag, self.pass, self.at) = (None, None, None);
         self.said.clear();
     }
 
@@ -592,6 +594,10 @@ impl Controller {
             bail!(guard::NO_PASTE);
         }
         let count = self.gate_click(x, y, count)?;
+        // Not by what is in front: when a panel closes, the app behind it can be in front as well.
+        if self.know.at.take().is_some_and(|was| (self.app_at)(x, y).is_some_and(|now| now != was)) {
+            bail!(guard::STRAYS);
+        }
         let _busy = BusyGuard::new(&self.shared);
         if let Some(key) = key {
             Self::raw_key(&mut self.backend, key, Direction::Press)?;

@@ -116,7 +116,8 @@ const NO_BOX: &str = "not typed: no text box has the keyboard. Click the box fir
 const SAID_NO: &str = "Not done: you said no.";
 const SAID_PRIVATE: &str = "Not done: a private window is in front, and I cannot see it.";
 const CANCELLED: &str = "The user cancelled this action during review. They said no: never do it again, and not in another way. If nothing else of the task is left, call done now and say that they said no.";
-const STRAYS: &str = "not clicked: a window of another app is at that place, so the click would land there. Look at the newest list. If the control is in a part of a list that is not shown, scroll to it first.";
+/// How long a panel gets to close after a press that gave an error.
+const CLOSES: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 500 });
 const LIST_MOVED: &str = "not done: the list moved since you read it, and another row is at that place now. Look at the newest list and do this step on the right row.";
 const NO_CODE: &str = "not typed: this field wants a code or a password, and the user did not give you this one. Never guess one. Call done and say that you do not have it.";
 const SAID_NO_CODE: &str = "Not done: this needs a code or a password that you did not give me.";
@@ -3011,10 +3012,14 @@ impl Agent {
                 // For a test: which app got the click, and which one was in front before and after it.
                 let apps = || (ax::window_in_front().map(|(_, b)| b), crate::apps::front_bundle());
                 let trail = cfg!(feature = "bench").then(|| (ax::app_at(sx, sy), apps()));
+                let mut way = String::new();
                 let pressed = self.gated(|a| {
                     if listed && ax::strays(sx, sy) {
-                        return Err(NotDone(STRAYS.into()).into());
+                        return Err(NotDone(guard::STRAYS.into()).into());
                     }
+                    // Not by what is in front: when a panel closes, the app behind it can be in front as well.
+                    let was = ax::app_at(sx, sy);
+                    let other = || ax::app_at(sx, sy).is_some_and(|now| was.as_ref().is_some_and(|was| *was != now));
                     if let Some(e) = &by_press {
                         let t = Instant::now();
                         match a.ctl_mut()?.press(e)? {
@@ -3024,18 +3029,33 @@ impl Agent {
                                     e.describe(),
                                     t.elapsed().as_millis()
                                 );
+                                way.push_str("press");
                                 return Ok(true);
                             }
-                            Err(why) => log::info!("click: background press of {} skipped ({why}); using the pointer", e.describe()),
+                            Err(why) => {
+                                // “Cancel” closes its own panel, and then the press gives an error although it worked. The
+                                // click after it went to the window behind, of another app (mini, 2026-12-26).
+                                if why == ax::REFUSED {
+                                    std::thread::sleep(CLOSES);
+                                    if other() || !ax::reaches(e, (sx as f64, sy as f64)) {
+                                        log::info!("click: the press of {} gave an error, and it is gone: it worked", e.describe());
+                                        way.push_str("press with an error, and the control is gone");
+                                        return Ok(true);
+                                    }
+                                }
+                                way.push_str(&format!("press failed ({why}), then "));
+                                log::info!("click: background press of {} skipped ({why}); using the pointer", e.describe());
+                            }
                         }
                     }
                     a.clear_way(sx, sy);
+                    a.ctl_mut()?.know.at = was.clone();
+                    way.push_str("pointer");
                     a.ctl_mut()?.click_holding(sx, sy, button_from(button), *clicks, hold.as_deref())?;
                     Ok(false)
                 });
                 if let Some((under, before)) = trail {
-                    std::thread::sleep(Duration::from_millis(300));
-                    self.log("trail", &format!("done {}, at ({sx}, {sy}) is {under:?}; keyboard and front before {before:?}, after {:?}", pressed.is_ok(), apps()));
+                    self.log("trail", &format!("done {}, by {way}, at ({sx}, {sy}) is {under:?}; keyboard and front before {before:?}, after {:?}", pressed.is_ok(), apps()));
                 }
                 let pressed = pressed?;
                 self.ripple(sx, sy);

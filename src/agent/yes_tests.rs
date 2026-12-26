@@ -555,6 +555,25 @@ fn a_click_from_the_list_never_lands_in_a_window_of_another_app() {
 }
 
 #[test]
+fn a_press_that_closes_its_own_panel_is_not_clicked_again() {
+    let cancel = el("AXButton", "Cancel").unwrap();
+    let behind = Screen { under: el("AXLink", "Mira Bakker"), ..page(SHOP, "", "") };
+    // The press gives an error although it worked; another one finds nothing to press, and the panel closes by itself.
+    for why in [ax::REFUSED, "nothing there"] {
+        let panel = Screen { app: "TextEdit", bundle: "com.apple.TextEdit", under: Some(cancel.clone()), presses: Some(Err(why)), then: Some(Box::new(behind.clone())), ..Screen::default() };
+        let (mut a, _tx) = agent(panel.clone());
+        a.listed = vec![cancel.clone()];
+        let said = a.execute_inner(&call("click", json!({"id": 1}))).0;
+        assert!(did(&a).is_empty() && said.starts_with("ok") == (why == ax::REFUSED), "{why}: {said} {:?}", hands(&a));
+        // Still there after the error: then the pointer does it.
+        let (mut a, _tx) = agent(Screen { then: None, ..panel });
+        a.listed = vec![cancel.clone()];
+        a.execute_inner(&call("click", json!({"id": 1})));
+        assert_eq!(did(&a).len(), 1, "{why}");
+    }
+}
+
+#[test]
 fn after_a_no_the_same_button_is_not_asked_again_until_the_owner_speaks() {
     let (mut a, tx) = agent(Screen { under: el("AXButton", "Send"), ..slack() });
     let asks = |a: &mut Agent, step: &ToolCall| {

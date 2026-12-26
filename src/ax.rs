@@ -955,6 +955,8 @@ pub mod made_up {
         pub default: &'static str,
         /// What a press through Accessibility gives. None: nothing is found to press.
         pub presses: Option<Result<(), &'static str>>,
+        /// What the screen is after that press.
+        pub then: Option<Box<Screen>>,
         /// Another window, not the one in front, that is under every point.
         pub beside: Option<Box<Screen>>,
         /// A text box without the keyboard.
@@ -1670,7 +1672,12 @@ mod mac {
             return Err("not a button or link");
         }
         #[cfg(test)]
-        if let Some(done) = super::made_up::screen().and_then(|s| s.presses) {
+        if let Some(s) = super::made_up::screen()
+            && let Some(done) = s.presses
+        {
+            if let Some(then) = s.then {
+                super::made_up::show(*then);
+            }
             return done;
         }
         let (cx, cy) = super::spot(target);
