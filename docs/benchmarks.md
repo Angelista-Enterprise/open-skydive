@@ -214,8 +214,8 @@ usage (prompt, cached, completion, reasoning tokens; `reasoning_chars` counts
 streamed thinking text), and times: `ms_settle` and `ms_capture` before the
 call, `ms_ttft` and `ms_total_model` for the call (tool actions run while it
 streams, so `ms_total_model` includes `ms_act`). Calls that are stopped early
-carry no usage. With `OPEN_SKYDIVE_DUMP_TURNS=1` each request body is also
-written to `turn-dumps/<unix ms>.json` with every image replaced by
+carry no usage. In a bench build (`--features bench`) with
+`OPEN_SKYDIVE_DUMP_TURNS=1` each request body is also written to `turn-dumps/<unix ms>.json` with every image replaced by
 `"<image N bytes>"`; the last 20 are kept.
 
 ### A lean, cache-friendly prompt
