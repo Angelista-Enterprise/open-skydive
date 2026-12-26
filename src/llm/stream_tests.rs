@@ -93,7 +93,7 @@ fn run(
     let mut calls = Vec::new();
     let turn = model
         .stream(
-            &Request { system: "sys", messages: &msgs, tools: &specs },
+            &Request { system: "sys", messages: &msgs, tools: &specs, force: None },
             &mut |e| match e {
                 StreamEvent::Call(c) => {
                     calls.push((t0.elapsed(), c));
@@ -248,7 +248,7 @@ fn a_model_server_that_starts_again_is_waited_for_and_half_an_answer_is_an_error
     });
     let model = openai::OpenAiCompatible::new(ModelConfig { base_url, ..ModelConfig::default() }).unwrap();
     let messages = [Message::user_text("start")];
-    let ask = |stop: bool| model.stream(&Request { system: "sys", messages: &messages, tools: &[] }, &mut |_| if stop { Flow::Abort } else { Flow::Continue });
+    let ask = |stop: bool| model.stream(&Request { system: "sys", messages: &messages, tools: &[], force: None }, &mut |_| if stop { Flow::Abort } else { Flow::Continue });
     assert_eq!(ask(false).unwrap().text, "Done.");
     assert!(ask(false).unwrap_err().to_string().contains("in the middle"));
     // A stop of the user ends the wait at once.
@@ -279,7 +279,7 @@ fn stale_prefix_retries_full_history_once() {
     let model = openai::OpenAiCompatible::new(ModelConfig { base_url, ..ModelConfig::default() }).unwrap();
     let specs = tools();
     let ask = |messages: &[Message]| {
-        model.stream(&Request { system: "sys", messages, tools: &specs }, &mut |_| Flow::Continue).unwrap()
+        model.stream(&Request { system: "sys", messages, tools: &specs, force: None }, &mut |_| Flow::Continue).unwrap()
     };
     let mut messages = vec![Message::user_text("start")];
     let turn = ask(&messages);

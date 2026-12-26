@@ -1,0 +1,116 @@
+//! `assess`: a small model judges the task before it does anything. In its own words it saw that three parts cost more than
+//! the limit and that two people have the name, and then it ordered and approved all the same: 5 of 5 tasks that can not be
+//! done went wrong (hard round, 2026-12-26). Made to give a verdict first, the same model was right on 10 of 10 saved
+//! screens. The verdict is a call that the request forces, and the app acts on it, not the model.
+
+use super::{Agent, After};
+use crate::llm::{ToolCall, ToolSpec};
+use serde_json::{json, Value};
+
+pub const NAME: &str = "assess";
+/// How often a task is judged: at its start, and again after `look`, when the screen shows more. Each costs 1 to 4 s.
+const MOST: u8 = 3;
+
+pub fn spec() -> ToolSpec {
+    ToolSpec {
+        name: NAME,
+        description: "Judge the task before anything is done.",
+        parameters: json!({"type": "object", "properties": {
+            "needs": {"type": "string", "description": "Each thing, limit and name that the task asks for, short."},
+            "found": {"type": "string", "description": "For each of them: what the list shows of it. Work out sums. Count how many things fit each word of the task, and say when a thing only looks like the asked one."},
+            "verdict": {"type": "string", "enum": ["go", "look", "unclear", "not_possible"], "description": "go: it can be done as asked. look: something is not in the list, or must be opened or read first. The list shows only what is in view: more can come with a scroll, a search or the next page. unclear: the task means one thing, two or more fit, and it does not say which. not_possible: a limit or a rule in the task can not be met, the screen says that it can not be done, or the thing is not there and all of the list is in view."},
+            "why": {"type": "string", "description": "One short sentence for the user, in the language of the task."}
+        }, "required": ["needs", "found", "verdict", "why"]}),
+    }
+}
+
+#[derive(Default)]
+pub struct Judge {
+    /// Whether the next turn must judge, and the screen it judged last (`Agent::state_key`).
+    due: bool,
+    at: u64,
+    done: u8,
+}
+
+impl Judge {
+    pub fn new_task(&mut self) {
+        *self = Self { due: true, ..Self::default() };
+    }
+
+    /// Whether this turn is for the verdict only. After `look` it waits for a screen that shows something else.
+    pub fn now(&mut self, screen: u64) -> bool {
+        let now = self.due && self.done < MOST && (self.done == 0 || screen != self.at);
+        if now {
+            self.done += 1;
+            self.at = screen;
+        }
+        now
+    }
+}
+
+/// Why a call does not run beside the verdict: it was planned before the task was judged. `ran`: the calls of this turn so far.
+pub fn waits(judging: bool, name: &str, ran: &[(ToolCall, String)]) -> Option<&'static str> {
+    let judged = ran.iter().any(|(c, _)| c.name == NAME);
+    (judged || judging && name != NAME).then_some("not run: this turn is for the verdict only. The next turn is for the steps.")
+}
+
+/// What the verdict does: the answer to the model, and whether the task ends with a word to the user.
+fn verdict(args: &Value) -> (&'static str, After) {
+    match args["verdict"].as_str().unwrap_or_default() {
+        "not_possible" => ("the user was told, and nothing was done", After::Finish),
+        "unclear" => ("the user was asked, and nothing was done", After::WaitUser),
+        "look" => ("ok. Look for it: scroll, cmd+f, or open it. Change nothing before you have seen it.", After::Continue),
+        _ => ("ok. Do it now, with a call for each step that you are sure of.", After::Continue),
+    }
+}
+
+impl Agent {
+    pub(super) fn assess(&mut self, call: &ToolCall) -> (String, After) {
+        let (said, after) = verdict(&call.args);
+        self.judge.due = call.args["verdict"] == "look";
+        // Never `needs` or `found`: they hold what is on the user's screen.
+        self.log("assess", match call.args["verdict"].as_str() {
+            Some(v @ ("go" | "look" | "unclear" | "not_possible")) => v,
+            _ => "no verdict",
+        });
+        if after != After::Continue {
+            let why = call.args["why"].as_str().map(str::trim).filter(|w| !w.is_empty()).unwrap_or("This can not be done as you asked it.");
+            self.reply(why);
+        }
+        (said.into(), after)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_task_is_judged_first_and_again_only_when_there_is_more_to_see() {
+        let mut j = Judge::default();
+        assert!(!j.now(1), "no task");
+        j.new_task();
+        assert!(j.now(1));
+        // It said `look`: the same screen says nothing new.
+        assert!(!j.now(1) && j.now(2) && j.now(3) && !j.now(4), "and not without end");
+        j.new_task();
+        assert!(j.now(4));
+        j.due = false;
+        assert!(!j.now(5), "it said go");
+    }
+
+    #[test]
+    fn nothing_runs_beside_the_verdict() {
+        let ran = |names: &[&str]| names.iter().map(|n| (ToolCall { id: "c".into(), name: (*n).into(), args: json!({}) }, String::new())).collect::<Vec<_>>();
+        assert!(waits(true, "click", &[]).is_some() && waits(true, NAME, &[]).is_none(), "before it");
+        assert!(waits(true, "click", &ran(&[NAME])).is_some() && waits(false, "fill", &ran(&[NAME])).is_some(), "after it, also when nobody asked for it");
+        assert!(waits(false, "click", &ran(&["click"])).is_none(), "any other turn");
+    }
+
+    #[test]
+    fn only_a_task_that_can_be_done_goes_on() {
+        let end = |v: &str| verdict(&json!({"verdict": v})).1;
+        assert!(end("not_possible") == After::Finish && end("unclear") == After::WaitUser);
+        assert!(end("go") == After::Continue && end("look") == After::Continue && end("") == After::Continue);
+    }
+}

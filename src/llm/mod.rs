@@ -89,6 +89,8 @@ pub struct Request<'a> {
     pub system: &'a str,
     pub messages: &'a [Message],
     pub tools: &'a [ToolSpec],
+    /// The one tool that the answer must call. The others stay in the list, so that the server's cache of it holds.
+    pub force: Option<&'static str>,
 }
 
 pub enum StreamEvent<'a> {

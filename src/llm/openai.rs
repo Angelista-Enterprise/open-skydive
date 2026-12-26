@@ -110,7 +110,7 @@ impl OpenAiCompatible {
                         "name": t.name, "description": t.description, "parameters": t.parameters}})
                 })
                 .collect();
-            body["tool_choice"] = json!("auto");
+            body["tool_choice"] = req.force.map_or(json!("auto"), |name| json!({"type": "function", "function": {"name": name}}));
         }
         body
     }
@@ -513,7 +513,11 @@ mod tests {
             Message::ToolResult { call_id: "c1".into(), name: "click".into(), text: "ok".into() },
         ];
         let t = tools();
-        let body = m.build_body(&Request { system: "sys", messages: &msgs, tools: &t });
+        let body = m.build_body(&Request { system: "sys", messages: &msgs, tools: &t, force: None });
+        assert_eq!(body["tool_choice"], "auto");
+        let forced = m.build_body(&Request { system: "sys", messages: &msgs, tools: &t, force: Some("click") });
+        assert_eq!(forced["tool_choice"]["function"]["name"], "click");
+        assert_eq!(forced["tools"], body["tools"], "the server's cache of the list holds");
         assert_eq!(body["tools"][0]["function"]["name"], "click");
         assert_eq!(body["messages"][2]["tool_calls"][0]["function"]["arguments"], "{\"x\":1}");
         assert_eq!(body["messages"][3]["role"], "tool");
@@ -534,7 +538,7 @@ mod tests {
             Message::user_text("next frame"),
         ];
         let t = tools();
-        let body = m.build_body(&Request { system: "sys", messages: &msgs, tools: &t });
+        let body = m.build_body(&Request { system: "sys", messages: &msgs, tools: &t, force: None });
         assert!(body.get("tools").is_none());
         let sys = body["messages"][0]["content"].as_str().unwrap();
         assert!(sys.contains("<tools>") && sys.contains("\"click\""));

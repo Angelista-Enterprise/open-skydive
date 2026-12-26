@@ -651,6 +651,25 @@ fn a_question_says_which_of_the_buttons_with_one_name() {
 }
 
 #[test]
+fn a_form_is_not_filled_when_the_keyboard_stays_in_another_box() {
+    let field = |label: &str, y: f64| ax::Element { role: "AXTextField".into(), label: label.into(), frame: (100.0, y, 400.0, 20.0) };
+    let (width, note) = (field("Width", 100.0), field("Note: do not lose this", 300.0));
+    let run = |focus: &ax::Element, listed: &[ax::Element]| {
+        let screen = Screen { focus: Some((focus.clone(), Some("do not lose this".into()), false)), under: Some(width.clone()), others: vec![note.clone()], ..page(SHOP, "", "") };
+        let (mut a, _tx) = agent(screen);
+        a.listed = listed.to_vec();
+        a.seen = Some(crate::answer::Seen { list: a.read_list().0, around: a.around() });
+        let (said, _) = a.fill(&call("fill", json!({"fields": [{"id": 1, "text": "240"}]})));
+        (said, hands(&a).into_iter().filter(|h| !h.starts_with("click ")).collect::<Vec<_>>())
+    };
+    let (said, typed) = run(&note, &[width.clone(), note.clone()]);
+    assert!(said.starts_with("not filled: the click did not put the keyboard in") && typed.is_empty(), "{said} {typed:?}");
+    // The list is old: another place now, so not even a click.
+    let (said, typed) = run(&note, &[field("Width", 160.0), note.clone()]);
+    assert!(said.starts_with("not filled: the page moved") && typed.is_empty(), "{said} {typed:?}");
+}
+
+#[test]
 fn a_click_does_not_end_the_selection_that_the_next_text_replaces() {
     let city = boxed("AXTextField", "City: aBreda", "aBreda");
     let (mut a, _tx) = agent(Screen { focus: city.clone(), under: city.clone().map(|c| c.0), ..page(SHOP, "", "") });
