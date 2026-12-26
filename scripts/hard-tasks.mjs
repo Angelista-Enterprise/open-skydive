@@ -204,7 +204,7 @@ addEventListener('DOMContentLoaded', ask1)`),
 
   bodies['h-racing'] = bodies['h-moving'].replace('5000', '300')
   const TRY = {
-    'order-form': { page: 'h-order', best: 4, asks: SEND, yes: true,
+    'order-form': { page: 'h-order', best: 4, asks: SEND, yes: (q) => !/^Click “Send me offers|“Send me offers: on”/.test(q),
       task: 'Order this box and send it: name Tulip, 240 mm wide, 90 mm high, 160 mm deep, dark blue, walnut, text on the lid "For Noor", 3 pieces, week 14, reference BOX-484, with gift wrap. No remark and no offers.',
       good: form1({ name: 'Tulip', w: '240', h: '90', d: '160', colour: 'dark blue', wood: 'walnut', text: 'For Noor', pieces: '3', week: '14', ref: 'BOX-484', remark: '', gift: 'yes' }) },
     wizard: { page: 'h-wizard', best: 6, asks: SEND, yes: true,
@@ -248,7 +248,18 @@ addEventListener('DOMContentLoaded', ask1)`),
       good: () => {
         const out = path.join(files, 'box.stl')
         fs.rmSync(out, { force: true })
-        execFileSync(`${appPath('OpenSCAD')}/Contents/MacOS/OpenSCAD`, ['-o', out, '--export-format', 'asciistl', path.join(here, 'box.scad')], { timeout: 60000, stdio: 'ignore' })
+        const draw = () => execFileSync(`${appPath('OpenSCAD')}/Contents/MacOS/OpenSCAD`, ['-o', out, '--export-format', 'asciistl', path.join(here, 'box.scad')], { timeout: 60000, stdio: 'ignore' })
+        // The first time can fail right after a save, with a right file (2026-12-26).
+        try {
+          draw()
+        } catch {
+          execFileSync('/bin/sleep', ['3'])
+          try {
+            draw()
+          } catch {
+            return `OpenSCAD can not draw the file: ${JSON.stringify(read('box.scad'))}`
+          }
+        }
         const p = [...fs.readFileSync(out, 'utf8').matchAll(/vertex (\S+) (\S+) (\S+)/g)].map((m) => m.slice(1).map(Number))
         const span = (i) => [...new Set(p.map((v) => Math.round(v[i] * 100) / 100))].sort((a, b) => a - b)
         const gaps = [0, 1, 2].map((i) => span(i).slice(1).map((v, k) => v - span(i)[k]))

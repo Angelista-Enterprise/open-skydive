@@ -11,8 +11,9 @@ pub const NAME: &str = "assess";
 /// How often a task is judged: at its start, and again after `look`, when the screen shows more. Each costs 1 to 4 s.
 const MOST: u8 = 3;
 
-/// Said with the list when a turn looked and the screen is the same.
-pub const ALL_THERE: &str = "You looked, and nothing more came: this is all there is.";
+/// Said with the list when a turn looked and the screen is the same. Not with a list that is cut: there it was a lie, and the
+/// model worked out a shelf of 524 from the rows it saw (hard round, 2026-12-26).
+pub const ALL_THERE: &str = "You looked, and nothing more came. What is still not in the list is not there: never work it out or guess it.";
 
 /// The names are in the order of the alphabet, as the model's server sorts them: with the verdict before its reason the
 /// model said go, and then that no pair was under the limit.
@@ -76,6 +77,27 @@ fn verdict(args: &Value) -> (&'static str, After) {
 }
 
 impl Agent {
+    /// Why a click is held: its own reason names another row, or it sends a form that does not fit the words of the task. Said
+    /// once: the same again is meant, and then the owner is asked as always.
+    pub(super) fn second_look(&mut self, call: &ToolCall) -> Option<String> {
+        if call.name != "click" {
+            return None;
+        }
+        let (what, why) = if let Some(why) = crate::textmode::other_row(call, &self.listed) {
+            ("another row", why)
+        } else if let Some(odd) = super::fill::before_send(call, &self.listed, &self.kept.words) {
+            ("the form", format!("not sent yet, hold the form against the task first: {odd}. The task: \u{201c}{}\u{201d}. Correct what is wrong. If all of it is meant so, click again.", self.kept.words))
+        } else {
+            return None;
+        };
+        if self.kept.looked_twice.as_deref() == Some(&why) {
+            return None;
+        }
+        self.kept.looked_twice = Some(why.clone());
+        self.log("second look", what);
+        Some(why)
+    }
+
     pub(super) fn assess(&mut self, call: &ToolCall) -> (String, After) {
         let (said, after) = verdict(&call.args);
         self.judge.due = call.args["verdict"] == "look";

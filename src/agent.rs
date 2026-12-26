@@ -295,6 +295,10 @@ struct Kept {
     /// The open windows the model was told of (`crate::docklane`).
     windows: Vec<docklane::Window>,
     dock: docklane::Link,
+    /// What the owner asked for, in their words.
+    words: String,
+    /// Why a click was held last (`Agent::second_look`): the same again goes through.
+    looked_twice: Option<String>,
     /// What the owner said no to: it is not asked again until they say something.
     refused: Vec<String>,
     /// The model tried one of these again: the task ends.
@@ -1236,6 +1240,7 @@ impl Agent {
                 }));
             }
             if !said.is_empty() {
+                self.kept.words = said.join("\n");
                 self.been.clear();
                 self.kept.refused.clear();
                 self.kept.no_again = false;
@@ -1259,6 +1264,7 @@ impl Agent {
             self.note_private();
             self.seen = None;
             let unseen = self.unseen();
+            let mut cut = false;
             if unseen.is_none() {
                 // They tell of a dialog by its title and its text.
                 parts.extend(self.reflexes.look(cfg.behavior.reflexes).into_iter().map(Part::Text));
@@ -1298,6 +1304,7 @@ impl Agent {
                     .any(|m| matches!(m, Message::ToolResult { text, .. } if crate::answer::answered(text)));
                 let around = self.around();
                 let window = around.window.clone();
+                cut = listed.len() >= crate::textmode::MAX_LISTED;
                 self.seen = Some(crate::answer::Seen { list: listed.clone(), around: around.clone() });
                 // Live: the list part first, so the change line leaves out what its changed lines already say.
                 let mut shown = Vec::new();
@@ -1318,6 +1325,9 @@ impl Agent {
                 }
                 if unreadable {
                     self.frames.push(Part::Text(crate::textmode::UNREADABLE.into()));
+                }
+                if cut {
+                    self.frames.push(Part::Text(crate::textmode::CUT.into()));
                 }
                 self.listed = listed;
                 self.listed_in = window;
@@ -1353,13 +1363,15 @@ impl Agent {
             if let Some(n) = self.nudge.take() {
                 parts.push(Part::Text(n));
             }
-            self.state_key = hash_of(ax::screen_key(None).into_iter().chain(self.listed.iter().map(ax::Element::describe)));
+            // With where the keyboard is: the arrow down through a sheet was called a step that changes nothing (2026-12-26).
+            let focus = self.around.focus.as_ref().map(|f| format!("{} {:?}", f.describe(), f.frame));
+            self.state_key = hash_of(ax::screen_key(None).into_iter().chain(focus).chain(self.listed.iter().map(ax::Element::describe)));
             self.replaying = false;
             // With nothing listed there is nothing to judge by, and a ready text only has to be put in its box.
             let judges = cfg.capture.text_first && !self.listed.is_empty() && self.kept.exact.is_none();
             let judged = if judges { self.judge.now(self.state_key) } else { None };
             self.judging = judged.is_some();
-            if judged == Some(true) {
+            if judged == Some(true) && !cut {
                 parts.push(Part::Text(assess::ALL_THERE.into()));
             }
             self.history.push(Message::User(parts));
@@ -1673,6 +1685,8 @@ impl Agent {
                             self.assess(&c)
                         } else if c.name == fill::NAME && !chat_mode {
                             self.fill(&c)
+                        } else if let Some(why) = (!chat_mode).then(|| self.second_look(&c)).flatten() {
+                            (self.answered(&c, why), After::Continue)
                         } else {
                             self.act(&c, chat_mode)
                         };

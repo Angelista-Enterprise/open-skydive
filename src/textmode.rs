@@ -6,9 +6,11 @@ use crate::ax::Element;
 use crate::llm::{ToolCall, ToolSpec};
 use serde_json::{json, Value};
 
-/// At most this many controls go in one list: a long web page has hundreds, and each costs about 10 tokens. A 4B
-/// model picked a neighbour of the right control on a list of 150 (bench, 2026-12-19).
-pub const MAX_LISTED: usize = 80;
+/// At most this many controls go in one list: a long web page has hundreds, and each costs about 10 tokens. With 80, a page
+/// of 180 rows showed its first 65 and a sheet its first 4 rows, and a 35B made up the rest (hard round, 2026-12-26).
+pub const MAX_LISTED: usize = 160;
+/// Said with a list that is full. Without it the model took the end of the list for the end of the page.
+pub const CUT: &str = "The list is full: there is more in this window than it shows. To find what is not in it, press cmd+f and type its name, or scroll. Never work out or guess what you have not seen.";
 /// Letters of a label in the list: a chat line or a page paragraph is a label too, and the start names it.
 const LABEL_MAX: usize = 60;
 /// The tools of a text turn: the hands and nothing else (no overlay, voice, scripts or memory), so a small model
@@ -18,8 +20,27 @@ const KEEP: [&str; 10] = ["click", "scroll", "type_text", "key", "wait", "open_a
 /// The controls to list: those that act first (buttons, fields, links), plain text after, at most `MAX_LISTED`.
 pub fn lean(elements: Vec<Element>) -> Vec<Element> {
     let mut all = whole(elements);
+    if all.len() > MAX_LISTED {
+        no_far_cells(&mut all);
+    }
     all.truncate(MAX_LISTED);
     all
+}
+
+/// The column and the row of a sheet's cell, by its name: `C7`, or `C7: 827`.
+fn cell(e: &Element) -> Option<(&str, u32, bool)> {
+    let (name, held) = e.label.split_once(": ").unwrap_or((&e.label, ""));
+    let at = name.find(|c: char| c.is_ascii_digit())?;
+    let (column, row) = name.split_at(at);
+    (at <= 3 && at > 0 && column.chars().all(|c| c.is_ascii_uppercase())).then_some(())?;
+    Some((column, row.parse().ok()?, !held.is_empty()))
+}
+
+/// Takes out the empty cells of a sheet that are not in or right below what is filled: they took 60 of 80 places.
+fn no_far_cells(all: &mut Vec<Element>) {
+    let filled: Vec<(String, u32)> = all.iter().filter_map(cell).filter(|c| c.2).map(|(c, r, _)| (c.to_string(), r)).collect();
+    let Some(last) = filled.iter().map(|(_, r)| *r).max() else { return };
+    all.retain(|e| cell(e).is_none_or(|(c, r, held)| held || r <= last + 1 && filled.iter().any(|(f, _)| f == c)));
 }
 
 /// [`lean`] with none left out.
@@ -521,6 +542,29 @@ pub fn which(name: &str, at: (f64, f64), elements: &[Element]) -> Option<String>
     named().any(|o| !o.contains(e.center()) && !e.contains(o.center())).then(|| beside(e, elements))?
 }
 
+/// Of controls with one name, why a click by id is held: its reason fits another row better, or names nothing of its row. The
+/// model gave the id of the drawer from the page before and chose the glass, and with no reason at all it took the expense of
+/// 207 euro for the highest, beside one of 767 (rounds of 2026-12-26). None when the reason fits the row best.
+pub fn other_row(call: &ToolCall, elements: &[Element]) -> Option<String> {
+    let words = |t: &str| t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1 || w.chars().all(|c| c.is_ascii_digit()) && !w.is_empty()).map(String::from).collect::<std::collections::BTreeSet<_>>();
+    let said = words(call.args.get("reason").and_then(Value::as_str).unwrap_or_default());
+    let id = call.args.get("id")?.as_u64()? as usize;
+    // The choices of a page's menu are listed twice, and a click on a row only selects it.
+    let one_of_many = |e: &&Element| crate::ax::actionable(&e.role) && !crate::ax::takes_text(&e.role) && !matches!(e.role.as_str(), "AXMenuItem" | "AXRow" | "AXCell");
+    let e = elements.get(id.checked_sub(1)?).filter(one_of_many)?;
+    let name = crate::ax::state_of(&e.label).0;
+    let mine = which(name, e.center(), elements)?;
+    let rows: Vec<(usize, String)> = elements.iter().enumerate().filter(|(_, o)| o.role == e.role && names(o, name)).filter_map(|(i, o)| Some((i + 1, beside(o, elements)?))).collect();
+    // What each row says tells nothing.
+    let fits = |row: &str| words(row).iter().filter(|w| said.contains(*w) && !rows.iter().all(|(_, r)| words(r).contains(*w))).count();
+    let own = fits(&mine);
+    if let Some((n, row)) = rows.iter().max_by_key(|(_, r)| fits(r)).filter(|(_, r)| fits(r) > own) {
+        return Some(format!("not clicked: [{id}] is at \u{201c}{mine}\u{201d}, and your reason fits [{n}] at \u{201c}{row}\u{201d} better. Click the one that the task asks for."));
+    }
+    let all: Vec<String> = rows.iter().take(12).map(|(n, r)| format!("[{n}] at \u{201c}{r}\u{201d}")).collect();
+    (own == 0).then(|| format!("not clicked: {} controls are named \u{201c}{name}\u{201d}: {}. You gave [{id}]. Which one does the task ask for? Compare them, then click that one and name its row in the reason. If it is on another page, go there first: ids change with each page.", rows.len(), all.join(", ")))
+}
+
 /// What a form sends: its boxes with what they hold (“<name>: <text>”), its menus, and what is ticked. Not a real search field,
 /// nor the address bar. A page picks the names of its boxes, so one that is only called “search” counts. `page`: in a browser,
 /// where its web page is: a button of an extension that says “Has access to this site” came and went, and each yes of the
@@ -892,6 +936,30 @@ mod tests {
         assert_eq!(end_of("Dear Mira,\n\n\nthanks"), "Dear Mira, ⏎ ⏎ thanks");
         assert_eq!((one_line("a  b\r\nc\n").as_str(), one_line("c").as_str(), one_line(" \n\n").as_str()), ("a b ⏎ c ⏎", "c", ""));
         assert!(end_of(&"x".repeat(90)).starts_with('…'));
+    }
+
+    #[test]
+    fn a_click_on_another_row_than_its_reason_names_is_seen() {
+        let row = |y: f64, text: &str| [Element { frame: (0.0, y, 200.0, 20.0), ..el("AXStaticText", text, 0.0) }, Element { frame: (300.0, y, 60.0, 20.0), ..el("AXButton", "Choose", 0.0) }];
+        let page: Vec<Element> = [row(0.0, "clasp, 11 euro, in stock: yes"), row(40.0, "glass, 26 euro, in stock: yes"), row(80.0, "music box, 45 euro, in stock: no")].concat();
+        let on = |id: u64, reason: &str| other_row(&call(json!({"id": id, "target": "Choose", "reason": reason})), &page);
+        assert!(on(4, "selecting the most expensive in-stock part (drawer, 27 euro)").unwrap().contains("You gave [4]"), "a row of the page before");
+        assert!(on(4, "the glass of 26 euro").is_none() && on(2, "the glass of 26 euro").unwrap().contains("fits [4] at “glass, 26 euro"));
+        // No reason names no row. With one control of that name none is needed.
+        assert!(on(4, "").is_some() && other_row(&call(json!({"id": 2, "target": "Choose", "reason": "x y"})), &page[..2]).is_none());
+        let people: Vec<Element> = [row(0.0, "Mira Bakker, paint, 230 euro"), row(40.0, "Sam de Wit, paint, 230 euro"), row(80.0, "Mira Bakker, glue, 45 euro")].concat();
+        let on = |id: u64| other_row(&call(json!({"id": id, "target": "Choose", "reason": "Approving Mira Bakker's paint expense only"})), &people).is_some();
+        assert_eq!([on(2), on(4), on(6)], [false, true, true], "half of the words is another row");
+    }
+
+    #[test]
+    fn a_full_sheet_shows_its_filled_part_and_the_row_below() {
+        let held = |c: char, r: u32| "ABC".contains(c) && r <= 6;
+        let sheet: Vec<Element> = (1..=15u32).flat_map(|r| ('A'..='T').map(move |c| (c, r))).map(|(c, r)| el("AXTextField", &if held(c, r) { format!("{c}{r}: 9") } else { format!("{c}{r}") }, f64::from(r) * 20.0)).collect();
+        let got = lean(sheet);
+        assert!(got.len() == 21 && got.iter().any(|e| e.label == "C7") && !got.iter().any(|e| e.label == "D1"), "{}", got.len());
+        let few = lean(vec![el("AXTextField", "D1", 0.0), el("AXTextField", "A1: 9", 20.0)]);
+        assert_eq!(few.len(), 2, "a short list keeps them all");
     }
 
     #[test]

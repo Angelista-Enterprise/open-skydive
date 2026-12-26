@@ -235,7 +235,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "blender_script",
-            description: "Build or change a 3D model in Blender with one complete bpy script (runs in a background Blender from an empty scene, then opens in Material Preview). Name every object, give each a Principled BSDF material. Only bpy, bmesh, math, mathutils, random, colorsys; no files, no bpy.ops.wm. On an error you get the traceback: fix and resend the whole script; do the same to change the model. For a character, use_skill \"blender\" first.",
+            description: "Build or change a 3D model in Blender with one complete bpy script (runs in a background Blender from an empty scene, then opens in Material Preview). Metres, z is up. Name every object, give each a Principled BSDF material. Only bpy, bmesh, math, mathutils, random, colorsys; no files, no bpy.ops.wm. On an error (you get the traceback) or for a change, resend the whole script. For a character, use_skill \"blender\" first.",
             parameters: json!({"type": "object", "properties": {
                 "code": {"type": "string"},
                 "title": {"type": "string"}

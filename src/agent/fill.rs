@@ -43,6 +43,54 @@ fn is_menu(e: &Element) -> bool {
     matches!(e.role.as_str(), "AXPopUpButton" | "AXMenuButton")
 }
 
+/// A field of a form as (its name, what it holds). None for anything else.
+fn field(e: &Element) -> Option<(&str, &str)> {
+    match e.role.as_str() {
+        "AXCheckBox" | "AXSwitch" | "AXToggle" => e.label.rsplit_once(": "),
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXPopUpButton" if e.label != "empty" => Some(e.label.split_once(": ").unwrap_or((&e.label, ""))),
+        _ => None,
+    }
+}
+
+/// What of a form does not fit the words of the task: the model forgot a colour and ticked “Send me offers” where the task
+/// said no offers, and sent it (hard round, 2026-12-26). With `held` also a text that the task does not have. Empty when all fits.
+fn odd<'a>(form: impl Iterator<Item = &'a Element>, task: &str, held: bool) -> String {
+    let words = |t: &str| t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
+    let said = words(task);
+    // By how a word begins: “offer” for “offers”.
+    let among = |name: &str, said: &[String]| {
+        words(name).iter().filter(|w| w.len() > 3).any(|w| said.iter().any(|s| s.len() > 3 && (s.starts_with(w.as_str()) || w.starts_with(s.as_str()))))
+    };
+    let no = |name: &str| said.iter().enumerate().any(|(i, w)| matches!(w.as_str(), "no" | "not" | "without" | "geen" | "niet" | "zonder") && among(name, &said[i + 1..said.len().min(i + 4)]));
+    let whole = format!(" {} ", said.join(" "));
+    form.filter_map(|e| Some((e, field(e)?)))
+        .filter_map(|(e, (name, holds))| match e.role.as_str() {
+            "AXCheckBox" | "AXSwitch" | "AXToggle" if !holds.starts_with("on") => None,
+            "AXCheckBox" | "AXSwitch" | "AXToggle" if no(name) => Some(format!("\u{201c}{name}\u{201d} is on, and the task says no to it")),
+            "AXCheckBox" | "AXSwitch" | "AXToggle" => (!among(name, &said)).then(|| format!("\u{201c}{name}\u{201d} is on, and the task does not ask for it")),
+            _ if holds.is_empty() => (!no(name)).then(|| format!("\u{201c}{name}\u{201d} is empty")),
+            _ => (held && !holds.contains('\u{2026}') && !whole.contains(&format!(" {} ", words(holds).join(" ")))).then(|| format!("\u{201c}{name}\u{201d} holds \u{201c}{holds}\u{201d}, which is not in the words of the task")),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// What does not fit in the form that the button of a click sends: from its first box down to the button.
+pub(super) fn before_send(call: &ToolCall, listed: &[Element], task: &str) -> Option<String> {
+    let b = listed.get((call.args["id"].as_u64()? as usize).checked_sub(1)?).filter(|e| e.role == "AXButton")?;
+    let named = name(b);
+    if !(crate::guard::submits_typed(named, || true) || crate::guard::risky_click(named)) {
+        return None;
+    }
+    let y = |e: &Element| e.center().1;
+    // The address bar of a browser stands above the page.
+    let first = |e: &&Element| ax::takes_text(&e.role) && field(e).is_some_and(|(_, h)| !crate::guard::address(h));
+    let top = listed.iter().filter(first).map(y).min_by(f64::total_cmp)?;
+    let form: Vec<&Element> = listed.iter().filter(|e| field(e).is_some() && (top..=y(b)).contains(&y(e))).collect();
+    // One box and its button is a message, and the owner reads that.
+    (form.len() > 1).then(|| odd(form.into_iter(), task, true)).filter(|o| !o.is_empty())
+}
+
 /// The calls of each field, with the field. An error when one of them is no field: then nothing runs.
 fn steps(call: &ToolCall, listed: &[Element]) -> Result<Vec<(Element, Vec<ToolCall>)>, String> {
     // A small model gives the list as text now and then.
@@ -71,7 +119,7 @@ fn steps(call: &ToolCall, listed: &[Element]) -> Result<Vec<(Element, Vec<ToolCa
                 (r, None) if ax::takes_text(r) => return Err(format!("error: {} needs a text; nothing was filled", e.describe())),
                 // By the state it must have, not as a switch: for "no offers" the model named the box of the offers, and a
                 // click there had ticked it (2026-12-26).
-                (r @ ("AXCheckBox" | "AXSwitch" | "AXToggle" | "AXRadioButton"), _) => {
+                (r @ ("AXCheckBox" | "AXSwitch" | "AXToggle" | "AXRadioButton"), text) => {
                     let state = ax::state_of(&e.label).1;
                     let has = |s: &str| state.split(", ").any(|w| w == s);
                     let is = has("on") || has("selected");
@@ -84,6 +132,8 @@ fn steps(call: &ToolCall, listed: &[Element]) -> Result<Vec<(Element, Vec<ToolCa
                         "false" => Some(false),
                         _ => None,
                     });
+                    // An option given by its name: "text": "walnut".
+                    let on = on.or_else(|| (r == "AXRadioButton" && text.is_some_and(|t| t.eq_ignore_ascii_case(name(&e)))).then_some(true));
                     match on {
                         Some(on) if on == is => vec![],
                         // One option goes off when another is chosen.
@@ -109,6 +159,15 @@ impl Agent {
             Err(e) => return (e, After::Continue),
         };
         let count = fields.len();
+        let all: Vec<Element> = fields.iter().map(|(e, _)| e.clone()).collect();
+        let y = |e: &Element| e.center().1;
+        let (top, end) = all.iter().map(y).fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(v), b.max(v)));
+        let task = self.kept.words.clone();
+        // What stands between the filled fields.
+        let check = |now: &[Element]| match odd(now.iter().filter(|e| (top..=end).contains(&y(e))), &task, false) {
+            o if o.is_empty() => o,
+            o => format!("\nThis does not fit the task yet: {o}."),
+        };
         let mut said = Vec::new();
         // What ran before is said first, else the refusal: the stuck guard counts a call by how its result begins.
         let ends = |said: Vec<String>, why: String, left: usize| {
@@ -141,6 +200,11 @@ impl Agent {
                 let (r, after) = self.act(&c, false);
                 let refused = crate::answer::refused(crate::answer::detail(&r)) || r.starts_with(crate::answer::NOT_RUN);
                 if refused || self.confirmed || after != After::Continue {
+                    // The last one, and it ran: the owner was asked about it.
+                    if !refused && left == 0 {
+                        let now = self.seen.as_ref().map(|s| s.list.clone()).unwrap_or_default();
+                        return (ends(said, format!("{r}\nThat was for {name}.{}", check(&now)), left), after);
+                    }
                     return (ends(said, format!("{r}\nThat was for {name}."), left), after);
                 }
             }
@@ -148,7 +212,8 @@ impl Agent {
                 said.push(format!("filled {name}"));
             }
         }
-        (format!("ok; {}. The next list shows what they hold.", said.join("; ")), After::Continue)
+        let now = self.seen.as_ref().map(|s| s.list.clone()).unwrap_or_default();
+        (format!("ok; {}. The next list shows what they hold.{}", said.join("; "), check(&now)), After::Continue)
     }
 }
 
@@ -173,6 +238,22 @@ mod tests {
         assert!(!keys(Some(at("Name: Tulip", 20.0))) && !keys(Some(at("Height", 58.0))) && !keys(None), "in another box, or in none");
     }
 
+    #[test]
+    fn a_form_that_does_not_fit_the_task_is_held_before_it_goes_out() {
+        let task = "Order this box and send it: name Tulip, 240 mm wide, dark blue, week 14, with gift wrap. No remark and no offers.";
+        let form = |colour: &str, offers: &str, week: &str| {
+            let of = [("AXTextField", "Address and search bar: 127.0.0.1:8798/?1"), ("AXTextField", "Name of the box: Tulip"), ("AXTextField", "Width in mm: 240"), ("AXPopUpButton", colour), ("AXTextField", week), ("AXTextField", "Remark"), ("AXCheckBox", "Gift wrap: on"), ("AXCheckBox", offers), ("AXButton", "Send"), ("AXTextField", "Below it")];
+            of.iter().enumerate().map(|(i, (r, l))| Element { frame: (10.0, i as f64 * 30.0, 200.0, 20.0), ..el(r, l) }).collect::<Vec<_>>()
+        };
+        let send = |id: u64, l: &[Element]| before_send(&ToolCall { id: "c".into(), name: "click".into(), args: json!({"id": id}) }, l, task);
+        assert_eq!(send(9, &form("Colour: dark blue", "Send me offers: off", "Week: 14")), None, "all of it fits");
+        let said = send(9, &form("Colour", "Send me offers: on", "Week: 15")).unwrap();
+        assert_eq!(said, "“Colour” is empty; “Week” holds “15”, which is not in the words of the task; “Send me offers” is on, and the task says no to it");
+        assert_eq!(send(7, &form("Colour", "Send me offers: on", "Week")), None, "no button");
+        // A message box and its button.
+        assert_eq!(send(2, &[el("AXTextField", "Message: done"), Element { frame: (10.0, 40.0, 20.0, 10.0), ..el("AXButton", "Send") }]), None);
+    }
+
     fn plan(fields: Value) -> Result<Vec<Vec<String>>, String> {
         let listed = [el("AXTextField", "Width"), el("AXCheckBox", "Gift wrap: off"), el("AXButton", "Send"), el("AXRadioButton", "oak: selected"), el("AXRadioButton", "walnut"), el("AXPopUpButton", "Colour"), el("AXCheckBox", "All parts: mixed"), el("AXCheckBox", "Offers")];
         let call = ToolCall { id: "c".into(), name: NAME.into(), args: json!({"fields": fields}) };
@@ -195,6 +276,7 @@ mod tests {
         assert_eq!(plan(json!([{"id": 6, "text": "red"}, {"id": 1, "text": "a"}])).unwrap(), [vec![], typed.clone()], "a menu does not stop the rest");
         // As it is already: no click, which would switch it.
         assert_eq!(plan(json!([{"id": 2, "on": "false"}, {"id": 4, "on": true}])).unwrap(), [vec![], Vec::<String>::new()]);
+        assert_eq!(plan(json!([{"id": 5, "text": "Walnut"}])).unwrap(), [vec!["click".to_string()]], "an option by its name");
         assert_eq!(plan(json!("[{\"id\": \"1\", \"text\": \"a\"}]")).unwrap(), [typed]);
         // One bad field and none of them runs.
         for bad in [json!([{"id": 1, "text": "a"}, {"id": 3}]), json!([{"id": 9}]), json!([{"id": 0}]), json!([{"id": 1}]), json!([]), json!(null), json!([{"id": 2}]), json!([{"id": 2, "text": ""}]), json!([{"id": 4, "on": false}]), json!([{"id": 7, "on": false}]), json!([{"id": 8, "on": true}])] {
