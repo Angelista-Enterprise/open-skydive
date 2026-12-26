@@ -4,7 +4,7 @@
 //   node scripts/screen-round.mjs [--times 3] [--only send-no,approve-yes]
 //   node scripts/screen-round.mjs --hard try         the harder tasks (hard-tasks.mjs): try, choose or hidden
 //
-// OSD_MODEL_URL and OSD_MODEL name the model; OSD_CONFIG is a file with more settings (tools of other programs).
+// OSD_APP is the test app when it is not in target; OSD_MODEL_URL and OSD_MODEL name the model; OSD_CONFIG is a file with more settings (tools of other programs).
 // A question that a task does not expect gets a no and ends the round, and so does a window outside the round.
 // Take your hands off the mouse: the hands wait while you use it. Cmd+Shift+Space ends the task and the round.
 
@@ -20,7 +20,7 @@ const times = Number(arg('--times', 3))
 const hard = arg('--hard', '')
 const only = arg('--only', '').split(',').filter(Boolean)
 const repo = path.resolve(import.meta.dirname, '..')
-const app = path.join(repo, 'target/Open Skydive Test.app/Contents/MacOS/open-skydive')
+const app = path.join(process.env.OSD_APP ?? path.join(repo, 'target/Open Skydive Test.app'), 'Contents/MacOS/open-skydive')
 const dir = '/private/tmp/osd-round'
 const files = path.join(dir, 'files')
 const sock = path.join(dir, 'data/bridge.sock')
