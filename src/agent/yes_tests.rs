@@ -578,6 +578,90 @@ fn a_click_from_the_list_never_lands_in_a_window_of_another_app() {
     }
 }
 
+/// An agent with a task in the background, in the window of `on`.
+fn behind(on: Screen) -> (Agent, Sender<AgentCmd>) {
+    let window = on.window;
+    let made = agent(on);
+    ax::work_in_background(Some(Some((1, window))));
+    made
+}
+
+#[test]
+fn a_task_in_the_background_never_uses_the_pointer_or_a_key() {
+    let button = el("AXButton", "Next").unwrap();
+    // Also with a press that fails, and with one that finds nothing.
+    for presses in [None, Some(Err(ax::REFUSED)), Some(Err("nothing there"))] {
+        let on = Screen { under: Some(button.clone()), presses, focus: boxed("AXTextArea", "Text", ""), ..page(SHOP, "", "") };
+        let steps = [
+            click(),
+            call("click", json!({"id": 1})),
+            call("click", json!({"x": 500, "y": 500, "button": "right"})),
+            call("click", json!({"x": 500, "y": 500, "clicks": 2})),
+            call("move_mouse", json!({"x": 500, "y": 500})),
+            call("scroll", json!({"x": 500, "y": 500, "dy": 3})),
+            call("drag", json!({"x1": 500, "y1": 500, "x2": 600, "y2": 500})),
+            call("open_url", json!({"url": "https://puzzlebox-studio.example/"})),
+            call("quit_app", json!({"name": "Safari"})),
+            call("look", json!({})),
+            key("enter"),
+            key("cmd+v"),
+            key("cmd+a"),
+            typed("BOX-484 is ready"),
+            typed("BOX-484 is ready\n"),
+        ];
+        for step in &steps {
+            let (mut a, tx) = behind(on.clone());
+            a.listed = vec![button.clone()];
+            let ((said, _), _) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(step));
+            assert!(hands(&a).is_empty() && !a.want_look, "{step:?}: {said} {:?}", hands(&a));
+            // The lock itself, whatever the step is: the ways that go straight to the hands.
+            let c = a.ctl.as_mut().unwrap();
+            assert!(c.click_at(500, 500, enigo::Button::Left, 1).is_err() && c.move_instant(500, 500).is_err() && c.key_combo("tab").is_err() && c.type_text("a").is_err());
+            assert!(hands(&a).is_empty(), "{:?}", hands(&a));
+        }
+    }
+}
+
+#[test]
+fn a_task_in_the_background_presses_and_types_and_its_send_still_asks() {
+    let next = el("AXButton", "Next").unwrap();
+    let (mut a, tx) = behind(Screen { under: Some(next.clone()), presses: Some(Ok(())), ..page(SHOP, "", "") });
+    a.listed = vec![next];
+    let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&call("click", json!({"id": 1}))));
+    assert!(said.starts_with("ok; clicked") && asked.is_empty(), "{said} {asked:?}");
+
+    let (mut a, tx) = behind(slack());
+    let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&typed("BOX-484 is ready\n")));
+    assert!(said.starts_with("ok; ") && said.contains("is not pressed") && asked.is_empty(), "{said} {asked:?}");
+
+    let send = el("AXButton", "Send").unwrap();
+    for yes in [true, false] {
+        let on = Screen { under: Some(send.clone()), presses: Some(Ok(())), focus: boxed("AXTextArea", "Message to Mira Bakker", "BOX-484 is ready"), ..slack() };
+        let (mut a, tx) = behind(on);
+        a.listed = vec![send.clone()];
+        let ((said, _), asked) = with_owner(&mut a, &tx, Some(yes), |a| a.execute_inner(&call("click", json!({"id": 1}))));
+        assert!(asked.len() == 1 && asked[0].waits && said.starts_with("ok; clicked") == yes, "{yes}: {said} {asked:?}");
+    }
+}
+
+#[test]
+fn a_task_in_the_background_leaves_the_owner_s_text_alone() {
+    let on = |held: &str| Screen { focus: boxed("AXTextArea", "Message to Mira Bakker", held), ..slack() };
+    let (mut a, _tx) = behind(on("Dear Mira, I wrote this"));
+    for step in [typed("BOX-484 is ready"), typed("Dear")] {
+        assert_eq!(a.execute_inner(&step).0, guard::THEIRS);
+    }
+    a.kept.exact = Some("BOX-484 is ready".into());
+    assert_eq!(a.execute_inner(&typed("EXACT_TEXT")).0, guard::THEIRS);
+    // Its own text of this task is no reason to stop.
+    let (mut a, _tx) = behind(on(""));
+    assert!(a.execute_inner(&typed("BOX-484 is ready")).0.starts_with("ok; "));
+    assert!(a.execute_inner(&typed(" for the lid")).0.starts_with("ok; "));
+    // The owner wrote in it after that.
+    show(on("BOX-484 is ready for the lid. And this is mine"));
+    assert_eq!(a.execute_inner(&typed("BOX-484")).0, guard::THEIRS);
+}
+
 #[test]
 fn a_press_that_closes_its_own_panel_is_not_clicked_again() {
     let cancel = el("AXButton", "Cancel").unwrap();

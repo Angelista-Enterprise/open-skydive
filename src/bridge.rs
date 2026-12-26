@@ -99,7 +99,7 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
                 Ok(w) if still() && last(&mut lines) && still() => {
                     hello = Some(w.clone());
                     // `finger`: a yes that Gnomon's own card took by finger or password counts here.
-                    json!({"ok": true, "v": 1, "word": w, "finger": true})
+                    json!({"ok": true, "v": 1, "word": w, "finger": true, "background": cfg!(target_os = "macos")})
                 }
                 Ok(_) => json!({"error": "wait for the answer to hello"}),
                 Err(e) => json!({"error": format!("no word: {e}")}),
@@ -349,6 +349,14 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             if text.is_empty() {
                 return json!({"error": "give the task as text"});
             }
+            // `window`: its number, as Docklane knows it.
+            let given = |k: &str| req.get(k).filter(|v| !v.is_null());
+            let background = match (given("mode").map(Value::as_str), given("window").map(Value::as_u64)) {
+                (None | Some(Some("drive")), _) => None,
+                (Some(Some("background")), None) if cfg!(target_os = "macos") => Some(None),
+                (Some(Some("background")), Some(Some(id))) if cfg!(target_os = "macos") && id <= u32::MAX.into() => Some(Some(id as u32)),
+                _ => return json!({"error": "mode is drive or background, and window is the number of a window"}),
+            };
             // Checked and claimed under one lock: two connections at once
             // can't both get through.
             let mut last = LAST_TASK.lock();
@@ -363,6 +371,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             *shared.placed.lock() = exact.map(|_| crate::place::Placed::No);
             *shared.window.lock() = None;
             *shared.ended.lock() = None;
+            *shared.background.lock() = background;
             let _ = agent.send(AgentCmd::FromApp(text, exact.map(|e| crate::place::Exact(e.into()))));
             let mut reply = json!({"ok": true, "note": "started; poll skydive_status", "done": done});
             if exact.is_some() {
@@ -402,6 +411,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 "feed": feed,
                 "notices": notices
             });
+            reply["mode"] = json!(if crate::ax::background().is_some() { "background" } else { "drive" });
             if reply["working"] == true {
                 reply["task"] = json!(task_id(shared));
             }
@@ -719,6 +729,35 @@ mod tests {
         let r = run(json!({"op": "run_task", "text": "open LinkedIn"}));
         assert!(r["ok"] == true && r.get("exact").is_none(), "{r}");
         assert!(status().get("placed").is_none(), "the next task has no text");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_task_drives_unless_it_is_asked_to_work_in_the_background() {
+        let mut cfg = crate::config::Config::default();
+        cfg.behavior.allow_other_apps = true;
+        let shared = crate::shared::Shared::new(cfg);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let _one = TASKS.lock();
+        let run = |more: Value| {
+            ended();
+            let mut req = json!({"op": "run_task", "text": "open LinkedIn"});
+            req.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            handle(&shared, &tx, &req)
+        };
+        for (more, is) in [
+            (json!({"mode": "background", "window": 412}), Some(Some(412))),
+            (json!({}), None),
+            (json!({"mode": "background"}), Some(None)),
+            (json!({"mode": "drive"}), None),
+        ] {
+            assert_eq!(run(more.clone())["ok"], true, "{more}");
+            assert!(*shared.background.lock() == is && rx.try_recv().is_ok(), "{more}");
+        }
+        // What is not understood never becomes Drive.
+        for bad in [json!({"mode": "Background"}), json!({"mode": 1}), json!({"mode": "background", "window": "412"}), json!({"mode": "background", "window": -1})] {
+            assert!(run(bad.clone())["error"].is_string() && rx.try_recv().is_err(), "{bad}");
+        }
     }
 
     #[test]

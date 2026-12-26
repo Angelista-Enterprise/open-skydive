@@ -81,6 +81,11 @@ impl Known {
         self.mine.extend(Some(text.trim().to_string()).filter(|t| !t.is_empty()));
     }
 
+    /// Whether `held` is nothing but what the agent typed in this task.
+    pub fn all_mine(&self, held: &str) -> bool {
+        self.mine.iter().fold(held.to_string(), |left, own| left.replace(own, "")).trim().is_empty()
+    }
+
     /// Whether the task that runs typed something.
     pub fn typed(&self) -> bool {
         self.in_task
@@ -417,7 +422,16 @@ impl Controller {
     // They take the `backend` field by reference rather than `&mut self`,
     // because the callers hold a BusyGuard, which borrows `self.shared`.
 
+    /// The one lock of a task in the background: the pointer and the keys are the owner's. Each input passes here last.
+    fn drives() -> Result<()> {
+        if ax::background().is_some() {
+            bail!(guard::NEEDS_DRIVE);
+        }
+        Ok(())
+    }
+
     fn raw_move(backend: &mut Backend, x: i32, y: i32) -> Result<()> {
+        Self::drives()?;
         match backend {
             Backend::Enigo(enigo) => enigo
                 .move_mouse(x, y, Coordinate::Abs)
@@ -436,6 +450,7 @@ impl Controller {
     }
 
     fn raw_button(backend: &mut Backend, button: Button, direction: Direction) -> Result<()> {
+        Self::drives()?;
         match backend {
             Backend::Enigo(enigo) => enigo
                 .button(button, direction)
@@ -467,6 +482,7 @@ impl Controller {
         button: Button,
         count: u32,
     ) -> Result<()> {
+        Self::drives()?;
         match backend {
             Backend::Enigo(enigo) => fast::click(enigo, x, y, button, count),
             #[cfg(target_os = "linux")]
@@ -483,6 +499,7 @@ impl Controller {
     }
 
     fn raw_scroll(backend: &mut Backend, dx: i32, dy: i32) -> Result<()> {
+        Self::drives()?;
         match backend {
             Backend::Enigo(enigo) => {
                 if dy != 0 {
@@ -511,6 +528,7 @@ impl Controller {
     }
 
     fn raw_key(backend: &mut Backend, key: Key, direction: Direction) -> Result<()> {
+        Self::drives()?;
         match backend {
             Backend::Enigo(enigo) => enigo
                 .key(key, direction)
@@ -536,6 +554,7 @@ impl Controller {
     }
 
     fn raw_text(backend: &mut Backend, text: &str) -> Result<()> {
+        Self::drives()?;
         match backend {
             Backend::Enigo(enigo) => enigo.text(text).map_err(|e| anyhow!("type: {e}")),
             #[cfg(target_os = "linux")]
@@ -749,6 +768,19 @@ impl Controller {
     pub fn enter<T>(&mut self, text: &str, by: impl FnOnce(&str) -> Option<T>) -> Result<Option<T>> {
         self.gate(Input::Text(text), None)?;
         Ok(by(text))
+    }
+
+    /// Puts the keyboard of the app in a text box of a task in the background. False: it did not take it.
+    pub fn focus(&mut self, e: &ax::Element) -> Result<bool> {
+        let (x, y) = ax::spot(e);
+        self.gate_click(x.round() as i32, y.round() as i32, 1)?;
+        Ok(ax::keyboard_in(e))
+    }
+
+    /// Selects all of the box with the keyboard, for a task in the background.
+    pub fn select_all(&mut self) -> Result<bool> {
+        self.gate(Input::Key("cmd+a"), None)?;
+        Ok(ax::select_all())
     }
 
     /// Types the next piece of `rest` and takes it off: the text up to a line break or a tab, or that one key. Each

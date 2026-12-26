@@ -686,7 +686,7 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near,
+    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near, put, real_pid_at, select_all, window_for,
     named_on_screen, on_top, press, reached, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list, window_title,
 };
 #[cfg(not(target_os = "macos"))]
@@ -698,6 +698,32 @@ pub fn window_list() -> (Vec<Element>, bool) {
 pub fn grip(e: &Element) -> (f64, f64) {
     let name = matches!(e.role.as_str(), "AXRow" | "AXCell").then(|| grip_in(e, &window_list().0));
     name.filter(|&p| reaches(e, p)).unwrap_or_else(|| spot(e))
+}
+
+/// Where a task in the background works: the process and the number of its window. Some(None): it has none yet.
+pub type Task = Option<Option<(i32, u32)>>;
+
+#[cfg(not(test))]
+static TASK: std::sync::Mutex<Task> = std::sync::Mutex::new(None);
+// Each test has its own thread and its own screen.
+#[cfg(test)]
+thread_local!(static TASK: std::sync::Mutex<Task> = const { std::sync::Mutex::new(None) });
+
+/// From now on every look goes to that window and no longer to the one in front, and the hands use no pointer and no key
+/// (`Controller`). None: as always.
+pub fn work_in_background(task: Task) {
+    with_task(|t| *t = task);
+}
+
+pub fn background() -> Task {
+    with_task(|t| *t)
+}
+
+fn with_task<T>(f: impl FnOnce(&mut Task) -> T) -> T {
+    #[cfg(not(test))]
+    return f(&mut TASK.lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(test)]
+    TASK.with(|t| f(&mut t.lock().unwrap()))
 }
 
 /// Whether a window of another app than the one that the list was read from takes a click at (x, y). A row below the edge of
@@ -877,6 +903,22 @@ pub fn uncover(_: &Element) -> Result<(), String> {
 #[cfg(not(target_os = "macos"))]
 pub fn insert(_: &str) -> bool {
     false
+}
+#[cfg(not(target_os = "macos"))]
+pub fn put(_: &str) -> bool {
+    false
+}
+#[cfg(not(target_os = "macos"))]
+pub fn select_all() -> bool {
+    false
+}
+#[cfg(not(target_os = "macos"))]
+pub fn real_pid_at(_: f64, _: f64) -> Option<i32> {
+    None
+}
+#[cfg(not(target_os = "macos"))]
+pub fn window_for(_: Option<u32>, _: Option<i32>) -> Option<(i32, u32)> {
+    None
 }
 #[cfg(not(target_os = "macos"))]
 pub fn keyboard_in(_: &Element) -> bool {
@@ -1261,7 +1303,7 @@ mod mac {
     /// part under the last click, so `5 March 2027` typed there is lost). What it holds then. None: not such a field,
     /// or no date in `text`.
     pub fn set_when(text: &str) -> Option<String> {
-        let f = attr(focused_app()?.0, "AXFocusedUIElement").filter(|f| !kept_out(f))?;
+        let f = focused_element().filter(|f| !kept_out(f))?;
         let (now, date) = date_field(f.0)?;
         let at = super::when(text, now, date, day_first())?.and_local_timezone(chrono::Local).earliest()?;
         let key = cfstr("AXValue");
@@ -1503,7 +1545,99 @@ mod mac {
         if unsafe { AXUIElementGetPid(app.0, &mut pid) } == 0 && pid > 0 && wake(pid) {
             std::thread::sleep(Duration::from_millis(150));
         }
-        Some(read(attr(app.0, "AXFocusedUIElement")?.0))
+        Some(read(focused_element()?.0))
+    }
+
+    /// The control with the keyboard of the app to work in. Of a task in the background only in its own window: another
+    /// window of that app is the owner's.
+    fn focused_element() -> Option<Owned> {
+        let e = attr(focused_app()?.0, "AXFocusedUIElement")?;
+        match super::background() {
+            None => Some(e),
+            Some(task) => in_window(&e, task?.1).then_some(e),
+        }
+    }
+
+    fn in_window(e: &Owned, id: u32) -> bool {
+        attr(e.0, "AXWindow").and_then(|w| window_id(w.0)).or_else(|| window_id(e.0)) == Some(id)
+    }
+
+    /// Selects all of the text box with the keyboard, with no key.
+    pub fn select_all() -> bool {
+        #[link(name = "ApplicationServices", kind = "framework")]
+        unsafe extern "C" {
+            fn AXValueCreate(kind: u32, value: *const c_void) -> CFTypeRef;
+        }
+        const AX_RANGE: u32 = 4;
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return s.focus.is_some();
+        }
+        let Some(f) = focused_element().filter(|f| !kept_out(f) && super::takes_text(&role_of(f.0))) else { return false };
+        let read = |n: &str| attr(f.0, n).and_then(|v| string_of(v.0)).unwrap_or_default();
+        let all = read("AXValue");
+        let range = [0isize, all.encode_utf16().count() as isize];
+        let key = cfstr("AXSelectedTextRange");
+        // SAFETY: a CFRange is two of these numbers; the value is owned here, and `f` and `key` are live.
+        unsafe {
+            let v = Owned(AXValueCreate(AX_RANGE, range.as_ptr().cast()));
+            AXUIElementSetAttributeValue(f.0, key.0, v.0);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        read("AXSelectedText") == all
+    }
+
+    /// Puts `text` in the text box with the keyboard, in place of what is selected there, with no key and no clipboard. False:
+    /// the box does not hold it after that.
+    pub fn put(text: &str) -> bool {
+        #[cfg(test)]
+        if let Some(mut s) = super::made_up::screen() {
+            let Some((_, held, _)) = &mut s.focus else { return false };
+            held.get_or_insert_default().push_str(text);
+            super::made_up::show(s);
+            return true;
+        }
+        let Some(f) = focused_element().filter(|f| !kept_out(f) && super::takes_text(&role_of(f.0))) else { return false };
+        if attr_string(f.0, "AXSubrole").as_deref() == Some("AXSecureTextField") {
+            return false;
+        }
+        let read = |n: &str| attr(f.0, n).and_then(|v| string_of(v.0)).unwrap_or_default();
+        let was = read("AXValue");
+        let holds = || {
+            (0..20).any(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                let now = read("AXValue");
+                now.contains(text) && (now != was || was == text)
+            })
+        };
+        // SAFETY: `f`, the key and the text are live owned references.
+        let set = |n: &str, v: &str| settable(f.0, n) && unsafe { AXUIElementSetAttributeValue(f.0, cfstr(n).0, cfstr(v).0) } == 0;
+        let picked = read("AXSelectedText");
+        if set("AXSelectedText", text) && holds() {
+            return true;
+        }
+        // The whole box, only when nothing else is in it: where the caret is cannot be known here.
+        (was.trim().is_empty() || picked == was) && read("AXValue") == was && set("AXValue", text) && holds()
+    }
+
+    /// The process and the window that a task in the background gets: window `id`, or the main one of process `pid`.
+    pub fn window_for(id: Option<u32>, pid: Option<i32>) -> Option<(i32, u32)> {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return Some((1, s.window));
+        }
+        if let Some(id) = id {
+            return Some((owner(id)?, id));
+        }
+        // SAFETY: creates an owned AXUIElement for a process id; released on drop.
+        let app = Owned(unsafe { AXUIElementCreateApplication(pid?) });
+        let w = attr(app.0, "AXMainWindow").or_else(|| attr(app.0, "AXFocusedWindow")).or_else(|| children(app.0).into_iter().find(|c| role_of(c.0) == "AXWindow"))?;
+        Some((pid?, window_id(w.0)?))
+    }
+
+    /// The process whose window takes a click at the owner's pointer, whatever a task in the background works in.
+    pub fn real_pid_at(x: f64, y: f64) -> Option<i32> {
+        pid_there(x, y)
     }
 
     /// A control, its text, and whether it is a password field.
@@ -1546,7 +1680,8 @@ mod mac {
         let Some(app) = focused_app() else { return false };
         let (x, y) = target.center();
         // Asked of one app, not of the whole screen, it is what that app has there, whatever lies over it.
-        let Some(mut cur) = hit_in(&app, x, y) else { return false };
+        let hit = if super::background().is_some() { raw_at(x, y) } else { hit_in(&app, x, y) };
+        let Some(mut cur) = hit else { return false };
         for _ in 0..6 {
             if role_of(cur.0) == target.role && frame(cur.0).is_some_and(|f| super::same_frame(f, target.frame)) {
                 let key = cfstr("AXFocused");
@@ -1583,11 +1718,11 @@ mod mac {
             Some((x, y)) => hit(x, y).filter(|h| pid_of(h.0) == Some(pid)).or_else(|| hit_in(&app, x, y)).map(|h| holder(&h)),
             None => {
                 wake(pid);
-                attr(app.0, "AXFocusedUIElement")
+                focused_element()
             }
         };
         let win = e.as_ref().and_then(|e| attr(e.0, "AXWindow").or_else(|| attr(e.0, "AXTopLevelUIElement")));
-        let win = win.or_else(|| at.is_none().then(|| attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"))).flatten());
+        let win = win.or_else(|| at.is_none().then(|| own_window(&app)).flatten());
         let (control, held, secure) = e.as_ref().map(|e| read(e.0)).unwrap_or_default();
         let held = held.filter(|_| super::takes_text(&control.role) && !secure);
         let picked = e.as_ref().filter(|_| at.is_none() && held.is_some()).and_then(|e| attr_string(e.0, "AXSelectedText")).unwrap_or_default();
@@ -1626,6 +1761,11 @@ mod mac {
         #[cfg(test)]
         if super::made_up::screen().is_some() {
             return None;
+        }
+        // Asked of its app, it is what that app has there, whatever lies over it.
+        if let Some(task) = super::background() {
+            let (pid, id) = task?;
+            return hit_in(&Owned(unsafe { AXUIElementCreateApplication(pid) }), x, y).filter(|h| in_window(h, id));
         }
         hit_in(&Owned(unsafe { AXUIElementCreateSystemWide() }), x, y)
     }
@@ -1783,6 +1923,13 @@ mod mac {
     }
 
     fn pid_at(x: f64, y: f64) -> Option<i32> {
+        match super::background() {
+            Some(task) => task.map(|t| t.0),
+            None => pid_there(x, y),
+        }
+    }
+
+    fn pid_there(x: f64, y: f64) -> Option<i32> {
         #[link(name = "AppKit", kind = "framework")]
         unsafe extern "C" {
             fn NSApplicationLoad() -> bool;
@@ -1819,6 +1966,9 @@ mod mac {
         if let Some(s) = super::made_up::screen() {
             return vec![s.bundle.into()];
         }
+        if let Some(task) = super::background() {
+            return task.and_then(|t| crate::apps::bundle_of(t.0)).into_iter().collect();
+        }
         // SAFETY: creates an owned system-wide element.
         let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
         // SAFETY: `sys` is a live owned element.
@@ -1840,6 +1990,10 @@ mod mac {
     pub fn uncover(target: &Element) -> Result<(), String> {
         if on_top(target) {
             return Ok(());
+        }
+        // Nothing of the owner's windows is moved for a task in the background.
+        if super::background().is_some() {
+            return Err(String::new());
         }
         let (cx, cy) = target.center();
         let over = || hit(cx, cy).and_then(|h| pid_of(h.0));
@@ -1873,7 +2027,7 @@ mod mac {
     /// typed by keys, `tape` on a new line became `Tape` (bench 2026-12-21). False when that is not possible or did
     /// nothing: then the keys type it.
     pub fn insert(text: &str) -> bool {
-        let Some(f) = focused_app().and_then(|a| attr(a.0, "AXFocusedUIElement")) else { return false };
+        let Some(f) = focused_element() else { return false };
         if kept_out(&f) || role_of(f.0) != "AXTextArea" || !settable(f.0, "AXSelectedText") || in_page(f.0) {
             return false;
         }
@@ -2111,8 +2265,7 @@ mod mac {
         }
         let app = focused_app()?;
         let name = attr_string(app.0, "AXTitle").unwrap_or_default();
-        let win = attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"));
-        let title = win.and_then(|w| attr_string(w.0, "AXTitle")).unwrap_or_default();
+        let title = own_window(&app).and_then(|w| attr_string(w.0, "AXTitle")).unwrap_or_default();
         Some(crate::guard::window_named(&name, &title))
     }
 
@@ -2132,7 +2285,10 @@ mod mac {
         let app = focused_app()?;
         // A menu or a bubble can have the keyboard for a moment: Docklane does not know its number.
         let real = |w: &Owned| matches!(attr_string(w.0, "AXSubrole").as_deref(), Some("AXStandardWindow" | "AXDialog"));
-        let win = ["AXFocusedWindow", "AXMainWindow"].iter().find_map(|name| attr(app.0, name).filter(real));
+        let win = match super::background() {
+            Some(_) => front_window(),
+            None => ["AXFocusedWindow", "AXMainWindow"].iter().find_map(|name| attr(app.0, name).filter(real)),
+        };
         Some((win.and_then(|w| window_id(w.0)), crate::apps::bundle_of(pid_of(app.0)?)?))
     }
 
@@ -2212,6 +2368,10 @@ mod mac {
         if super::made_up::screen().is_some() {
             return None;
         }
+        if let Some(task) = super::background() {
+            // SAFETY: creates an owned AXUIElement for a process id; released on drop.
+            return task.map(|t| Owned(unsafe { AXUIElementCreateApplication(t.0) }));
+        }
         let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
         unsafe { AXUIElementSetMessagingTimeout(sys.0, 0.25) };
         let app = attr(sys.0, "AXFocusedApplication").or_else(|| {
@@ -2238,7 +2398,15 @@ mod mac {
         if unsafe { AXUIElementGetPid(app.0, &mut pid) } == 0 && pid > 0 && wake(pid) {
             std::thread::sleep(Duration::from_millis(150));
         }
-        attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"))
+        own_window(&app)
+    }
+
+    /// The window of `app` to work in: the one with its keyboard, or that of the task in the background. None: it is closed.
+    fn own_window(app: &Owned) -> Option<Owned> {
+        match super::background() {
+            Some(task) => children(app.0).into_iter().find(|w| window_id(w.0) == Some(task.map_or(0, |t| t.1))),
+            None => attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow")),
+        }
     }
 
     fn search(win: &Owned, p: (f64, f64), radius: f64, tw: &[String], ms: u64) -> Vec<Element> {

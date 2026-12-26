@@ -263,6 +263,8 @@ pub struct Shared {
     pub face: Mutex<Option<(Instant, String)>>,
     /// Whether that card takes the owner's finger itself: then no window of macOS opens for it.
     pub face_takes_finger: AtomicBool,
+    /// The next task of another app works in the background: in this window, or in the one of the app that it opens.
+    pub background: Mutex<Option<Option<u32>>>,
     /// The question that waits, by its number, in one short sentence for the card.
     pub short: Mutex<(u64, String)>,
     /// How many runs began: the number of the one that runs.
@@ -317,6 +319,7 @@ impl Shared {
             stopped_by: Mutex::new(""),
             face: Mutex::new(None),
             face_takes_finger: AtomicBool::new(false),
+            background: Mutex::new(None),
             short: Mutex::new((0, String::new())),
             runs: AtomicU64::new(0),
             owners: AtomicBool::new(true),

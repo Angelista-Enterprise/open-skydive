@@ -312,7 +312,8 @@ impl TextBox for Focused<'_> {
     }
 
     fn insert(&mut self, text: &str) -> Result<bool> {
-        self.ctl.enter(text, |t| ax::insert(t).then_some(())).map(|r| r.is_some())
+        let by = if ax::background().is_some() { ax::put } else { ax::insert };
+        self.ctl.enter(text, |t| by(t).then_some(())).map(|r| r.is_some())
     }
 
     fn lends(&self) -> bool {
@@ -320,7 +321,7 @@ impl TextBox for Focused<'_> {
     }
 
     fn paste(&mut self, text: &str) -> Result<bool> {
-        if self.ctl.look(None).terminal() {
+        if ax::background().is_some() || self.ctl.look(None).terminal() {
             return Ok(false);
         }
         let was = self.held();

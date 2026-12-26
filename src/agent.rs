@@ -745,7 +745,8 @@ impl Agent {
     /// Run `text` at once if it is an instant command ("scroll down",
     /// "next tab", "again"): no model call. Only while idle and not live.
     fn instant(&mut self, text: &str, from_app: bool) -> bool {
-        if self.shared.live.load(Ordering::SeqCst) {
+        // An instant command goes to what is in front.
+        if self.shared.live.load(Ordering::SeqCst) || self.shared.background.lock().is_some() {
             return false;
         }
         // The user typed this to us, so we are usually in front: page keys
@@ -1110,8 +1111,14 @@ impl Agent {
             self.history.clear();
         }
 
+        let background = if self.for_app { self.shared.background.lock().take() } else { None };
+        ax::work_in_background(background.map(|window| ax::window_for(Some(window?), None)));
+        if background.is_some() {
+            self.shared.agent_cursor_visible.store(false, Ordering::SeqCst);
+        }
         let outcome = self.turns(&cfg, started);
         self.recheck_placed();
+        ax::work_in_background(None);
         self.shared.run_ends(outcome.is_err());
         let ended = match &outcome {
             Err(_) => "failed",
@@ -1242,6 +1249,9 @@ impl Agent {
                 }));
             }
             if !said.is_empty() {
+                if ax::background().is_some() {
+                    parts.push(Part::Text(guard::BEHIND.into()));
+                }
                 self.kept.words = said.join("\n");
                 self.been.clear();
                 self.kept.refused.clear();
@@ -1334,7 +1344,8 @@ impl Agent {
                 self.listed = listed;
                 self.listed_in = window;
                 self.around = around;
-            } else if use_eyes && cfg.eyes.is_none() && cfg.capture.text_first {
+            } else if use_eyes && cfg.eyes.is_none() && cfg.capture.text_first || ax::background().is_some() {
+                // In the background no picture is ever taken: it would show what the owner has in front.
                 // A blind small model and an empty list (an app still opening, 4B bench 2026-12-19): say so, not fail.
                 self.listed.clear();
                 parts.push(Part::Text(crate::textmode::nothing_listed(ax::screen_key(None).as_deref())));
@@ -1784,7 +1795,7 @@ impl Agent {
     fn text_turn(&mut self, cfg: &Config) -> Option<(Vec<ax::Element>, bool)> {
         // A text-only brain with no eyes cannot use a picture: it keeps the list even when it asked to look.
         let look = std::mem::take(&mut self.want_look);
-        if !cfg.capture.text_first || (look && !blind(cfg)) {
+        if ax::background().is_none() && (!cfg.capture.text_first || (look && !blind(cfg))) {
             return None;
         }
         Some(self.read_list()).filter(|(l, _)| !l.is_empty())
@@ -2209,7 +2220,9 @@ impl Agent {
         let (w, h) = self.display();
         // A web page can say exactly where its control is, faster than
         // Accessibility.
+        // It asks the browser's front window, which is not the one of a task in the background.
         if self.shared.config.read().behavior.read_pages
+            && ax::background().is_none()
             && let Some(app) = crate::apps::front()
                 .filter(|a| !crate::apps::same_app(a, "Open Skydive"))
                 .or_else(crate::apps::behind_us)
@@ -2353,6 +2366,9 @@ impl Agent {
     fn review_tool(&mut self, tool: &mcp::McpTool, args: &serde_json::Value, desc: &str) -> Option<(String, After)> {
         if let Some(app) = tool_gate::sees_the_screen(&tool.name).then(|| self.unseen()).flatten() {
             return Some((format!("not run: {}", crate::textmode::not_shown(&app)), After::Continue));
+        }
+        if ax::background().is_some() && tool_gate::sees_the_screen(&tool.name) {
+            return Some((guard::NEEDS_DRIVE.into(), After::Continue));
         }
         let plain = mcp_args(tool, args).unwrap_or_default();
         let (verdict, what) = {
@@ -2603,7 +2619,7 @@ impl Agent {
             return r;
         }
         if call.name == "look" {
-            if blind(&self.shared.config.read()) {
+            if blind(&self.shared.config.read()) || ax::background().is_some() {
                 return ("error: there are no pictures here, the list is all there is. Scroll for more of it, or use the keyboard.".into(), After::Continue);
             }
             self.want_look = true;
@@ -2668,6 +2684,9 @@ impl Agent {
             Ok(p) => p,
         };
         self.note_going(&planned.action);
+        if ax::background().is_some() && !works_behind(&planned.action) {
+            return (guard::NEEDS_DRIVE.into(), After::Continue);
+        }
         // It goes in so that nothing is sent, whatever the model flagged.
         planned.sensitive = !placing && flagged(&planned, self.unsure);
         if planned.sensitive && self.flag_unfounded(call, &planned, by_id.is_some()) {
@@ -2856,6 +2875,10 @@ impl Agent {
         if at.as_ref().is_some_and(|(f, ..)| !ax::takes_text(&f.role)) {
             return Ok((place::NO_BOX.into(), After::Continue));
         }
+        let held = at.as_ref().and_then(|(_, held, _)| held.clone()).unwrap_or_default();
+        if ax::background().is_some() && !self.ctl_mut()?.know.all_mine(&held) {
+            return Err(NotDone(guard::THEIRS.into()).into());
+        }
         let first = self.kept.placed_in.clone().filter(|(b, _)| at.as_ref().is_some_and(|(now, ..)| place::same_box(b, now)));
         *self.shared.placed.lock() = Some(place::Placed::No);
         self.kept.went_on = false;
@@ -3030,7 +3053,15 @@ impl Agent {
                         log::info!("click: {} was pressed a moment ago; using the pointer this time", known.map(|e| e.describe()).unwrap_or_default());
                         self.last_press = None;
                     }
-                    by_press = known.filter(|_| !again && self.shared.config.read().behavior.background_clicks).cloned();
+                    let behind = ax::background().is_some();
+                    by_press = known.filter(|_| behind || !again && self.shared.config.read().behavior.background_clicks).cloned();
+                    if behind && let Some(e) = by_press.as_ref().filter(|e| ax::takes_text(&e.role)) {
+                        let took = self.gated(|a| a.ctl_mut()?.focus(e))?;
+                        return if took { ok(&said) } else { Err(NotDone(guard::NEEDS_DRIVE.into()).into()) };
+                    }
+                }
+                if ax::background().is_some() && by_press.is_none() {
+                    return Err(NotDone(guard::NEEDS_DRIVE.into()).into());
                 }
                 let listed = !self.listed.is_empty();
                 // For a test: which app got the click, and which one was in front before and after it.
@@ -3067,6 +3098,9 @@ impl Agent {
                                         return Ok(true);
                                     }
                                 }
+                                if ax::background().is_some() {
+                                    return Err(NotDone(guard::NEEDS_DRIVE.into()).into());
+                                }
                                 way.push_str(&format!("press failed ({why}), then "));
                                 log::info!("click: background press of {} skipped ({why}); using the pointer", e.describe());
                             }
@@ -3082,7 +3116,9 @@ impl Agent {
                     self.log("trail", &format!("done {}, by {way}, at ({sx}, {sy}) is {under:?}; keyboard and front before {before:?}, after {:?}", pressed.is_ok(), apps()));
                 }
                 let pressed = pressed?;
-                self.ripple(sx, sy);
+                if ax::background().is_none() {
+                    self.ripple(sx, sy);
+                }
                 self.last_clicked = Some((sx, sy));
                 if let Some(e) = by_press.filter(|_| pressed) {
                     self.shared.agent_acted.store(true, Ordering::SeqCst);
@@ -3158,6 +3194,19 @@ impl Agent {
             Action::Type { text } => {
                 self.focus_for_keys()?;
                 let to = self.ctl_mut()?.look(None);
+                if ax::background().is_some() {
+                    let held = to.held.clone().unwrap_or_default();
+                    if !self.ctl_mut()?.know.all_mine(&held) {
+                        return Err(NotDone(guard::THEIRS.into()).into());
+                    }
+                    let (draft, end) = place::draft(text);
+                    self.ctl_mut()?.know.writes(draft);
+                    if self.gated(|a| a.ctl_mut()?.enter(draft, |t| ax::put(t).then_some(())))?.is_none() {
+                        return Err(NotDone(guard::NEEDS_DRIVE.into()).into());
+                    }
+                    let more = if end { " The line break at its end is not pressed: to send it, click the button that sends." } else { "" };
+                    return ok(&format!("{}{more}", typed_result(draft)));
+                }
                 // Each letter would be a shortcut of the page: that is a slip, and no question for the owner.
                 let never = self.shared.config.read().behavior.never_apps.clone();
                 let free = guard::last_look(Input::Over, &to, &never, true) == Verdict::Allow;
@@ -3210,6 +3259,18 @@ impl Agent {
                     }
                 }
                 ok(&typed_result(text))
+            }
+            Action::Key { .. } if ax::background().is_some() => {
+                if self.gated(|a| a.ctl_mut()?.select_all())? { ok(&key_result()) } else { Err(NotDone(guard::NEEDS_DRIVE.into()).into()) }
+            }
+            Action::OpenApp { name } if ax::background().is_some() => {
+                // Its window is only chosen: nothing comes to the front.
+                let window = docklane::named(&self.kept.windows, name).map(|w| w.id);
+                let Some(task) = ax::window_for(window, crate::apps::pid_of(name)) else {
+                    return Err(NotDone(format!("not done: {name} has no window open. In the background no app is started. Call done and say so.")).into());
+                };
+                ax::work_in_background(Some(Some(task)));
+                ok(&format!("ok; the task works in {name} now, behind the user's window. The next list is of that window."))
             }
             Action::Key { combo } => {
                 // cmd+q quits whatever is in front: say which, so the model
@@ -3759,13 +3820,25 @@ impl Agent {
 /// Whether the owner's finger is not meant for something else: they typed or clicked nothing just now, and no password
 /// window or lock screen is in front.
 fn no_finger_elsewhere() -> bool {
-    let front = crate::apps::front_bundle().unwrap_or_default();
+    let front = crate::apps::real_front_bundle().unwrap_or_default();
     !crate::sentinel::busy_hands() && !guard::locked(&front) && front != "com.apple.loginwindow"
 }
 
 /// The app in front, as the guard knows it.
 fn app_here() -> Option<String> {
     guard::known_as(crate::apps::front(), crate::apps::front_bundle())
+}
+
+/// Whether a task in the background can do this step with no pointer, no key and nothing that comes to the front.
+fn works_behind(action: &Action) -> bool {
+    match action {
+        Action::Click { button, clicks, hold, .. } => button == "left" && *clicks == 1 && hold.is_none(),
+        Action::Key { combo } => pressed(combo) == pressed("cmd+a"),
+        Action::Type { .. } | Action::OpenApp { .. } | Action::Wait { .. } => true,
+        // A reflex moves the pointer, and a drawing would lie over the owner's own window.
+        Action::Reflex(_) | Action::Annotate { .. } => false,
+        _ => !action.is_input(),
+    }
 }
 
 /// Whether the guard takes a step as one that may send, pay, delete or share: the model says so, or it carries out another

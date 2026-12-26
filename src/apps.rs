@@ -68,13 +68,16 @@ pub fn same_app(front: &str, wanted: &str) -> bool {
     !f.is_empty() && !w.is_empty() && (f == w || f.starts_with(&format!("{w} ")) || w.starts_with(&format!("{f} ")))
 }
 
-/// The name of the app in front, if it can be told.
+/// The name of the app in front, if it can be told. For a task in the background each of these three gives its own app.
 #[cfg(target_os = "macos")]
 pub fn front() -> Option<String> {
     use objc2_app_kit::NSWorkspace;
     #[cfg(test)]
     if let Some(s) = crate::ax::made_up::screen() {
         return Some(s.app.into());
+    }
+    if let Some(task) = crate::ax::background() {
+        return objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(task?.0)?.localizedName().map(|n| n.to_string());
     }
     let ws = NSWorkspace::sharedWorkspace();
     ws.frontmostApplication()?.localizedName().map(|n| n.to_string())
@@ -87,12 +90,21 @@ pub fn front() -> Option<String> {
 
 /// The bundle id of the app in front.
 pub fn front_bundle() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if let Some(task) = crate::ax::background().filter(|_| !cfg!(test)) {
+        return bundle_of(task?.0);
+    }
+    real_front_bundle()
+}
+
+/// The bundle id of the app that the owner has in front, whatever a task in the background works in.
+pub fn real_front_bundle() -> Option<String> {
     #[cfg(all(test, target_os = "macos"))]
     if let Some(s) = crate::ax::made_up::screen() {
         return Some(s.bundle.into());
     }
     #[cfg(target_os = "macos")]
-    return bundle_of(front_pid()?);
+    return bundle_of(real_front_pid()?);
     #[cfg(not(target_os = "macos"))]
     None
 }
@@ -100,6 +112,20 @@ pub fn front_bundle() -> Option<String> {
 /// The process id of the app in front.
 #[cfg(target_os = "macos")]
 pub fn front_pid() -> Option<i32> {
+    match crate::ax::background() {
+        Some(task) => task.map(|t| t.0),
+        None => real_front_pid(),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn real_front_pid() -> Option<i32> {
+    None
+}
+
+/// The app that the owner has in front, whatever a task in the background works in.
+#[cfg(target_os = "macos")]
+pub fn real_front_pid() -> Option<i32> {
     use objc2_app_kit::NSWorkspace;
     Some(NSWorkspace::sharedWorkspace().frontmostApplication()?.processIdentifier())
 }

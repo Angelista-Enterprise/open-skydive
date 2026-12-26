@@ -149,7 +149,13 @@ impl Reflexes {
 
 /// Right before `call` runs: a result instead of running it, and whether the task ends, or None to run it.
 pub fn before<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel::Receiver<T>, call: &ToolCall, listed: &[Element]) -> Option<(String, bool)> {
-    if !r.on || !HANDS.contains(&call.name.as_str()) {
+    if !HANDS.contains(&call.name.as_str()) {
+        return None;
+    }
+    if let Some(task) = ax::background() {
+        return in_their_way(task?.0).then(|| hold(r, shared, waiting));
+    }
+    if !r.on {
         return None;
     }
     let own = *OWN_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -197,6 +203,17 @@ pub fn owner_held(result: &str) -> bool {
     result.starts_with("not run: the owner")
 }
 
+/// Whether the owner uses the app of a task in the background now: a key while it is in front, or a click or a scroll on it.
+/// What they do in another app is no reason to wait, but the lock screen and a password window are.
+fn in_their_way(pid: i32) -> bool {
+    let idle = io::idle();
+    let there = |p: Option<i32>| p == Some(pid);
+    let front = || there(crate::apps::real_front_pid());
+    let under = || there(io::cursor().and_then(|(x, y)| ax::real_pid_at(x, y)));
+    let locked = || crate::apps::real_front_bundle().is_some_and(|b| crate::guard::locked(&b) || b == "com.apple.loginwindow");
+    !cfg!(test) && (locked() || idle.keys < QUIET && front() || idle.buttons < QUIET && (front() || under()))
+}
+
 fn hold<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel::Receiver<T>) -> (String, bool) {
     shared.set_status(Status::Paused);
     shared.push_feed(FeedKind::System, "You are using the Mac: waiting until you stop.");
@@ -204,6 +221,12 @@ fn hold<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel::Recei
     // A stop or a message ends the hold at once: the turn loop reads it next.
     while !shared.stop_requested() && waiting.is_empty() {
         std::thread::sleep(HOLD_POLL);
+        if let Some(Some((pid, _))) = ax::background() {
+            if in_their_way(pid) {
+                continue;
+            }
+            break;
+        }
         match h.step(Instant::now(), io::idle(), io::cursor().unwrap_or_default()) {
             HoldStep::Wait => {}
             HoldStep::Quiet => break,

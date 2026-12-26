@@ -29,7 +29,7 @@ const PLAIN: [&str; 24] = [
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct Window {
-    id: u32,
+    pub id: u32,
     pid: i32,
     pub app: String,
     title: String,
