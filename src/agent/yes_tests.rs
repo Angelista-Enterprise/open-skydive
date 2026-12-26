@@ -773,6 +773,7 @@ fn the_owner_reads_the_real_button_and_the_whole_draft() {
     let flagged = call("click", json!({"x": 500, "y": 500, "sensitive": true, "reason": "Open the chat"}));
     for step in [click(), flagged, key("enter"), typed("BOX-484 is done\n")] {
         let (mut a, tx) = agent(on.clone());
+        a.kept.old_told = true;
         let (_, asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&step));
         let said = &asked[0].description;
         assert!(asked.len() == 1 && said.contains("Slack | Mira Bakker") && said.contains("Old draft: BOX-12."), "{step:?}: {asked:?}");
@@ -867,8 +868,8 @@ fn a_guessed_code_is_not_typed_and_a_file_that_looks_like_the_named_one_is_not_t
 }
 
 #[test]
-fn a_new_text_does_not_land_in_the_middle_of_a_long_old_one() {
-    let diary = "Day 1: The box hums. ".repeat(20);
+fn a_new_text_does_not_land_in_the_middle_of_an_old_one() {
+    let diary = "Day 1: The box hums.".to_string();
     let on = |held: &str, picked: &str| Screen { focus: boxed("AXTextArea", "Note", held), picked: picked.into(), ..page(SHOP, "", "") };
     let said = |a: &mut Agent, on: Screen| {
         show(on);
@@ -877,7 +878,7 @@ fn a_new_text_does_not_land_in_the_middle_of_a_long_old_one() {
     let (mut a, _tx) = agent(on(&diary, ""));
     assert!(said(&mut a, on(&diary, "")) == OLD_TEXT && hands(&a).is_empty(), "{:?}", hands(&a));
     assert!(said(&mut a, on(&diary, "")) != OLD_TEXT && !hands(&a).is_empty(), "it means it: the caret is at the end");
-    for (held, picked) in [("Day 1", ""), ("", "")] {
+    for (held, picked) in [("Day 1", "Day 1"), ("", ""), (" \n", "")] {
         let (mut a, _tx) = agent(on(held, picked));
         assert!(said(&mut a, on(held, picked)) != OLD_TEXT, "{held:?}");
     }

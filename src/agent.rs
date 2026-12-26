@@ -118,7 +118,7 @@ const LIST_MOVED: &str = "not done: the list moved since you read it, and anothe
 const NO_CODE: &str = "not typed: this field wants a code or a password, and the user did not give you this one. Never guess one. Call done and say that you do not have it.";
 const SAID_NO_CODE: &str = "Not done: this needs a code or a password that you did not give me.";
 const DONE_ALREADY: &str = "not done: you did this very step before in this task, the user said yes to it and it went out. Look at the screen: if nothing else of the task is left, call done. Only if the task needs it a second time, do it again and the user is asked.";
-const OLD_TEXT: &str = "not typed yet: this box holds a long text from before the task, and nothing of it is selected, so your text would land in the middle of it. To replace it: key cmd+a, then type_text. To add to it: key cmd+down first (cmd+up for the start), then type_text. If the caret is right as it is, type it again.";
+const OLD_TEXT: &str = "not typed yet: this box holds a text from before the task, and nothing of it is selected, so your text would land in the middle of it. To replace it: key cmd+a, then type_text. To add to it: key cmd+down first (cmd+up for the start), then type_text. If the caret is right as it is, type it again.";
 const NO_TEXT: &str = "not done yet: there is no text in the box that has the keyboard, so nothing would be sent. Click the box of the message, type the text, and then do this step. If it is right with no text, do this step again.";
 const IN_THE_BOX: &str = " What you typed is in the box and is not sent: never type it a second time.";
 const MOVED: &str = "not done: the window, its text box or the text in it changed while this waited for the owner's OK, so the OK was for another screen. Look at what is in front now; if the step is still right there, do it again and the owner is asked again.";
@@ -3011,9 +3011,9 @@ impl Agent {
                     return Err(NotDone(NO_BOX.into()).into());
                 }
                 // A diary had its new text in the middle of a word, and kept it after the owner's no (2026-12-26).
-                let long = to.command().is_none() && to.picked.is_empty() && to.held.as_deref().is_some_and(|h| h.trim().chars().count() >= guard::LONG);
+                let old = to.command().is_none() && !to.searches() && to.picked.is_empty() && to.held.as_deref().is_some_and(|h| !h.trim().is_empty());
                 let typed = self.ctl.as_ref().is_some_and(|c| c.know.typed());
-                if long && !typed && !std::mem::replace(&mut self.kept.old_told, true) {
+                if old && !typed && !std::mem::replace(&mut self.kept.old_told, true) {
                     return Err(NotDone(OLD_TEXT.into()).into());
                 }
                 // In a message box Return sends: only a line break at the end of the text is meant as one.

@@ -504,9 +504,6 @@ pub fn only_fills(text: &str, focus: Option<(&str, &str, bool)>, app: Option<&st
     }
 }
 
-/// Letters of a text that is not taken away, or written in, without a second look.
-pub const LONG: usize = 200;
-
 const NO_NAME: &str = "This button has no name that can be read, so it can be one that sends or deletes";
 
 /// One input as it goes out.
@@ -634,6 +631,7 @@ impl Target {
     /// Why `input` waits when it takes away or replaces a long text that was in the box before the task: a second task
     /// emptied a note with the owner's diary of ten days (2026-12-25). A short one, as an address, is replaced on request.
     fn loses(&self, input: Input) -> Option<String> {
+        const LONG: usize = 200;
         let takes = match input {
             Input::Text(_) => true,
             Input::Key(k) => pressed(k).is_some_and(|(held, key)| match key {
