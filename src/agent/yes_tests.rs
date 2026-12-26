@@ -1021,8 +1021,9 @@ fn a_button_of_the_browser_that_changes_costs_no_yes_and_the_finger_on_gnomons_c
                 && r.takes(Instant::now())
             {
                 assert_eq!(shared.short.lock().1, "Click “Send” in Safari: “BOX-484 is ready”");
-                shared.finger.store(r.id, Ordering::SeqCst);
-                return tx.send(AgentCmd::ApproveReview(r.id)).unwrap();
+                // One for another question changes nothing.
+                tx.send(AgentCmd::FingerReview(r.id - 1)).unwrap();
+                return tx.send(AgentCmd::FingerReview(r.id)).unwrap();
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1037,7 +1038,6 @@ fn a_button_of_the_browser_that_changes_costs_no_yes_and_the_finger_on_gnomons_c
     });
     finger.join().unwrap();
     assert!(done.is_ok() && did(&a).len() == 1 && asked().is_empty(), "{done:?} {:?}", asked());
-    assert_eq!(a.shared.finger.load(Ordering::SeqCst), 0, "for one question");
 }
 
 /// The review of 2026-12-26 by Sundial, hole by hole.

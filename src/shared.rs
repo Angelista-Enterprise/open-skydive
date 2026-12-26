@@ -263,8 +263,6 @@ pub struct Shared {
     pub face: Mutex<Option<(Instant, String)>>,
     /// Whether that card takes the owner's finger itself: then no window of macOS opens for it.
     pub face_takes_finger: AtomicBool,
-    /// The question that the owner's finger said yes to on Gnomon's card.
-    pub finger: AtomicU64,
     /// The question that waits, by its number, in one short sentence for the card.
     pub short: Mutex<(u64, String)>,
     /// How many runs began: the number of the one that runs.
@@ -319,7 +317,6 @@ impl Shared {
             stopped_by: Mutex::new(""),
             face: Mutex::new(None),
             face_takes_finger: AtomicBool::new(false),
-            finger: AtomicU64::new(0),
             short: Mutex::new((0, String::new())),
             runs: AtomicU64::new(0),
             owners: AtomicBool::new(true),
@@ -436,6 +433,11 @@ impl Shared {
         self.face.lock().as_ref().is_some_and(|(at, review)| {
             at.elapsed() < FACE_LASTS && !matches!(&*self.status.lock(), Status::Review(r) if r.id.to_string() != *review)
         })
+    }
+
+    /// Whether a card of Gnomon's app that takes the finger is on the screen.
+    pub fn takes_finger(&self) -> bool {
+        self.face_takes_finger.load(Ordering::SeqCst) && self.face.lock().as_ref().is_some_and(|(at, _)| at.elapsed() < FACE_LASTS)
     }
 
     /// Whether our own finger window stays away: Gnomon's card shows this very question and takes the finger for it, or it is

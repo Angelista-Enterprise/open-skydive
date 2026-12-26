@@ -46,6 +46,8 @@ pub enum AgentCmd {
     Resume,
     /// The user's yes and no, with the number of the question they answer (`Review::id`).
     ApproveReview(u64),
+    /// The same, and Gnomon's own card took the owner's finger or password for it: only `bridge` sends this.
+    FingerReview(u64),
     CancelReview(u64),
     /// Forget the conversation.
     NewSession,
@@ -332,7 +334,7 @@ impl Kept {
     fn before(&mut self, cmd: &AgentCmd, asked: bool) -> bool {
         let same = match cmd {
             AgentCmd::Message(_) => asked,
-            AgentCmd::Resume | AgentCmd::ApproveReview(_) | AgentCmd::CancelReview(_) => true,
+            AgentCmd::Resume | AgentCmd::ApproveReview(_) | AgentCmd::FingerReview(_) | AgentCmd::CancelReview(_) => true,
             _ => false,
         };
         if !same {
@@ -3585,7 +3587,7 @@ impl Agent {
                     self.shared.request_stop()
                 }
                 AgentCmd::Resume => self.shared.takeover.store(false, Ordering::SeqCst),
-                AgentCmd::ApproveReview(_) | AgentCmd::CancelReview(_) | AgentCmd::Live(_) => {}
+                AgentCmd::ApproveReview(_) | AgentCmd::FingerReview(_) | AgentCmd::CancelReview(_) | AgentCmd::Live(_) => {}
                 // Another app's task never joins the user's (the bridge refuses while one runs; this covers a race).
                 other @ (AgentCmd::FromApp(..) | AgentCmd::Probe(..)) => self.defer(other),
             }
@@ -3719,21 +3721,18 @@ impl Agent {
             }
             match self.rx.recv_timeout(Duration::from_millis(30)) {
                 // “Continue” on a countdown is a yes to what it says, not to a sending found after it.
-                Ok(AgentCmd::ApproveReview(id)) if id == review.id && !review.takes(Instant::now()) => {
+                Ok(AgentCmd::ApproveReview(id) | AgentCmd::FingerReview(id)) if id == review.id && !review.takes(Instant::now()) => {
                     log::info!("review {id}: a yes {} ms after it began, no effect", review.started.elapsed().as_millis());
                     self.shared.push_feed(FeedKind::System, crate::shared::TOO_SOON);
                 }
-                Ok(AgentCmd::ApproveReview(id)) if id == review.id && !waits => return ReviewOutcome::Passed,
-                // The finger was on Gnomon's own card (`bridge`): it is not asked for a second time.
-                Ok(AgentCmd::ApproveReview(id)) if id == review.id && self.shared.finger.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() => {
-                    return ReviewOutcome::Approved;
-                }
+                Ok(AgentCmd::ApproveReview(id) | AgentCmd::FingerReview(id)) if id == review.id && !waits => return ReviewOutcome::Passed,
+                Ok(AgentCmd::FingerReview(id)) if id == review.id => return ReviewOutcome::Approved,
                 Ok(AgentCmd::ApproveReview(id)) if id == review.id => {
                     unopened = false;
                     touch.get_or_insert_with(|| crate::touch::ask(finger_for));
                 }
                 Ok(AgentCmd::CancelReview(id)) if id == review.id => return ReviewOutcome::Cancelled,
-                Ok(late @ (AgentCmd::ApproveReview(_) | AgentCmd::CancelReview(_))) => {
+                Ok(late @ (AgentCmd::ApproveReview(_) | AgentCmd::FingerReview(_) | AgentCmd::CancelReview(_))) => {
                     log::info!("review {}: {late:?} answers an earlier question, no effect", review.id);
                 }
                 Ok(AgentCmd::Message(t)) | Ok(AgentCmd::Chat(t)) => {

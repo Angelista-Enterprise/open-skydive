@@ -108,25 +108,16 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
             log::warn!("bridge: an answer to a question came from a program that is not Gnomon");
             json!({"error": NOT_GNOMON})
         } else if req["op"] == "review" && req["allow"] != false && (req["by"] == "finger" || req["by"] == "password") {
-            // Gnomon took the owner's finger on its card, or their password in a window of macOS beside it. It counts for the question that stood there long enough to be read,
-            // and for no other: then no window of macOS asks for it again.
+            // Gnomon took the owner's finger on its card, or their password in a window of macOS beside it. It counts for the
+            // question that stood there long enough to be read, and for no other: no window of macOS asks for it again.
             let read = shown.as_ref().filter(|_| app).is_some_and(|(id, since, said)| {
                 req["id"] == **id && since.elapsed() >= crate::shared::SOON && said.elapsed() < crate::shared::FACE_LASTS
             });
-            let id = req["id"].as_str().and_then(|id| id.parse().ok()).filter(|_| read);
-            match id {
-                None => json!({"error": crate::shared::TOO_SOON}),
-                Some(id) => {
-                    shared.finger.store(id, std::sync::atomic::Ordering::SeqCst);
-                    let answer = handle(shared, agent, &req);
-                    if answer["ok"] == true {
-                        log::info!("bridge: the yes on Gnomon's card, by {}", req["by"]);
-                        json!({"ok": true})
-                    } else {
-                        shared.finger.store(0, std::sync::atomic::Ordering::SeqCst);
-                        answer
-                    }
-                }
+            if read {
+                log::info!("bridge: a yes on Gnomon's card, by {}", req["by"]);
+                answer(shared, agent, &req, true)
+            } else {
+                json!({"error": crate::shared::TOO_SOON})
             }
         } else if req["op"] == "face" {
             // Gnomon's service sends it: a face says no yes, it only takes our own card off the screen.
@@ -137,8 +128,11 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
                 let (now, id) = (std::time::Instant::now(), req["review"].as_str().unwrap_or_default());
                 let since = shown.take().filter(|(was, _, said)| was == id && said.elapsed() < crate::shared::FACE_LASTS).map_or(now, |s| s.1);
                 shown = Some((id.into(), since, now));
-                shared.face_takes_finger.store(app && req["finger"] == true, std::sync::atomic::Ordering::SeqCst);
-                *shared.face.lock() = Some((now, id.into()));
+                // The service says it too: that takes nothing from the card of the app.
+                if app || !shared.takes_finger() {
+                    shared.face_takes_finger.store(app && req["finger"] == true, std::sync::atomic::Ordering::SeqCst);
+                    *shared.face.lock() = Some((now, id.into()));
+                }
                 json!({"ok": true})
             } else {
                 json!({"error": NOT_GNOMON})
@@ -156,8 +150,14 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
             break;
         }
     }
-    if face {
-        *shared.face.lock() = None;
+    // Its own card is gone, and not the one that another connection told of since.
+    if let Some((.., said)) = shown {
+        let mut now = shared.face.lock();
+        if now.as_ref().is_some_and(|(at, _)| *at == said) {
+            *now = None;
+            shared.face_takes_finger.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        drop(now);
         shared.repaint();
     }
 }
@@ -170,6 +170,33 @@ fn resume(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
     }
     let _ = agent.send(AgentCmd::Resume);
     json!({"ok": true})
+}
+
+/// The owner's answer to the question that waits. `finger`: Gnomon's card took their finger or password for it.
+fn answer(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value, finger: bool) -> Value {
+    let Some(allow) = req.get("allow").and_then(Value::as_bool) else {
+        return json!({"error": "give allow as true or false"});
+    };
+    let named = |r: &crate::shared::Review| req.get("id").is_none_or(|id| id.as_str() == Some(&*r.id.to_string()));
+    match shared.status() {
+        Status::Review(r) if req.get("what").and_then(Value::as_str) == Some(r.description.as_str()) && named(&r) => {
+            if allow && !r.takes(std::time::Instant::now()) {
+                return json!({"error": crate::shared::TOO_SOON});
+            }
+            let _ = agent.send(match (allow, finger) {
+                (true, true) => AgentCmd::FingerReview(r.id),
+                (true, false) => AgentCmd::ApproveReview(r.id),
+                _ => AgentCmd::CancelReview(r.id),
+            });
+            let mut reply = json!({"ok": true});
+            // The question waits on until the owner's finger is there (`touch.rs`).
+            if allow && !finger && r.waits && cfg!(target_os = "macos") {
+                reply["touch"] = json!(true);
+            }
+            reply
+        }
+        _ => json!({"error": "that review is not waiting any more"}),
+    }
 }
 
 /// The question in one short sentence, for a card that shows it large above the whole of it.
@@ -398,27 +425,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
         // The user's answer to the review on screen, given in the asking app. It names the review it answers (`what`
         // from `status`): a late yes never approves another step, for no two reviews have the same words. Not an MCP
         // tool: a model can't call it.
-        "review" => {
-            let Some(allow) = req.get("allow").and_then(Value::as_bool) else {
-                return json!({"error": "give allow as true or false"});
-            };
-            let named = |r: &crate::shared::Review| req.get("id").is_none_or(|id| id.as_str() == Some(&*r.id.to_string()));
-            match shared.status() {
-                Status::Review(r) if req.get("what").and_then(Value::as_str) == Some(r.description.as_str()) && named(&r) => {
-                    if allow && !r.takes(std::time::Instant::now()) {
-                        return json!({"error": crate::shared::TOO_SOON});
-                    }
-                    let _ = agent.send(if allow { AgentCmd::ApproveReview(r.id) } else { AgentCmd::CancelReview(r.id) });
-                    let mut reply = json!({"ok": true});
-                    // The question waits on until the owner's finger is there (`touch.rs`).
-                    if allow && r.waits && cfg!(target_os = "macos") {
-                        reply["touch"] = json!(true);
-                    }
-                    reply
-                }
-                _ => json!({"error": "that review is not waiting any more"}),
-            }
-        }
+        "review" => answer(shared, agent, req, false),
         // The owner closed it on Gnomon's card.
         "notice_seen" => {
             shared.ui.lock().notices.retain(|n| req["id"].as_str() != Some(&*notice_id(n)));
@@ -948,18 +955,29 @@ mod tests {
                 let word = hello["word"].clone();
                 let finger = |id: &str| json!({"op": "review", "id": id, "what": "Click Send", "allow": true, "word": word, "by": "finger"});
                 let face = |id: &str| json!({"op": "face", "review": id, "word": word, "finger": true});
-                let mut refused = |line: Value, why: &str| assert!(says(line)["error"].is_string() && shared.finger.load(std::sync::atomic::Ordering::SeqCst) == 0, "{app} {why}");
+                let mut refused = |line: Value, why: &str| assert!(says(line)["error"].is_string() && rx.try_recv().is_err(), "{app} {why}");
                 refused(finger("7"), "it is on no card");
                 says(face("6"));
                 std::thread::sleep(crate::shared::SOON);
                 says(face("7"));
-                let mut refused = |line: Value, why: &str| assert!(says(line)["error"].is_string() && shared.finger.load(std::sync::atomic::Ordering::SeqCst) == 0, "{app} {why}");
+                let mut refused = |line: Value, why: &str| assert!(says(line)["error"].is_string() && rx.try_recv().is_err(), "{app} {why}");
                 refused(finger("7"), "just now on the card");
                 std::thread::sleep(crate::shared::SOON);
                 refused(finger("6"), "another question");
                 assert!(rx.try_recv().is_err());
                 assert_eq!(says(finger("7")), if app { json!({"ok": true}) } else { json!({"error": NOT_GNOMON}) });
-                assert_eq!((rx.try_recv().is_ok(), shared.finger.load(std::sync::atomic::Ordering::SeqCst)), (app, if app { 7 } else { 0 }));
+                assert_eq!(matches!(rx.try_recv(), Ok(AgentCmd::FingerReview(7))), app);
+                // The service tells of its own card, and goes: that of the app stays.
+                let (mut other, far) = std::os::unix::net::UnixStream::pair().unwrap();
+                let service = s.spawn(|| serve(far, &shared, &tx, |_, yes| !yes));
+                let mut heard = BufReader::new(other.try_clone().unwrap()).lines().map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap());
+                writeln!(other, "{}", json!({"op": "hello"})).unwrap();
+                let word = heard.next().unwrap()["word"].clone();
+                writeln!(other, "{}", json!({"op": "face", "review": "7", "word": word})).unwrap();
+                assert_eq!(heard.next().unwrap()["ok"], true);
+                other.shutdown(std::net::Shutdown::Both).unwrap();
+                service.join().unwrap();
+                assert_eq!(shared.takes_finger(), app);
                 here.shutdown(std::net::Shutdown::Both).unwrap();
             });
         }
