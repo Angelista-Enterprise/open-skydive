@@ -399,6 +399,15 @@ pub fn only_text_box(call: &ToolCall, listed: &[Element]) -> bool {
     named.peek().is_some() && named.all(|e| crate::ax::takes_text(&e.role))
 }
 
+/// Whether one click on a click's target only selects it: a row or a cell, and in Finder the icon or the name of a file.
+pub fn only_selects(call: &ToolCall, listed: &[Element], finder: impl Fn() -> bool) -> bool {
+    let t = call.args.get("target").and_then(Value::as_str).unwrap_or_default();
+    let roles: Vec<&str> = listed.iter().filter(|e| e.label == t || e.label == label_of(t)).map(|e| e.role.as_str()).collect();
+    let row = |r: &&str| matches!(*r, "AXRow" | "AXCell");
+    let file = |r: &&str| row(r) || matches!(*r, "AXImage" | "AXStaticText" | "AXTextField");
+    !roles.is_empty() && (roles.iter().all(row) || roles.iter().all(file) && finder())
+}
+
 /// A click by id as the click the rest of the agent knows: the point `place` gives for the control, and its label.
 /// An error when the id is not in the newest list. The target names the control too: when only one is listed by
 /// that name, the name wins over the id (a 35B clicked [10] “1” for “2” on Calculator's keypad, where ids and labels
@@ -520,6 +529,14 @@ fn reachable<'a>(e: &'a Element, elements: &'a [Element], on_top: impl Fn(&Eleme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_click_on_a_file_or_a_row_only_selects_it() {
+        let els = [el("AXRow", "lid.txt", 0.0), el("AXImage", "hinge.txt", 30.0), el("AXStaticText", "hinge.txt", 60.0), el("AXRow", "Delete", 90.0), el("AXButton", "Delete", 120.0)];
+        let is = |t: &str, finder: bool| only_selects(&call(json!({"id": 1, "target": t})), &els, || finder);
+        assert!(is("lid.txt", false) && is("hinge.txt", true));
+        assert!(!is("hinge.txt", false) && !is("Delete", true) && !is("gone", true));
+    }
 
     #[test]
     fn a_text_box_is_one_beside_the_words_of_its_label() {

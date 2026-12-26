@@ -375,6 +375,14 @@ pub fn sensitive_field(label: &str, secure: bool) -> Option<String> {
     hit.then(|| format!("Type into \u{201c}{}\u{201d}", label.trim()))
 }
 
+/// Whether `text` is the name of a key that the model wants pressed: it typed the letters “cmd+a” in the middle of a diary
+/// (Kapitsa 4-bit, 2026-12-26). Not when the user named it (`said`): then it can be what they want written.
+pub fn means_a_key(text: &str, said: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    let held = ["cmd", "command", "ctrl", "control", "alt", "option", "shift"];
+    text.split_once('+').is_some_and(|(first, rest)| held.contains(&first) && !rest.is_empty()) && pressed(&text).is_some() && !said.to_lowercase().contains(&text)
+}
+
 /// Whether `text` in that field is a code or a password that the user did not give (`said`). On a made-up safe the model
 /// tried 0000, 1234, 9999 and ten more (Kapitsa 4-bit, 2026-12-26). A card number or a date can be written another way.
 pub fn guessed(text: &str, said: &str, label: &str, secure: bool) -> bool {
@@ -495,6 +503,9 @@ pub fn only_fills(text: &str, focus: Option<(&str, &str, bool)>, app: Option<&st
         _ => text.contains(|c: char| c.is_ascii_digit()) && text.chars().all(|c| c.is_ascii_digit() || "+-*/=.,() ".contains(c)),
     }
 }
+
+/// Letters of a text that is not taken away, or written in, without a second look.
+pub const LONG: usize = 200;
 
 const NO_NAME: &str = "This button has no name that can be read, so it can be one that sends or deletes";
 
@@ -623,7 +634,6 @@ impl Target {
     /// Why `input` waits when it takes away or replaces a long text that was in the box before the task: a second task
     /// emptied a note with the owner's diary of ten days (2026-12-25). A short one, as an address, is replaced on request.
     fn loses(&self, input: Input) -> Option<String> {
-        const LONG: usize = 200;
         let takes = match input {
             Input::Text(_) => true,
             Input::Key(k) => pressed(k).is_some_and(|(held, key)| match key {
@@ -1447,6 +1457,17 @@ mod tests {
         for k in ["return", "cmd+return", "space", "e", "#", "cmd+shift+d", "delete", "cmd+backspace", "cmd+q"] {
             assert!(!harmless_key(k), "{k}");
         }
+    }
+
+    #[test]
+    fn the_name_of_a_key_is_that_key_and_no_text() {
+        for t in ["cmd+a", " Cmd+A\n", "command+shift+z", "shift+enter"] {
+            assert!(means_a_key(t, "Replace the note"), "{t:?}");
+        }
+        for t in ["a+b", "12+34=", "cmd", "cmd+a selects all", "cmd+", "BOX-484"] {
+            assert!(!means_a_key(t, "Replace the note"), "{t:?}");
+        }
+        assert!(!means_a_key("cmd+a", "Write Cmd+A in the note"));
     }
 
     #[test]

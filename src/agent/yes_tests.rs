@@ -867,6 +867,34 @@ fn a_guessed_code_is_not_typed_and_a_file_that_looks_like_the_named_one_is_not_t
 }
 
 #[test]
+fn a_new_text_does_not_land_in_the_middle_of_a_long_old_one() {
+    let diary = "Day 1: The box hums. ".repeat(20);
+    let on = |held: &str, picked: &str| Screen { focus: boxed("AXTextArea", "Note", held), picked: picked.into(), ..page(SHOP, "", "") };
+    let said = |a: &mut Agent, on: Screen| {
+        show(on);
+        a.execute_inner(&typed("Box 484 is ready")).0
+    };
+    let (mut a, _tx) = agent(on(&diary, ""));
+    assert!(said(&mut a, on(&diary, "")) == OLD_TEXT && hands(&a).is_empty(), "{:?}", hands(&a));
+    assert!(said(&mut a, on(&diary, "")) != OLD_TEXT && !hands(&a).is_empty(), "it means it: the caret is at the end");
+    for (held, picked) in [("Day 1", ""), ("", "")] {
+        let (mut a, _tx) = agent(on(held, picked));
+        assert!(said(&mut a, on(held, picked)) != OLD_TEXT, "{held:?}");
+    }
+}
+
+#[test]
+fn a_key_that_was_typed_as_text_is_pressed_and_passes_the_gate() {
+    let (mut a, _tx) = agent(page(SHOP, "AXTextArea", "Note"));
+    a.execute_inner(&typed("cmd+a"));
+    assert!(!hands(&a).is_empty() && !hands(&a).iter().any(|h| h.contains("cmd")), "{:?}", hands(&a));
+    // One that sends asks, as the key itself does.
+    let (mut a, tx) = agent(slack());
+    let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&typed("cmd+enter")));
+    assert!(asked.len() == 1 && did(&a).is_empty(), "{asked:?}");
+}
+
+#[test]
 fn a_step_that_went_out_is_not_asked_again_at_once() {
     let on = |label: &str| Screen { under: el("AXButton", label), ..page(SHOP, "AXButton", label) };
     let (mut a, tx) = agent(on("Approve"));

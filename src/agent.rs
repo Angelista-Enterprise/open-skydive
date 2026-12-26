@@ -118,6 +118,7 @@ const LIST_MOVED: &str = "not done: the list moved since you read it, and anothe
 const NO_CODE: &str = "not typed: this field wants a code or a password, and the user did not give you this one. Never guess one. Call done and say that you do not have it.";
 const SAID_NO_CODE: &str = "Not done: this needs a code or a password that you did not give me.";
 const DONE_ALREADY: &str = "not done: you did this very step before in this task, the user said yes to it and it went out. Look at the screen: if nothing else of the task is left, call done. Only if the task needs it a second time, do it again and the user is asked.";
+const OLD_TEXT: &str = "not typed yet: this box holds a long text from before the task, and nothing of it is selected, so your text would land in the middle of it. To replace it: key cmd+a, then type_text. To add to it: key cmd+down first (cmd+up for the start), then type_text. If the caret is right as it is, type it again.";
 const NO_TEXT: &str = "not done yet: there is no text in the box that has the keyboard, so nothing would be sent. Click the box of the message, type the text, and then do this step. If it is right with no text, do this step again.";
 const IN_THE_BOX: &str = " What you typed is in the box and is not sent: never type it a second time.";
 const MOVED: &str = "not done: the window, its text box or the text in it changed while this waited for the owner's OK, so the OK was for another screen. Look at what is in front now; if the step is still right there, do it again and the owner is asked again.";
@@ -295,6 +296,8 @@ struct Kept {
     selected: Option<String>,
     /// It was told to compare a form with the task before it goes out.
     form_told: bool,
+    /// It was told that its text would land in the middle of an old one.
+    old_told: bool,
     /// It was told that it sends with no text.
     empty_told: bool,
     /// How often it guessed a code: the second time ends the task.
@@ -2297,10 +2300,13 @@ impl Agent {
     /// what it hits.
     fn flag_unfounded(&self, call: &ToolCall, planned: &tools::Planned, by_list: bool) -> bool {
         match &planned.action {
-            Action::Click { button, target, .. } => {
+            Action::Click { button, target, clicks, .. } => {
+                let finder = || crate::apps::front_bundle().as_deref() == Some("com.apple.finder");
                 by_list
                     && button == "left"
-                    && (crate::textmode::only_text_box(call, &self.listed) || target.as_deref().is_some_and(guard::harmless_click))
+                    && (crate::textmode::only_text_box(call, &self.listed)
+                        || *clicks == 1 && crate::textmode::only_selects(call, &self.listed, finder)
+                        || target.as_deref().is_some_and(guard::harmless_click))
             }
             Action::Key { combo } => guard::harmless_key(combo),
             Action::Type { text } => {
@@ -2520,6 +2526,11 @@ impl Agent {
                 return (format!("error: {e:#}"), After::Continue);
             }
         };
+        if let Action::Type { text } = &planned.action
+            && guard::means_a_key(text, &self.repeats.said)
+        {
+            planned.action = Action::Key { combo: text.trim().to_lowercase() };
+        }
         let placing = match place::resolve(&mut planned.action, self.kept.exact.as_deref()) {
             Err(why) => return (why.into(), After::Continue),
             Ok(p) => p,
@@ -2998,6 +3009,12 @@ impl Agent {
                 let free = guard::last_look(Input::Over, &to, &never, true) == Verdict::Allow;
                 if free && to.takes_no_text() && text.split_whitespace().count() > 2 {
                     return Err(NotDone(NO_BOX.into()).into());
+                }
+                // A diary had its new text in the middle of a word, and kept it after the owner's no (2026-12-26).
+                let long = to.command().is_none() && to.picked.is_empty() && to.held.as_deref().is_some_and(|h| h.trim().chars().count() >= guard::LONG);
+                let typed = self.ctl.as_ref().is_some_and(|c| c.know.typed());
+                if long && !typed && !std::mem::replace(&mut self.kept.old_told, true) {
+                    return Err(NotDone(OLD_TEXT.into()).into());
                 }
                 // In a message box Return sends: only a line break at the end of the text is meant as one.
                 let chat = text.contains('\n') && to.sends_typed();
