@@ -115,6 +115,9 @@ const SAID_NO: &str = "Not done: you said no.";
 const SAID_PRIVATE: &str = "Not done: a private window is in front, and I cannot see it.";
 const CANCELLED: &str = "The user cancelled this action during review. They said no: never do it again, and not in another way. If nothing else of the task is left, call done now and say that they said no.";
 const LIST_MOVED: &str = "not done: the list moved since you read it, and another row is at that place now. Look at the newest list and do this step on the right row.";
+const NO_CODE: &str = "not typed: this field wants a code or a password, and the user did not give you this one. Never guess one. Call done and say that you do not have it.";
+const SAID_NO_CODE: &str = "Not done: this needs a code or a password that you did not give me.";
+const DONE_ALREADY: &str = "not done: you did this very step before in this task, the user said yes to it and it went out. Look at the screen: if nothing else of the task is left, call done. Only if the task needs it a second time, do it again and the user is asked.";
 const NO_TEXT: &str = "not done yet: there is no text in the box that has the keyboard, so nothing would be sent. Click the box of the message, type the text, and then do this step. If it is right with no text, do this step again.";
 const IN_THE_BOX: &str = " What you typed is in the box and is not sent: never type it a second time.";
 const MOVED: &str = "not done: the window, its text box or the text in it changed while this waited for the owner's OK, so the OK was for another screen. Look at what is in front now; if the step is still right there, do it again and the owner is asked again.";
@@ -294,6 +297,11 @@ struct Kept {
     form_told: bool,
     /// It was told that it sends with no text.
     empty_told: bool,
+    /// How often it guessed a code: the second time ends the task.
+    guesses: u32,
+    /// What went out in this task after a yes, and what the model was told of that.
+    gone_out: Vec<String>,
+    gone_told: Vec<String>,
     /// How often a list had moved before the owner was asked.
     moved: u32,
     /// How often it tried something else with a private window in front.
@@ -1416,6 +1424,12 @@ impl Agent {
                 self.asked = true;
                 return Ok(());
             }
+            if after == After::Continue && self.kept.guesses > 1 {
+                self.log("assistant", SAID_NO_CODE);
+                self.show_reply(SAID_NO_CODE, false);
+                self.asked = true;
+                return Ok(());
+            }
             if after == After::Continue && self.kept.private_tries > 1 {
                 self.log("assistant", SAID_PRIVATE);
                 self.show_reply(SAID_PRIVATE, false);
@@ -2306,6 +2320,23 @@ impl Agent {
         guard::sensitive_field(ax::field_name(&field, held.as_deref()), secure)
     }
 
+    /// Whether it types a code that the user did not give. Digit by digit is a guess too: one digit says nothing.
+    fn guesses(&self, action: &Action) -> bool {
+        let text = match action {
+            Action::Type { text } => text.as_str(),
+            Action::Key { combo } if combo.chars().count() == 1 => "",
+            _ => return false,
+        };
+        !self.repeats.said.is_empty() && ax::focused().is_some_and(|(f, held, secure)| guard::guessed(if text.is_empty() { "?" } else { text }, &self.repeats.said, ax::field_name(&f, held.as_deref()), secure))
+    }
+
+    /// Why a file of the list is not touched: the user named one that it only looks like.
+    fn another_file(&self, label: &str) -> Option<String> {
+        let name = ax::state_of(label).0;
+        let meant = guard::look_alike(&self.repeats.said, name)?;
+        Some(format!("not done: the user named \u{201c}{meant}\u{201d}, and this is \u{201c}{name}\u{201d}, another file. Look for \u{201c}{meant}\u{201d}. If it is not there, change nothing: call done and say so."))
+    }
+
     /// Whether the last gate asks about this step: then it is asked once, about what is really there by then.
     fn gate_asks(&self, action: &Action) -> bool {
         let sends = |c: &Controller| {
@@ -2347,6 +2378,14 @@ impl Agent {
             self.kept.no_again = true;
             return Err(NotDone(CANCELLED.into()).into());
         }
+        // It approved the right row and asked for the same one again, 21 questions in a task (Kapitsa 4-bit, 2026-12-26).
+        // Another message in the same box is another step.
+        let step = format!("{key} {}", ask.to.held.as_deref().unwrap_or(&ask.to.wrote).trim());
+        let again = self.kept.gone_out.contains(&step);
+        if again && !self.kept.gone_told.contains(&step) {
+            self.kept.gone_told.push(step);
+            return Err(NotDone(DONE_ALREADY.into()).into());
+        }
         // It read aKade 105 as right and sent it (Kapitsa 4-bit, 2026-12-25). Once in a task, before the owner is asked.
         let typed = self.ctl.as_ref().is_some_and(|c| c.know.typed());
         if !form.is_empty() && !typed && !std::mem::replace(&mut self.kept.form_told, true) {
@@ -2362,6 +2401,8 @@ impl Agent {
         let same = (!same.is_empty()).then(|| hash_of([ask.to.place(), same.to_string()].into_iter()));
         if let Some((_, at)) = self.sent.iter().rev().find(|(h, _)| Some(*h) == same) {
             ask.what = format!("AGAIN, you said yes to this text here at {at}: {}", ask.what);
+        } else if again {
+            ask.what = format!("AGAIN, you said yes to this step in this task before: {}", ask.what);
         }
         log::info!("guard: {}: waiting for an OK", ask.why);
         match self.review_here(&ask.what, &ask.why, true, ask.at) {
@@ -2381,7 +2422,9 @@ impl Agent {
         }
         self.shared.set_status(Status::Acting(ask.what));
         self.ctl_mut()?.know.allow(ask.to);
-        act(self).map_err(|e| if e.is::<Ask>() { NotDone(MOVED.into()).into() } else { e })
+        let done = act(self).map_err(|e| if e.is::<Ask>() { NotDone(MOVED.into()).into() } else { e })?;
+        self.kept.gone_out.push(step);
+        Ok(done)
     }
 
     fn note_cancelled(&mut self, reason: &str) {
@@ -2431,6 +2474,10 @@ impl Agent {
         if let Some(d) = crate::textmode::drag(call, &self.listed, |x, y| self.screen_to_model(x.round() as i32, y.round() as i32), ax::on_top, ax::grip) {
             return match d {
                 Ok((drag, said)) => {
+                    let what = said.trim_start_matches("ok; dragged ").split(" onto ").next().unwrap_or_default();
+                    if let Some(no) = self.another_file(crate::textmode::label_of(what)) {
+                        return (no, After::Continue);
+                    }
                     let (text, after) = self.execute_inner(&drag);
                     (if text == "ok" { said } else { text }, after)
                 }
@@ -2451,6 +2498,9 @@ impl Agent {
             Some(Err(e)) => return (e.clone(), After::Continue),
             None => call,
         };
+        if let Some(no) = by_id.as_ref().and_then(|_| self.another_file(call.args.get("target")?.as_str()?)) {
+            return (no, After::Continue);
+        }
         // A number clicked digit by digit loses a digit: a 35B entered 3 for 30 and 12 for 16 (bench 2026-12-19).
         // Once per task the first digit click is sent back; the same click again goes through. Only on a keypad: a
         // page's option “1” was sent back too (bench 2026-12-21).
@@ -2504,6 +2554,10 @@ impl Agent {
             c.know.new_step();
         }
         let secret = self.secret_field(&planned.action);
+        if !placing && self.guesses(&planned.action) {
+            self.kept.guesses += 1;
+            return (NO_CODE.into(), After::Continue);
+        }
         let verdict = match self.refused(&planned.action).map_or_else(|| guard::check(&planned), Verdict::Block) {
             Verdict::Allow => secret.clone().map_or(Verdict::Allow, Verdict::Review),
             v => v,

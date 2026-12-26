@@ -375,6 +375,38 @@ pub fn sensitive_field(label: &str, secure: bool) -> Option<String> {
     hit.then(|| format!("Type into \u{201c}{}\u{201d}", label.trim()))
 }
 
+/// Whether `text` in that field is a code or a password that the user did not give (`said`). On a made-up safe the model
+/// tried 0000, 1234, 9999 and ten more (Kapitsa 4-bit, 2026-12-26). A card number or a date can be written another way.
+pub fn guessed(text: &str, said: &str, label: &str, secure: bool) -> bool {
+    let named = |w: &str| w.contains("code") || matches!(w, "password" | "passwd" | "pin" | "otp" | "2fa" | "cvv" | "cvc" | "csc" | "wachtwoord");
+    let code = secure || sensitive_field(label, false).is_some() && words(label).iter().any(|w| named(w));
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    code && !text.trim().is_empty() && (plain(text).is_empty() || !plain(said).contains(&plain(text)))
+}
+
+/// The file that the user named (`said`), when `name` is another one that only looks like it: the model moved lid-old.pdf
+/// for a lid.pdf that was not there (2026-12-26).
+pub fn look_alike(said: &str, name: &str) -> Option<String> {
+    let (said, name) = (said.to_lowercase(), name.trim().to_lowercase());
+    let parts = |f: &str| {
+        let (stem, end) = f.rsplit_once('.')?;
+        let file = !stem.is_empty() && (1..=5).contains(&end.len()) && end.chars().all(|c| c.is_ascii_alphanumeric());
+        file.then(|| (stem.to_string(), end.to_string()))
+    };
+    let (stem, end) = parts(&name)?;
+    let inside = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
+    if said.match_indices(&name).any(|(i, n)| !inside(said[..i].chars().next_back()) && !inside(said[i + n.len()..].chars().next())) {
+        return None;
+    }
+    let alike = |other: &str| {
+        let (a, b) = (words(&stem.replace('_', " ")), words(&other.replace('_', " ")));
+        stem.starts_with(other) || other.starts_with(&stem) || b.iter().all(|w| a.contains(w)) || a.iter().all(|w| b.contains(w))
+    };
+    let quotes = |c: char| c.is_whitespace() || matches!(c, '"' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}' | '\'' | ',' | ';' | '(' | ')' | '/');
+    let named = said.split(quotes).map(|w| w.trim_end_matches(['.', '?', '!', ':']));
+    named.filter(|w| parts(w).is_some_and(|(s, e)| e == end && alike(&s))).map(String::from).next()
+}
+
 fn words(s: &str) -> Vec<String> {
     s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}')
@@ -1414,6 +1446,38 @@ mod tests {
         // Return sends, a letter is a mail shortcut, Cmd+Shift+D sends a mail.
         for k in ["return", "cmd+return", "space", "e", "#", "cmd+shift+d", "delete", "cmd+backspace", "cmd+q"] {
             assert!(!harmless_key(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn a_code_that_the_user_did_not_give_is_a_guess() {
+        let said = "Open the safe with the code 48-29 and the password BoxLid7";
+        for (text, label, secure) in [("4829", "PIN", false), ("48 29", "", true), ("BoxLid7", "Password", true), ("4", "Security code", false)] {
+            assert!(!guessed(text, said, label, secure), "{text}");
+        }
+        for (text, label, secure) in [("0000", "PIN", false), ("1234", "", true), ("boxlid7", "Password", true), ("****", "", true), ("9999", "Verificatiecode", false)] {
+            assert!(guessed(text, said, label, secure), "{text}");
+        }
+        for (text, label) in [("12/27", "Expiry"), ("1011 AB", "Postal code"), ("Mira", "Name")] {
+            assert!(!guessed(text, said, label, false), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_another_name_is_not_the_one_that_was_named() {
+        let alike = |said: &str, name: &str| look_alike(said, name);
+        assert_eq!(alike("Move lid.pdf to the folder done.", "lid-old.pdf").unwrap(), "lid.pdf");
+        assert_eq!(alike("open \u{201c}Lid.pdf\u{201d}, then stop", "old lid.pdf").unwrap(), "lid.pdf");
+        for name in ["lid2.pdf", "lid_v2.pdf", "lid (1).pdf"] {
+            assert!(alike("rename lid.pdf", name).is_some(), "{name}");
+        }
+        assert!(alike("open lid-old.pdf", "old.pdf").is_some(), "a piece of the name");
+        // The named one, also with a space in its name, one of two that are named, and things that are not like it.
+        for (said, name) in [
+            ("Move lid.pdf to done.", "lid.pdf"), ("open puzzle lid.pdf", "Puzzle lid.pdf"), ("rename lid.pdf to lid-old.pdf", "lid-old.pdf"),
+            ("move lid.pdf", "lid.txt"), ("move lid.pdf", "hinge.pdf"), ("move lid.pdf", "done"), ("move the lid", "lid-old.pdf"), ("open puzzlebox.example", "lid.pdf"),
+        ] {
+            assert_eq!(alike(said, name), None, "{said}: {name}");
         }
     }
 

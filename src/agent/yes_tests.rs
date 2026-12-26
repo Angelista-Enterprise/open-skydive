@@ -799,6 +799,7 @@ fn a_yes_is_for_what_was_there_and_for_nothing_else() {
     // And it is used up: the next click asks again.
     show(on("Send"));
     for _ in 0..2 {
+        a.kept.gone_out.clear();
         assert_eq!(with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&click())).1.len(), 1);
     }
     assert_eq!(did(&a).len(), 2);
@@ -838,6 +839,49 @@ fn a_yes_for_one_row_never_goes_to_the_row_that_took_its_place() {
     show(rows(sam, mira));
     let ((said, _), asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&call("click", json!({"id": 1}))));
     assert!(said == LIST_MOVED && asked.is_empty() && did(&a).is_empty(), "{said} {asked:?}");
+}
+
+#[test]
+fn a_guessed_code_is_not_typed_and_a_file_that_looks_like_the_named_one_is_not_touched() {
+    let (mut a, tx) = agent(page(SHOP, "AXTextField", "PIN"));
+    a.repeats.user_asked("Open the safe with 4829 and move lid.pdf to done");
+    for guess in [typed("0000"), key("1")] {
+        let ((said, _), asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&guess));
+        assert!(said == NO_CODE && asked.is_empty() && hands(&a).is_empty(), "{guess:?}: {said} {:?}", hands(&a));
+    }
+    assert_eq!(a.kept.guesses, 2);
+    with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&typed("4829")));
+    assert!(!hands(&a).is_empty(), "the user gave this one");
+
+    let row = |label: &str, y: f64| ax::Element { frame: (100.0, y, 200.0, 20.0), ..el("AXRow", label).unwrap() };
+    let rows = vec![row("lid-old.pdf", 100.0), row("lid.pdf", 200.0), row("done", 300.0)];
+    let (mut a, _tx) = agent(Screen { app: "Finder", bundle: "com.apple.finder", others: rows.clone(), ..Screen::default() });
+    a.repeats.user_asked("Move lid.pdf to done");
+    a.listed = rows;
+    for step in [json!({"id": 1, "to": 3}), json!({"id": 1, "clicks": 2})] {
+        let said = a.execute_inner(&call("click", step.clone())).0;
+        assert!(said.contains("another file") && hands(&a).is_empty(), "{step}: {said}");
+    }
+    let said = a.execute_inner(&call("click", json!({"id": 2, "to": 3}))).0;
+    assert!(!said.contains("another file"), "{said}");
+}
+
+#[test]
+fn a_step_that_went_out_is_not_asked_again_at_once() {
+    let on = |label: &str| Screen { under: el("AXButton", label), ..page(SHOP, "AXButton", label) };
+    let (mut a, tx) = agent(on("Approve"));
+    let mut go = |yes: bool| {
+        let ((said, _), asked) = with_owner(&mut a, &tx, Some(yes), |a| a.execute_inner(&click()));
+        (said == DONE_ALREADY, asked.first().map(|r| r.description.starts_with("AGAIN, ")))
+    };
+    assert_eq!(go(true), (false, Some(false)));
+    assert_eq!(go(true), (true, None), "the model looks first, the owner hears nothing");
+    show(on("Delete"));
+    assert_eq!(go(true), (false, Some(false)), "another button");
+    show(on("Approve"));
+    assert_eq!(go(true), (false, Some(true)), "it means it, and the question says so");
+    a.begin(&AgentCmd::FromApp("approve it".into(), None));
+    assert_eq!(with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&click())).1.len(), 1, "another task");
 }
 
 #[test]
