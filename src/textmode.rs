@@ -35,7 +35,8 @@ pub fn whole(mut elements: Vec<Element>) -> Vec<Element> {
 }
 
 pub const PROMPT: &str = "\n\nTEXT MODE: each turn lists the controls of the front window as `[n] kind \u{201c}label\u{201d}`, \
-not a picture. To click one, call click with its id n. To type in a field, click its id, then call type_text. \
+not a picture. To click one, call click with its id n. To put text in fields or tick options, call fill once with all of them. \
+To type where the caret is, call type_text. \
 To enter numbers or text into an app (a calculator, a form), type them with type_text and key, not by clicking each button. \
 A `text` line is words on screen, not a control.";
 
@@ -282,7 +283,7 @@ fn plain_text(e: &Element, elements: &[Element]) -> String {
     near.sort_by(|a, b| a.0.total_cmp(&b.0));
     let names: Vec<String> = near.iter().take(3).map(|(_, i)| format!("[{}] {}", i + 1, elements[*i].describe())).collect();
     let near = if names.is_empty() { String::new() } else { format!(" Nearest controls: {}.", names.join(", ")) };
-    format!("not clicked: {} is plain text with nothing to press under it, so a click there does nothing.{near} Or use the keyboard (esc, tab, return, a shortcut).", e.describe())
+    format!("not clicked: {} is plain text with nothing to press under it, so a click there does nothing. To move it (a card on a board), call click with its id and to, the id to drop it on.{near} Or use the keyboard (esc, tab, return, a shortcut).", e.describe())
 }
 
 /// Whether `target` is a digit of a keypad in the list: one digit, with most of the other nine as buttons beside it.

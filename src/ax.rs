@@ -527,6 +527,21 @@ pub fn on_display(e: &Element, size: (f64, f64)) -> bool {
     (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y)
 }
 
+#[test]
+fn only_what_is_wholly_out_of_view_is_scrolled_away() {
+    let w = (0.0, 40.0, 1200.0, 700.0);
+    let row = |y: f64| scrolled_away(w, (20.0, y, 300.0, 18.0));
+    assert!(row(20.0) && row(740.0) && !row(30.0) && !row(400.0) && !row(730.0));
+    // The page itself is longer than the window, and a holder with no size can have what is in view.
+    assert!(!scrolled_away(w, (0.0, -900.0, 1200.0, 4000.0)) && !scrolled_away(w, (0.0, -900.0, 0.0, 0.0)));
+}
+
+/// Whether a page's element of frame `f` is wholly above or below the window `w`. One with no size says nothing of what
+/// is in it.
+pub fn scrolled_away(w: (f64, f64, f64, f64), f: (f64, f64, f64, f64)) -> bool {
+    f.2 > 1.0 && f.3 > 1.0 && (f.1 + f.3 <= w.1 || f.1 >= w.1 + w.3)
+}
+
 /// Where typed text went, judged from the focused element afterwards.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Typed {
@@ -1972,6 +1987,7 @@ mod mac {
     fn scan(win: Option<Owned>, cap: usize, keep: impl Fn(&str) -> bool, mut menus: Option<&mut Vec<Owned>>) -> Vec<Element> {
         let Some(win) = win else { return Vec::new() };
         let deadline = Instant::now() + Duration::from_millis(400);
+        let shown = frame(win.0);
         let mut out = Vec::new();
         let mut stack = vec![(retained(win.0), false)];
         let mut seen = 0;
@@ -1981,6 +1997,11 @@ mod mac {
                 break;
             }
             let role = role_of(e.0);
+            // What a page scrolled out of view takes no time and no place: on a list of 180 rows the walk ended before
+            // the rows in view, and a 35B made up the one it looked for (hard round, 2026-12-26).
+            if in_page && shown.zip(frame(e.0)).is_some_and(|(w, f)| super::scrolled_away(w, f)) {
+                continue;
+            }
             let in_page = in_page || role == "AXWebArea";
             if role == "AXMenu" && !in_page {
                 // A closed submenu is in the tree with no size.
