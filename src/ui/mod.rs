@@ -429,6 +429,8 @@ impl eframe::App for App {
         self.shared.ui.lock().listening = self.voice.is_listening();
 
         let pal = Palette::for_mode(ui.visuals().dark_mode);
+        // Gnomon's card is the only one, until the owner opens ours or talks to it.
+        let away = !self.open && !self.menu_open && !self.voice.is_listening() && self.shared.faced();
         if self.open {
             // Lay out with room to spare (not limited by the window as it
             // is now), then size the window to what was drawn.
@@ -442,7 +444,7 @@ impl eframe::App for App {
             });
             let content_h = (resp.response.rect.height() - 2.0 * MARGIN).max(BAR_H);
             self.place_window(&ctx, vec2(BAR_W, content_h), MARGIN);
-        } else {
+        } else if !away {
             let size = self.compact_ui(ui, &pal);
             self.place_window(&ctx, size, orb::MARGIN);
         }
@@ -459,14 +461,14 @@ impl eframe::App for App {
             if !on {
                 u.bar_click_through_until = None;
             }
-            on
+            on || away
         };
         if through != self.click_through {
             ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(through));
             self.click_through = through;
             self.shared.ui.lock().bar_click_through = through;
         }
-        if through {
+        if through && !away {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 

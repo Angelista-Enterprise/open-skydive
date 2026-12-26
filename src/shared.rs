@@ -259,7 +259,14 @@ pub struct Shared {
     pub ended: Mutex<Option<&'static str>>,
     /// The source file that asked for the last stop: `src/bridge.rs` is another app, `src/watch.rs` Esc or the mouse.
     pub stopped_by: Mutex<&'static str>,
+    /// When Gnomon last said that its card is on the screen, and the question that stands on it (`face` on the bridge).
+    pub face: Mutex<Option<(Instant, String)>>,
+    /// How many runs began: the number of the one that runs.
+    pub runs: AtomicU64,
 }
+
+/// Gnomon says this often enough that its card is there; after so long a silence our own window is back.
+const FACE_LASTS: Duration = Duration::from_secs(3);
 
 /// At most this many waiting notes: the oldest go first (a long idle stretch must not fill a turn).
 const NOTES_LIMIT: usize = 40;
@@ -301,6 +308,8 @@ impl Shared {
             private: AtomicBool::new(false),
             ended: Mutex::new(None),
             stopped_by: Mutex::new(""),
+            face: Mutex::new(None),
+            runs: AtomicU64::new(0),
         })
     }
 
@@ -405,7 +414,15 @@ impl Shared {
         *self.window.lock() = None;
         *self.ended.lock() = None;
         self.private.store(false, Ordering::SeqCst);
+        self.runs.fetch_add(1, Ordering::SeqCst);
         self.running.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether Gnomon shows all that our own card would: then ours is not drawn. A question that is not on its card is.
+    pub fn faced(&self) -> bool {
+        self.face.lock().as_ref().is_some_and(|(at, review)| {
+            at.elapsed() < FACE_LASTS && !matches!(&*self.status.lock(), Status::Review(r) if r.id.to_string() != *review)
+        })
     }
 
     /// The task works in `window` now. Gnomon's sheet or Docklane's panel can have the keyboard for a moment (a task

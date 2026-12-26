@@ -80,6 +80,7 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
     let mut hello: Option<(String, Option<[u32; 8]>)> = None;
     let mut lines = BufReader::new(conn);
     let mut line = String::new();
+    let mut face = false;
     while lines.read_line(&mut line).is_ok_and(|n| n > 0) {
         let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
         line.clear();
@@ -98,7 +99,19 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
             }
         } else if req["op"] == "review" && !(may(&out, req["allow"] != false) && same(&out) && last(&mut lines)) {
             log::warn!("bridge: an answer to a question came from a program that is not Gnomon");
-            json!({"error": NOT_GNOMON})
+            no(&out)
+        } else if req["op"] == "face" {
+            // Gnomon's service sends it: a face says no yes, it only takes our own card off the screen.
+            // Each second: the signature is read once, after that it is the same program (`greeted`).
+            if (face || may(&out, false)) && greeted(&out) && last(&mut lines) {
+                face = true;
+                *shared.face.lock() = Some((std::time::Instant::now(), req["review"].as_str().unwrap_or_default().into()));
+                json!({"ok": true})
+            } else {
+                no(&out)
+            }
+        } else if req["op"] == "resume" {
+            if may(&out, true) && greeted(&out) && last(&mut lines) { resume(shared, agent, &req) } else { no(&out) }
         } else {
             handle(shared, agent, &req)
         };
@@ -106,6 +119,37 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
             break;
         }
     }
+    if face {
+        *shared.face.lock() = None;
+        shared.repaint();
+    }
+}
+
+#[cfg(unix)]
+fn no(_: &std::os::unix::net::UnixStream) -> Value {
+    json!({"error": NOT_GNOMON})
+}
+
+/// The owner lets the hands go on: only the task that they saw paused.
+#[cfg(unix)]
+fn resume(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
+    if shared.status() != Status::Paused || req["task"].as_str() != Some(&*task_id(shared)) {
+        return json!({"error": "that task is not paused"});
+    }
+    let _ = agent.send(AgentCmd::Resume);
+    json!({"ok": true})
+}
+
+fn task_id(shared: &Shared) -> String {
+    shared.runs.load(std::sync::atomic::Ordering::SeqCst).to_string()
+}
+
+/// The number of a notice: the same words have the same one.
+fn notice_id(text: &str) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    format!("{:x}", h.finish())
 }
 
 /// Whether nothing waits behind the line just read. macOS names who used the connection last: a program that shares it
@@ -277,10 +321,11 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 .rev()
                 .map(|f| json!({"kind": format!("{:?}", f.kind), "text": f.text}))
                 .collect();
+            let notices: Vec<Value> = ui.notices.iter().map(|n| json!({"id": notice_id(n), "text": n})).collect();
             drop(ui);
             let status = shared.status();
             let review = match &status {
-                Status::Review(r) => json!({"what": r.description, "why": r.reason, "waits": r.waits, "cut": crate::guard::cut(&r.description)}),
+                Status::Review(r) => json!({"id": r.id.to_string(), "what": r.description, "why": r.reason, "waits": r.waits, "cut": crate::guard::cut(&r.description)}),
                 _ => Value::Null,
             };
             let mut reply = json!({
@@ -289,8 +334,15 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 "working": shared.running.load(std::sync::atomic::Ordering::SeqCst),
                 "paused": matches!(status, Status::Paused),
                 "done": APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst),
-                "feed": feed
+                "feed": feed,
+                "notices": notices
             });
+            if reply["working"] == true {
+                reply["task"] = json!(task_id(shared));
+            }
+            if reply["paused"] == true {
+                reply["paused_why"] = json!(if shared.voice_paused.load(std::sync::atomic::Ordering::SeqCst) { "voice" } else { "mouse" });
+            }
             if let Some(placed) = *shared.placed.lock() {
                 reply["placed"] = json!(placed.ok());
                 if let Some(note) = placed.note() {
@@ -312,8 +364,9 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             let Some(allow) = req.get("allow").and_then(Value::as_bool) else {
                 return json!({"error": "give allow as true or false"});
             };
+            let named = |r: &crate::shared::Review| req.get("id").is_none_or(|id| id.as_str() == Some(&*r.id.to_string()));
             match shared.status() {
-                Status::Review(r) if req.get("what").and_then(Value::as_str) == Some(r.description.as_str()) => {
+                Status::Review(r) if req.get("what").and_then(Value::as_str) == Some(r.description.as_str()) && named(&r) => {
                     if allow && !r.takes(std::time::Instant::now()) {
                         return json!({"error": crate::shared::TOO_SOON});
                     }
@@ -327,6 +380,11 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 }
                 _ => json!({"error": "that review is not waiting any more"}),
             }
+        }
+        // The owner closed it on Gnomon's card.
+        "notice_seen" => {
+            shared.ui.lock().notices.retain(|n| req["id"].as_str() != Some(&*notice_id(n)));
+            json!({"ok": true})
         }
         "stop" => {
             shared.request_stop();
@@ -682,7 +740,10 @@ mod tests {
         };
         assert!(answer("Click Send", true)["error"].is_string(), "nothing waits");
         ask(7, "Click Send", read);
-        assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"what": "Click Send", "why": "sends a message", "waits": true, "cut": false}));
+        assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"id": "7", "what": "Click Send", "why": "sends a message", "waits": true, "cut": false}));
+        let named = |id: &str| handle(&shared, &tx, &json!({"op": "review", "id": id, "what": "Click Send", "allow": false}));
+        assert!(named("6")["error"].is_string() && rx.try_recv().is_err(), "the same words, another question");
+        assert!(named("7")["ok"] == true && matches!(rx.try_recv(), Ok(AgentCmd::CancelReview(7))));
         assert!(answer("Click Delete", true)["error"].is_string(), "a yes to another review");
         assert!(handle(&shared, &tx, &json!({"op": "review", "what": "Click Send"}))["error"].is_string(), "no answer in it");
         assert!(rx.try_recv().is_err(), "nothing reached the agent");
@@ -795,6 +856,64 @@ mod tests {
         }
         assert_eq!(yes_line(&asking(), &tx, |_, _| true, true, "")["ok"], true);
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(7))));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn our_card_is_gone_only_while_gnomon_shows_the_same() {
+        let shared = asking();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (mut here, there) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::scope(|s| {
+            // Gnomon's service gives no yes and starts nothing.
+            let serves = s.spawn(|| serve(there, &shared, &tx, |_, yes| !yes));
+            let mut answers = BufReader::new(here.try_clone().unwrap()).lines().map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap());
+            let mut says = |line: Value| {
+                writeln!(here, "{line}").unwrap();
+                answers.next().unwrap()
+            };
+            assert!(says(json!({"op": "face", "review": "7"}))["error"].is_string() && !shared.faced(), "no hello");
+            let word = says(json!({"op": "hello"}))["word"].clone();
+            says(json!({"op": "face", "word": word}));
+            assert!(!shared.faced(), "a question that is not on its card");
+            says(json!({"op": "face", "word": word, "review": "7"}));
+            assert!(shared.faced());
+            shared.set_status(Status::Paused);
+            assert!(says(json!({"op": "resume", "word": word, "task": "0"}))["error"].is_string() && rx.try_recv().is_err());
+            shared.face.lock().as_mut().unwrap().0 -= std::time::Duration::from_secs(4);
+            assert!(!shared.faced(), "it says nothing any more");
+            says(json!({"op": "face", "word": word}));
+            assert!(shared.faced());
+            here.shutdown(std::net::Shutdown::Both).unwrap();
+            serves.join().unwrap();
+        });
+        assert!(!shared.faced(), "it is gone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_task_that_is_paused_goes_on_and_a_notice_closes_by_its_number() {
+        let shared = asking();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        shared.run_begins();
+        let status = || handle(&shared, &tx, &json!({"op": "status"}));
+        let id = status()["task"].clone();
+        let go = |task: &Value| resume(&shared, &tx, &json!({"task": task}))["ok"] == true;
+        assert!(!go(&id), "it is not paused");
+        shared.set_status(Status::Paused);
+        assert_eq!(status()["paused_why"], "mouse");
+        assert!(!go(&json!("0")) && !go(&Value::Null) && rx.try_recv().is_err());
+        assert!(go(&id) && matches!(rx.try_recv(), Ok(AgentCmd::Resume)));
+        shared.run_begins();
+        assert!(!go(&id), "another task");
+
+        shared.notice("The microphone is off");
+        shared.notice("No permission");
+        let first = status()["notices"][0].clone();
+        assert_eq!(first["text"], "The microphone is off");
+        handle(&shared, &tx, &json!({"op": "notice_seen", "id": first["id"]}));
+        assert_eq!(status()["notices"].as_array().unwrap().len(), 1);
+        assert_eq!(status()["notices"][0]["text"], "No permission");
     }
 
     #[cfg(unix)]
