@@ -306,6 +306,11 @@ impl Controller {
         let browser = to.page || crate::apps::is_browser(&to.app);
         let page = browser.then(ax::web_area).flatten();
         to.form = crate::textmode::filled(&all, page, browser).into_iter().map(|e| long(e).unwrap_or_else(|| e.label.clone())).collect();
+        // An order went out with no colour, and its question did not say so (Engine's round, 2026-12-26).
+        if let Some(page) = page.filter(|_| !to.form.is_empty()) {
+            let empty = |e: &&ax::Element| ax::held_in(e).is_some_and(|held| held.trim().is_empty());
+            to.form.extend(crate::textmode::blank(&all, page).take(8).filter(empty).map(|e| format!("{}: empty", e.label)));
+        }
         // The list moved while the owner read the question, and their yes for the row of Mira Bakker went to the one of
         // Sam de Wit: the same name at the same place (2026-12-26). A key presses the button that has the keyboard.
         if !to.name.is_empty() && !guard::text_entry(&to.role) {

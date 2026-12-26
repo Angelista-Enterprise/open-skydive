@@ -731,7 +731,8 @@ fn a_text_with_no_box_to_go_in_is_a_slip_and_no_question() {
 fn a_question_about_a_form_shows_what_stands_in_it() {
     let field = |label: &str| el("AXTextField", label).unwrap();
     let asked = |others: Vec<ax::Element>| {
-        let (mut a, tx) = agent(Screen { under: el("AXButton", "Send"), others, ..page(SHOP, "AXButton", "Send") });
+        let empty = others.iter().find(|e| e.label == "Colour").cloned().map(|e| (e, String::new()));
+        let (mut a, tx) = agent(Screen { under: el("AXButton", "Send"), others, idle: empty, ..page(SHOP, "AXButton", "Send") });
         let mut go = || with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&click()));
         let ((said, _), first) = go();
         if first.is_empty() {
@@ -745,6 +746,8 @@ fn a_question_about_a_form_shows_what_stands_in_it() {
     let said = asked(vec![bar.clone(), field("Street: aKade 105"), field("City: Breda")]);
     assert!(said.contains(", with “Street: aKade 105”, “City: Breda”") && !said.contains("search bar"), "{said}");
     assert!(!asked(vec![bar, field("City: Breda")]).contains("with"), "one box is no form");
+    let said = asked(vec![field("Street: aKade 105"), field("Colour")]);
+    assert!(said.contains("“Colour: empty”"), "{said}");
     // What is chosen and ticked goes out too, and a box that the page calls a search.
     let more = [("AXPopUpButton", "From: Savings"), ("AXCheckBox", "Weekly: on"), ("AXCheckBox", "Gift: off"), ("AXTextField", "Search code: lid"), ("AXSearchField", "Find: hinge")];
     let said = asked([field("Street: aKade 105")].into_iter().chain(more.map(|(r, l)| el(r, l).unwrap())).collect());

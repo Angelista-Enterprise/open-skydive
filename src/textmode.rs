@@ -544,6 +544,13 @@ pub fn filled(elements: &[Element], page: Option<(f64, f64, f64, f64)>, browser:
     elements.iter().filter(sends).collect()
 }
 
+/// The boxes of a web page (`page`: where it is) whose label says nothing of a text in them: they can be empty.
+pub fn blank(elements: &[Element], page: (f64, f64, f64, f64)) -> impl Iterator<Item = &Element> {
+    let inside = move |e: &Element| Element { frame: page, ..e.clone() }.contains(e.center());
+    let named = |e: &Element| !e.label.is_empty() && e.label != "empty" && !e.label.contains(": ");
+    elements.iter().filter(move |e| crate::ax::takes_text(&e.role) && e.role != "AXSearchField" && named(e) && inside(e))
+}
+
 /// The words that say what a button at `at` pays for or approves: those beside it, and each total of the window.
 pub fn price(at: (f64, f64), elements: &[Element]) -> Option<String> {
     let e = elements.iter().find(|e| crate::ax::actionable(&e.role) && e.contains(at))?;

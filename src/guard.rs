@@ -973,7 +973,8 @@ pub fn last_look(input: Input, to: &Target, never: &[String], sends: bool) -> Ve
         Input::Text(t) if to.terminal() && t.contains(['\n', '\r']) => Some(RUNS_COMMAND.into()),
         Input::Drop => {
             let trash = words(&to.name).iter().any(|w| matches!(w.as_str(), "trash" | "bin" | "prullenmand" | "airdrop"));
-            let why = (trash || to.sends_by(&to.name)).then(|| format!("Drop it on \u{201c}{}\u{201d}", to.name.trim()));
+            // Not “Done” after typing: a card that is dropped there only moves to that column.
+            let why = (trash || risky_on(&to.role, &to.name)).then(|| format!("Drop it on \u{201c}{}\u{201d}", to.name.trim()));
             why.or(to.nameless().then(|| NO_NAME.into()))
         }
         Input::Key(k) if to.bookmark && pressed(k).is_some_and(|(_, key)| matches!(key, Key::Return | Key::Space)) => Some(BOOKMARK.into()),
@@ -1364,6 +1365,8 @@ mod tests {
         let drop = |role, name| last_look(Input::Drop, &on(role, name, "Dock"), &[], true);
         assert!([("AXDockItem", "Trash"), ("AXDockItem", "Prullenmand"), ("AXButton", "Send")].iter().all(|(r, n)| drop(r, n) != Verdict::Allow));
         assert!([("AXDockItem", "Downloads"), ("AXRow", "BOX-484"), ("AXGroup", "")].iter().all(|(r, n)| drop(r, n) == Verdict::Allow));
+        let column = Target { typed: true, page: true, ..on("AXGroup", "Done", "Google Chrome") };
+        assert_eq!(last_look(Input::Drop, &column, &[], true), Verdict::Allow);
     }
 
     #[test]

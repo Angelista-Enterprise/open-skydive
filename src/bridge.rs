@@ -106,8 +106,8 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
         } else if req["op"] == "review" && !(may(req["allow"] != false) && (req["allow"] == false || greeted) && last(&mut lines) && still()) {
             log::warn!("bridge: an answer to a question came from a program that is not Gnomon");
             json!({"error": NOT_GNOMON})
-        } else if req["op"] == "review" && req["allow"] != false && req["by"] == "finger" {
-            // Gnomon took the owner's finger on its card. It counts for the question that stood there long enough to be read,
+        } else if req["op"] == "review" && req["allow"] != false && (req["by"] == "finger" || req["by"] == "password") {
+            // Gnomon took the owner's finger on its card, or their password in a window of macOS beside it. It counts for the question that stood there long enough to be read,
             // and for no other: then no window of macOS asks for it again.
             let read = shown.as_ref().filter(|_| app).is_some_and(|(id, since, said)| {
                 req["id"] == **id && since.elapsed() >= crate::shared::SOON && said.elapsed() < crate::shared::FACE_LASTS
@@ -119,6 +119,7 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
                     shared.finger.store(id, std::sync::atomic::Ordering::SeqCst);
                     let answer = handle(shared, agent, &req);
                     if answer["ok"] == true {
+                        log::info!("bridge: the yes on Gnomon's card, by {}", req["by"]);
                         json!({"ok": true})
                     } else {
                         shared.finger.store(0, std::sync::atomic::Ordering::SeqCst);
