@@ -542,6 +542,19 @@ fn the_window_under_the_point_counts_and_not_the_one_in_front() {
 }
 
 #[test]
+fn a_click_from_the_list_never_lands_in_a_window_of_another_app() {
+    let row = el("AXRow", "BOX-484").unwrap();
+    let panel = |under: Screen| Screen { app: "TextEdit", bundle: "com.apple.TextEdit", window: 1, others: vec![row.clone()], beside: Some(Box::new(under)), ..Screen::default() };
+    let service = Screen { app: "Open", bundle: "com.apple.appkit.xpc.openAndSavePanelService", under: Some(row.clone()), ..Screen::default() };
+    for (under, lands) in [(Screen { under: el("AXLink", "BOX-484"), ..page(SHOP, "", "") }, false), (service, true)] {
+        let (mut a, _tx) = agent(panel(under));
+        a.listed = vec![row.clone()];
+        let said = a.execute_inner(&call("click", json!({"id": 1}))).0;
+        assert_eq!((said.starts_with("not clicked: a window of another app"), hands(&a).is_empty()), (!lands, !lands), "{said}");
+    }
+}
+
+#[test]
 fn after_a_no_the_same_button_is_not_asked_again_until_the_owner_speaks() {
     let (mut a, tx) = agent(Screen { under: el("AXButton", "Send"), ..slack() });
     let asks = |a: &mut Agent, step: &ToolCall| {
@@ -1146,6 +1159,27 @@ fn a_task_in_a_private_app_leaves_no_text_on_disk() {
         assert!(private && text.lines().count() == 1 && !text.contains("BOX-484"), "{text}");
     }
     std::fs::remove_dir_all(dir).unwrap();
+    // Web mail and web chat by their address, a page whose address cannot be read, and a step that only goes there.
+    let is = |on: Screen, step: Option<ToolCall>| {
+        let (mut a, tx) = agent(on);
+        a.note_private();
+        if let Some(step) = step {
+            assert!(!a.shared.private.load(Ordering::SeqCst));
+            // The owner says no, so it opens nothing.
+            let sensitive = ToolCall { args: { let mut v = step.args.clone(); v["sensitive"] = json!(true); v }, ..step };
+            a.shared.config.write().behavior.never_apps.push("mail".into());
+            with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&sensitive));
+        }
+        a.shared.private.load(Ordering::SeqCst)
+    };
+    for url in [
+        "https://mail.google.com/mail/u/0/#inbox", "https://app.slack.com/client", "https://web.whatsapp.com/", "https://outlook.office.com/mail/", "https://outlook.office365.com/mail/",
+        "https://outlook.live.com/mail/0/", "https://messages.google.com/web/", "https://mail.proton.me/u/0/inbox", "https://www.icloud.com/mail/",
+    ] {
+        assert!(is(Screen { page: Some(url), ..shop() }, None), "{url}");
+    }
+    assert!(is(Screen { page: None, unread: true, ..shop() }, None) && !is(shop(), None));
+    assert!(is(shop(), Some(call("open_url", json!({"url": "https://mail.lidbox.test/?q=box"})))));
     for (task, there) in [("write to Mira in Slack", true), ("look in my mail", true), ("make a note in TextEdit", false)] {
         assert_eq!(guard::unwritten(task, &[]), there, "{task}");
     }

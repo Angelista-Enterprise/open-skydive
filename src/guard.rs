@@ -1008,7 +1008,10 @@ pub fn unseen(window: &str, to: &Target, never: &[String]) -> Option<String> {
 }
 
 /// Apps, and the sites that begin so, where a task leaves no text on disk: the owner's messages, mail and notes.
-const UNWRITTEN: [&str; 9] = ["WhatsApp", "Slack", "Messages", "MobileSMS", "Mail", "Outlook", "Notes", "wa.me", "Telegram"];
+const UNWRITTEN: [&str; 16] = [
+    "WhatsApp", "Slack", "Messages", "MobileSMS", "Mail", "Outlook", "Notes", "wa.me", "Telegram", "Gmail", "Fastmail", "iCloud", "Teams", "Discord", "Signal",
+    "Messenger",
+];
 
 /// Whether nothing of a task is written down once it is there: `what` is an app, its bundle id, a site, or the task.
 pub fn unwritten(what: &str, never: &[String]) -> bool {

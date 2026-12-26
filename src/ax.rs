@@ -700,6 +700,14 @@ pub fn grip(e: &Element) -> (f64, f64) {
     name.filter(|&p| reaches(e, p)).unwrap_or_else(|| spot(e))
 }
 
+/// Whether a window of another app than the one that the list was read from takes a click at (x, y). A row below the edge of
+/// an Open panel has a place on the screen too: there is the window behind it.
+pub fn strays(x: i32, y: i32) -> bool {
+    let (Some(under), Some((_, front))) = (app_at(x, y), window_in_front()) else { return false };
+    // The Open and Save panels of every app are drawn by a service of macOS.
+    under != front && !under.starts_with(&format!("{front}.")) && !under.starts_with("com.apple.appkit.xpc.")
+}
+
 /// Where a click on `e` goes: its centre, else a part of it that something else does not cover. A system prompt lay
 /// over the middle of Finder's rows and every click on one was refused (bench 2026-12-21).
 pub fn spot(e: &Element) -> (f64, f64) {

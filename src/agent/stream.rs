@@ -329,7 +329,24 @@ impl Agent {
         let never = self.shared.config.read().behavior.never_apps.clone();
         let there = |what: &str| crate::guard::unwritten(what, &never);
         let window = crate::ax::screen_key(None).unwrap_or_default();
-        if crate::guard::is_private(&window) || crate::apps::front_bundle().is_some_and(|b| there(&b)) || there(&crate::ax::reached(None).place()) {
+        let at = crate::ax::reached(None);
+        // A page whose address cannot be read can be the owner's mail.
+        if at.unread || crate::guard::is_private(&window) || crate::apps::front_bundle().is_some_and(|b| there(&b)) || there(&at.place()) {
+            self.shared.private.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The same for where a step goes, before it is there: another app asks for the status in between.
+    pub(super) fn note_going(&self, action: &crate::tools::Action) {
+        use crate::tools::Action;
+        let never = self.shared.config.read().behavior.never_apps.clone();
+        let private = match action {
+            Action::ComposeEmail { .. } => true,
+            Action::OpenUrl { url, .. } => url.trim().to_lowercase().starts_with("mailto:") || crate::links::sites(url).iter().any(|s| crate::guard::unwritten(s, &never)),
+            Action::OpenApp { name } => crate::guard::unwritten(name, &never),
+            _ => false,
+        };
+        if private {
             self.shared.private.store(true, Ordering::SeqCst);
         }
     }

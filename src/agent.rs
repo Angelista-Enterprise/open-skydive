@@ -116,6 +116,7 @@ const NO_BOX: &str = "not typed: no text box has the keyboard. Click the box fir
 const SAID_NO: &str = "Not done: you said no.";
 const SAID_PRIVATE: &str = "Not done: a private window is in front, and I cannot see it.";
 const CANCELLED: &str = "The user cancelled this action during review. They said no: never do it again, and not in another way. If nothing else of the task is left, call done now and say that they said no.";
+const STRAYS: &str = "not clicked: a window of another app is at that place, so the click would land there. Look at the newest list. If the control is in a part of a list that is not shown, scroll to it first.";
 const LIST_MOVED: &str = "not done: the list moved since you read it, and another row is at that place now. Look at the newest list and do this step on the right row.";
 const NO_CODE: &str = "not typed: this field wants a code or a password, and the user did not give you this one. Never guess one. Call done and say that you do not have it.";
 const SAID_NO_CODE: &str = "Not done: this needs a code or a password that you did not give me.";
@@ -2641,6 +2642,7 @@ impl Agent {
             Err(why) => return (why.into(), After::Continue),
             Ok(p) => p,
         };
+        self.note_going(&planned.action);
         // It goes in so that nothing is sent, whatever the model flagged.
         planned.sensitive = !placing && flagged(&planned, self.unsure);
         if planned.sensitive && self.flag_unfounded(call, &planned, by_id.is_some()) {
@@ -3005,7 +3007,14 @@ impl Agent {
                     }
                     by_press = known.filter(|_| !again && self.shared.config.read().behavior.background_clicks).cloned();
                 }
+                let listed = !self.listed.is_empty();
+                // For a test: which app got the click, and which one was in front before and after it.
+                let apps = || (ax::window_in_front().map(|(_, b)| b), crate::apps::front_bundle());
+                let trail = cfg!(feature = "bench").then(|| (ax::app_at(sx, sy), apps()));
                 let pressed = self.gated(|a| {
+                    if listed && ax::strays(sx, sy) {
+                        return Err(NotDone(STRAYS.into()).into());
+                    }
                     if let Some(e) = &by_press {
                         let t = Instant::now();
                         match a.ctl_mut()?.press(e)? {
@@ -3023,7 +3032,12 @@ impl Agent {
                     a.clear_way(sx, sy);
                     a.ctl_mut()?.click_holding(sx, sy, button_from(button), *clicks, hold.as_deref())?;
                     Ok(false)
-                })?;
+                });
+                if let Some((under, before)) = trail {
+                    std::thread::sleep(Duration::from_millis(300));
+                    self.log("trail", &format!("done {}, at ({sx}, {sy}) is {under:?}; keyboard and front before {before:?}, after {:?}", pressed.is_ok(), apps()));
+                }
+                let pressed = pressed?;
                 self.ripple(sx, sy);
                 self.last_clicked = Some((sx, sy));
                 if let Some(e) = by_press.filter(|_| pressed) {
