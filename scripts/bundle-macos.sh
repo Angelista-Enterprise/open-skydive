@@ -7,8 +7,13 @@ cd "$(dirname "$0")/.."
 
 # OPEN_SKYDIVE_TEST=1: the app for scripts/screen-round.mjs. A script can say yes to it, so it has a name, an id and
 # permissions of its own, and it is never installed.
+# OPEN_SKYDIVE_TEST=mini: the same for another Mac that is only for tests, with another id and a certificate that asks
+# nothing (make-signing-cert.sh "Open Skydive Test Signing"). Allow it nothing on the Mac that it is built on.
 if [ -n "${OPEN_SKYDIVE_TEST:-}" ]; then
   NAME="Open Skydive Test" ID="dev.openskydive.test"
+  if [ "$OPEN_SKYDIVE_TEST" = mini ]; then
+    ID="dev.openskydive.minitest" OPEN_SKYDIVE_SIGN="Open Skydive Test Signing"
+  fi
   export CARGO_TARGET_DIR=target/test-app
   cargo build --release --features bench
 else

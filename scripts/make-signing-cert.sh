@@ -8,8 +8,11 @@
 #
 # Remove it any time with:
 #   security delete-identity -c "Open Skydive Local Signing"
+#
+# With "Open Skydive Test Signing" as its argument: the one for OPEN_SKYDIVE_TEST=mini (bundle-macos.sh). Any program here
+# can sign with it, so an app with it gets no permission on this Mac.
 set -euo pipefail
-NAME="Open Skydive Local Signing"
+NAME="${1:-Open Skydive Local Signing}"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 
 if security find-certificate -c "$NAME" "$KEYCHAIN" >/dev/null 2>&1; then
