@@ -319,8 +319,10 @@ impl Controller {
         to.form = crate::textmode::filled(&all, page, browser).into_iter().map(|e| long(e).unwrap_or_else(|| e.label.clone())).collect();
         // An order went out with no colour, and its question did not say so (Engine's round, 2026-12-26).
         if let Some(page) = page.filter(|_| !to.form.is_empty()) {
-            // A menu with nothing chosen can give no value at all.
-            let empty = |e: &&ax::Element| ax::held_in(e).map_or(e.role == "AXPopUpButton", |held| held.trim().is_empty());
+            // A menu with nothing chosen can give no value at all. So does a button that opens a menu, as “More actions” beside
+            // a message: there it is no part of what is sent.
+            let form = to.form.len() > 1 || !(to.sends_typed() || guard::sends_text(&to.name));
+            let empty = |e: &&ax::Element| ax::held_in(e).map_or(form && e.role == "AXPopUpButton", |held| held.trim().is_empty());
             to.form.extend(crate::textmode::blank(&all, page).take(8).filter(empty).map(|e| format!("{}: empty", e.label)));
             to.form.extend(crate::textmode::unchosen(&all, page));
         }

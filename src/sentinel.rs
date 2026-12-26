@@ -214,9 +214,15 @@ fn in_their_way(pid: i32) -> bool {
     !cfg!(test) && (locked() || idle.keys < QUIET && front() || idle.buttons < QUIET && (front() || under()))
 }
 
+const WAITS: &str = "You are using the Mac: waiting until you stop.";
+
 fn hold<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel::Receiver<T>) -> (String, bool) {
     shared.set_status(Status::Paused);
-    shared.push_feed(FeedKind::System, "You are using the Mac: waiting until you stop.");
+    // Once in a task: they know that they use the Mac.
+    let told = shared.ui.lock().feed.iter().rev().take_while(|f| f.kind != FeedKind::User).any(|f| f.text == WAITS);
+    if !told {
+        shared.push_feed(FeedKind::System, WAITS);
+    }
     let mut h = Hold::new(Instant::now(), io::cursor().unwrap_or_default());
     // A stop or a message ends the hold at once: the turn loop reads it next.
     while !shared.stop_requested() && waiting.is_empty() {
@@ -326,6 +332,20 @@ mod tests {
     use super::*;
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn the_owner_is_told_once_in_a_task_that_it_waits() {
+        let shared = Shared::new(crate::config::Config::default());
+        // A message that waits ends each hold at once.
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(()).unwrap();
+        for _ in 0..2 {
+            shared.push_feed(FeedKind::User, "Put BOX-484 in the list");
+            hold(&mut Reflexes::default(), &shared, &rx);
+            hold(&mut Reflexes::default(), &shared, &rx);
+        }
+        assert_eq!(shared.ui.lock().feed.iter().filter(|f| f.text == WAITS).count(), 2, "one in each task");
+    }
 
     fn idle(keys: u64, buttons: u64, motion: u64) -> Idle {
         Idle { keys: MS(keys), buttons: MS(buttons), motion: MS(motion) }

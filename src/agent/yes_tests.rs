@@ -875,6 +875,8 @@ fn a_question_about_a_form_shows_what_stands_in_it() {
     assert!(said.contains("“Colour: empty”"), "{said}");
     let said = asked(vec![field("Street: aKade 105"), el("AXPopUpButton", "Colour").unwrap()]);
     assert!(said.contains("“Colour: empty”"), "a menu too: {said}");
+    let said = asked(vec![field("Street: aKade 105"), field("City: Breda"), el("AXPopUpButton", "Size").unwrap()]);
+    assert!(said.contains("“Size: empty”"), "one that gives no value: {said}");
     // Of a choice with round buttons, that nothing is chosen.
     let wood = |oak: &str| asked([field("Street: aKade 105")].into_iter().chain([oak, "beech"].map(|w| el("AXRadioButton", w).unwrap())).chain([field("City: Breda")]).collect());
     let (none, one) = (wood("oak"), wood("oak: selected"));
@@ -1178,6 +1180,10 @@ fn the_card_gets_the_text_in_parts_only_when_it_is_sure_what_is_sent() {
     ] {
         assert!(card(on, &click()).is_null(), "{what}");
     }
+    // A message on a web page, with a button beside it that opens a menu.
+    let beside = vec![el("AXTextArea", "Message: BOX-484").unwrap(), el("AXPopUpButton", "More actions").unwrap()];
+    let web = Screen { under: el("AXButton", "Send"), focus: boxed("AXTextArea", "Message", "BOX-484"), others: beside, ..page(SHOP, "", "") };
+    assert_eq!(card(web, &click())["text"], "BOX-484");
     // A very long one says that a part is left out.
     let long = card(on("Send", &"BOX-484 ".repeat(1000)), &click());
     assert!(guard::cut(long["text"].as_str().unwrap()), "{long}");
