@@ -26,6 +26,8 @@ const DROP_PAUSE: Duration = Duration::from_millis(250);
 /// Gnomon's sheet takes the mouse only once the pointer is over its card: time for that before the last look at whose
 /// window it is.
 const ARRIVED: Duration = Duration::from_millis(40);
+/// A terminal shows typed text a little later: the owner is asked about what stands there by then.
+const SHOWN: Duration = Duration::from_millis(500);
 /// A "Reply" or "Comment" this soon after the agent typed posts what it typed.
 const TYPED_POSTS_WITHIN: Duration = Duration::from_secs(600);
 
@@ -52,15 +54,13 @@ pub struct Known {
     pub said: String,
     /// What the owner said yes to: the next input goes there or nowhere.
     pub pass: Option<Target>,
-    /// A text the owner read whole and said yes to: the Return after it is not asked about again.
-    pub agreed: String,
+    /// The task in the user's words: an address that it names is theirs (`guard::carries`).
+    pub task: String,
     /// When the agent last typed, in which window of which app, and whether the task that runs did it.
     typed: Option<(Instant, Option<u32>, String)>,
     in_task: bool,
     /// What it typed last, for a box that cannot be read.
     pub wrote: String,
-    /// The last piece it typed since the last Return: a terminal can show it late.
-    line: String,
     /// All that it typed in this task.
     mine: Vec<String>,
     /// The window with a page that could not be read and that the owner said yes to.
@@ -71,9 +71,7 @@ impl Known {
     /// Another task begins: what the owner said yes to in the last one is over.
     pub fn new_task(&mut self) {
         (self.in_task, self.cleared) = (false, None);
-        self.agreed.clear();
         self.wrote.clear();
-        self.line.clear();
         self.mine.clear();
     }
 
@@ -275,10 +273,6 @@ impl Controller {
         let mut to = ax::reached(at.map(|(x, y)| (x as f64, y as f64)));
         let k = &self.know;
         to.typed = k.typed.as_ref().is_some_and(|(t, window, app)| t.elapsed() < TYPED_POSTS_WITHIN && (k.in_task || *window == to.window && *app == to.app));
-        if to.command().is_some() {
-            to.wrote = k.line.clone();
-        }
-        to.agreed = to.runs_only(&k.agreed);
         for own in &k.mine {
             to.picked = to.picked.replace(own, "");
         }
@@ -333,7 +327,7 @@ impl Controller {
             Verdict::Block(why) => bail!("{why}"),
             Verdict::Confirm(why) | Verdict::Review(why) => Ok((to, Some(why))),
             Verdict::Allow => {
-                let why = if b.confirm_sends { self.says_yes_to(input, at, &to) } else { None };
+                let why = if b.confirm_sends { self.says_yes_to(input, at, &to).or_else(|| self.goes_to(input, &to)) } else { None };
                 Ok((to, why))
             }
         }
@@ -341,15 +335,34 @@ impl Controller {
 
     /// Why a “Yes” waits: the words above it say that it deletes, sends or pays.
     fn says_yes_to(&self, input: Input, at: Option<(i32, i32)>, to: &Target) -> Option<String> {
-        let presses = matches!(input, Input::Press(_)) || matches!(input, Input::Key(k) if pressed(k).is_some_and(|(_, k)| matches!(k, Key::Return | Key::Space)));
-        if !presses || guard::text_entry(&to.role) || !guard::says_yes(&to.name) {
+        let key = if let Input::Key(k) = input { pressed(k).map(|(_, k)| k) } else { None };
+        let own = (matches!(input, Input::Press(_)) || matches!(key, Some(Key::Return | Key::Space))) && !guard::text_entry(&to.role) && guard::says_yes(&to.name);
+        // Return presses the default button, whatever has the keyboard.
+        let default = key == Some(Key::Return) && to.role != "AXTextArea" && guard::says_yes(&to.default);
+        if !own && !default {
             return None;
         }
-        let (x, y, w, h) = to.frame;
-        let point = at.map_or((x + w / 2.0, y + h / 2.0), |(x, y)| (x.into(), y.into()));
         let all = ax::window_list().0;
-        let risky = crate::textmode::above(point, &all).into_iter().find(|t| guard::risky_words(t))?;
-        Some(format!("Click “{}” under “{}”", to.name.trim(), crate::tools::ellipsize(risky, 120)))
+        let name = if own { &to.name } else { &to.default };
+        let (x, y, w, h) = to.frame;
+        let point = if own {
+            Some(at.map_or((x + w / 2.0, y + h / 2.0), |(x, y)| (x.into(), y.into())))
+        } else {
+            all.iter().find(|e| e.role == "AXButton" && ax::own_name(&e.label) == name).map(ax::Element::center)
+        };
+        let texts = point.map_or_else(|| all.iter().filter(|e| e.role == "AXStaticText").map(|e| e.label.as_str()).collect(), |p| crate::textmode::above(p, &all));
+        let risky = texts.into_iter().find(|t| guard::risky_words(t))?;
+        Some(format!("Click “{}” under “{}”", name.trim(), crate::tools::ellipsize(risky, 120)))
+    }
+
+    /// Why Return in the address bar of a browser waits: the rule for `open_url`.
+    fn goes_to(&self, input: Input, to: &Target) -> Option<String> {
+        let enter = matches!(input, Input::Key(k) if pressed(k).is_some_and(|(_, k)| k == Key::Return));
+        if !enter || to.page || self.know.task.is_empty() || !guard::text_entry(&to.role) || !crate::apps::is_browser(&to.app) {
+            return None;
+        }
+        let text = to.held.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&self.know.wrote);
+        guard::address(text).then(|| guard::carries(text, &self.know.task))?
     }
 
     /// The one last gate. Every input passes it just before it goes out, whoever asks for it and by whatever way: it goes,
@@ -362,15 +375,13 @@ impl Controller {
         let pass = self.know.pass.take_if(|_| !matches!(input, Input::Over));
         let asks = !self.know.own && (why.is_some() || pass.is_some());
         if asks {
+            if pass.is_none() && to.terminal() {
+                std::thread::sleep(SHOWN);
+            }
             let to = self.look_whole(at);
             if pass.as_ref() != Some(&to) {
                 return Err(Ask { what: to.question(input), why: why.unwrap_or_default(), at, to }.into());
             }
-        }
-        match input {
-            Input::Text(t) => self.know.line = t.to_string(),
-            Input::Key(k) if pressed(k).is_some_and(|(_, k)| k == Key::Return) => self.know.line.clear(),
-            _ => {}
         }
         if types(input) && !to.searches() {
             (self.know.typed, self.know.in_task) = (Some((Instant::now(), to.window, to.app)), true);

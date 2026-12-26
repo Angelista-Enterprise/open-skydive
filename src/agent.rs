@@ -2437,8 +2437,8 @@ impl Agent {
         };
         match action {
             Action::Click { .. } | Action::Key { .. } | Action::Drag { .. } => self.ctl.is_some(),
-            // Its last line break sends what the box holds.
-            Action::Type { text } => place::draft(text).1 && self.ctl.as_ref().is_some_and(sends),
+            // Its last line break sends what the box holds. In a terminal letters run nothing, and each Return asks.
+            Action::Type { text } => self.ctl.as_ref().is_some_and(|c| c.look(None).terminal() || place::draft(text).1 && sends(c)),
             _ => false,
         }
     }
@@ -2630,8 +2630,9 @@ impl Agent {
         }
         // The last gate reads the real control for these.
         let judged = match planned.action {
-            Action::Click { .. } => by_id.is_some(),
-            Action::Key { .. } | Action::Type { .. } | Action::OpenApp { .. } | Action::OpenUrl { .. } | Action::Scroll { .. } => true,
+            // The flag on a button or a key stays: no list of words knows them all.
+            Action::Click { .. } => by_id.is_some() && !crate::textmode::on_button(call, &self.listed),
+            Action::Type { .. } | Action::OpenApp { .. } | Action::OpenUrl { .. } | Action::Scroll { .. } => true,
             _ => false,
         };
         // A move in Finder can be undone, and the last gate asks for the Trash and AirDrop by their names.
@@ -2649,6 +2650,7 @@ impl Agent {
         self.confirmed = false;
         if let Some(c) = &mut self.ctl {
             c.know.new_step();
+            c.know.task.clone_from(&self.repeats.said);
         }
         let secret = self.secret_field(&planned.action);
         if !placing && self.guesses(&planned.action) {
@@ -2696,9 +2698,6 @@ impl Agent {
             match said {
                 ReviewOutcome::Approved | ReviewOutcome::Passed => {
                     self.kept.placed_in = None;
-                    if let (Action::Type { text }, Some(c)) = (&planned.action, &mut self.ctl) {
-                        c.know.agreed = text.clone();
-                    }
                 }
                 ReviewOutcome::Cancelled => {
                     self.note_cancelled(&reason);
@@ -2758,10 +2757,6 @@ impl Agent {
 
         self.kept.went_on |= !placing && planned.action.is_input();
         let result = if placing { self.gated(Self::place_exact) } else { self.perform(&planned.action) };
-        let returns = matches!(&planned.action, Action::Key { .. }) || matches!(&planned.action, Action::Type { text } if text.contains('\n'));
-        if let Some(c) = self.ctl.as_mut().filter(|_| returns) {
-            c.know.agreed.clear();
-        }
         if result.is_err() {
             self.repeats.forget_intent(&planned.action);
             if let Some(key) = &repeat_key {
@@ -2972,7 +2967,7 @@ impl Agent {
                     },
                 };
                 self.refused_click = None;
-                self.ctl_mut()?.know.said = target.as_deref().map(|t| ax::own_name("", t.trim()).to_string()).unwrap_or_default();
+                self.ctl_mut()?.know.said = target.as_deref().map(|t| ax::own_name(t.trim()).to_string()).unwrap_or_default();
                 let mut by_press = None;
                 if board.is_none() && hold.is_none() && *clicks == 1 && button_from(button) == enigo::Button::Left {
                     let known = match &check {
@@ -3092,7 +3087,7 @@ impl Agent {
                     return Err(NotDone(NO_BOX.into()).into());
                 }
                 // A diary had its new text in the middle of a word, and kept it after the owner's no (2026-12-26).
-                let old = to.command().is_none() && !to.searches() && to.picked.is_empty() && to.held.as_deref().is_some_and(|h| !h.trim().is_empty());
+                let old = !to.terminal() && !to.searches() && to.picked.is_empty() && to.held.as_deref().is_some_and(|h| !h.trim().is_empty());
                 let typed = self.ctl.as_ref().is_some_and(|c| c.know.typed());
                 if old && !typed && !std::mem::replace(&mut self.kept.old_told, true) {
                     return Err(NotDone(OLD_TEXT.into()).into());
@@ -3127,7 +3122,7 @@ impl Agent {
                     return ok(&format!("{said}{lost}"));
                 }
                 // Not into a terminal, where a line break in it would run.
-                let native = to.role == "AXTextArea" && !to.page && to.command().is_none();
+                let native = to.role == "AXTextArea" && !to.page && !to.terminal();
                 if !native || self.gated(|a| a.ctl_mut()?.enter(text, |t| ax::insert(t).then_some(())))?.is_none() {
                     let mut rest = text.as_str();
                     while !rest.is_empty() {

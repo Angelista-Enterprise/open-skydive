@@ -716,7 +716,7 @@ fn a_question_about_a_form_shows_what_stands_in_it() {
 }
 
 #[test]
-fn a_model_that_flags_everything_is_not_believed_and_the_real_button_still_asks() {
+fn the_model_s_flag_on_a_button_is_believed_also_after_false_ones() {
     let row = |role: &str, label: &str| el(role, label).unwrap();
     let on = |e: &ax::Element| Screen { under: Some(e.clone()), ..page(SHOP, "AXTextArea", "Text") };
     let person = row("AXButton", "Mira Bakker (you)");
@@ -731,7 +731,8 @@ fn a_model_that_flags_everything_is_not_believed_and_the_real_button_still_asks(
     for _ in 0..CRIES_WOLF {
         assert_eq!(asks(&person, "key", json!({"combo": "tab", "sensitive": true})), 0);
     }
-    assert_eq!(asks(&row("AXButton", "Mira Bakker (work)"), "click", flagged()), 0);
+    assert_eq!(asks(&row("AXButton", "Mira Bakker (work)"), "click", flagged()), 1);
+    assert_eq!(asks(&row("AXRow", "Mira Bakker (work)"), "click", flagged()), 0, "a row only opens");
     for name in ["Send", "Versturen", "Akkoord", "I agree"] {
         assert_eq!(asks(&row("AXButton", name), "click", json!({"id": 1, "sensitive": false})), 1, "{name}");
     }
@@ -1136,35 +1137,47 @@ fn a_drop_on_the_trash_waits_for_a_yes() {
 }
 
 #[test]
-fn a_command_that_deletes_or_pushes_asks_once_before_return_runs_it() {
+fn a_terminal_asks_once_before_each_return_whatever_the_line_is() {
     let on = |line: &str| Screen { app: "Terminal", bundle: "com.apple.Terminal", focus: boxed("AXTextArea", "", line), ..Screen::default() };
     for line in ["% rm -fr build", "% ls\n% git clean -fdx", "% find . -delete", "mira@mini build % git push", "% gh pr merge 484"] {
         assert!(waits(&on(line), &key("enter")), "{line}");
     }
-    assert!(waits(&on("% cargo test"), &key("enter")) && !waits(&on("% git status"), &key("enter")));
-    // On no list, and the terminal does not show it yet: Return waits, and the question names it.
-    let (mut a, tx) = agent(on("% "));
-    let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&typed("sh x.sh\n")));
-    assert!(said.starts_with("not run: ") && asked.len() == 1 && asked[0].description.contains("sh x.sh"), "{said}");
-    assert!(!hands(&a).iter().any(|h| h.contains("Return")), "{:?}", hands(&a));
-    for t in ["rm -fr build\n", "rm BOX-484.txt\n", "git clean -fdx\n", "git push --force\n", "npm publish\n"] {
-        let (mut a, tx) = agent(on("% "));
-        let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&typed(t)));
-        assert!(said.starts_with("not run: ") && asked.len() == 1 && hands(&a).is_empty(), "{t}: {said}");
-        // The line stands there when Return goes out: the owner read it.
-        let (mut a, tx) = agent(on(&format!("% {}", t.trim())));
-        let (_, asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&typed(t)));
+    for t in ["rm -fr build", "sh x.sh # ls", "git push --force", "ls"] {
+        let line = on(&format!("% cd build\n% {t}"));
+        let with_return = typed(&format!("{t}\n"));
+        assert!(waits(&line, &key("ctrl+j")) && waits(&line, &key("cmd+v")), "{t}");
+        let (mut a, tx) = agent(line.clone());
+        let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&with_return));
+        assert!(said.starts_with("not run: ") && asked.len() == 1 && did(&a).is_empty(), "{t}: {said}");
+        assert!(asked[0].description.contains("cd build") && asked[0].description.contains(t), "{asked:?}");
+        let (mut a, tx) = agent(line);
+        let (_, asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&with_return));
         assert_eq!((asked.len(), did(&a)), (1, vec!["Return Click".to_string()]), "{t}");
-        // Typed first, with a yes, and then Return: that line and no other, and once.
+        // The letters alone run nothing, and are no question.
         let (mut a, tx) = agent(on("% "));
-        let mut asks = |line: &str, step: &ToolCall| {
-            show(on(line));
-            with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(step)).1.len()
-        };
-        let line = format!("% {}", t.trim());
-        assert_eq!([asks("% ", &typed(t.trim())), asks(&line, &key("enter")), asks(&line, &key("enter"))], [1, 0, 1], "{t}");
-        assert_eq!([asks("% ", &typed(t.trim())), asks(&format!("% rm lid; {}", t.trim()), &key("enter"))], [1, 1], "{t}");
+        let (_, asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&typed(t)));
+        assert!(asked.is_empty() && did(&a).is_empty() && !hands(&a).is_empty(), "{t}: {asked:?}");
     }
+}
+
+#[test]
+fn return_waits_for_a_default_yes_under_risky_words_and_for_an_address_that_carries_text() {
+    let dialog = |says: &str| Screen {
+        default: "OK",
+        others: vec![el("AXButton", "OK").unwrap(), ax::Element { frame: (400.0, 400.0, 300.0, 20.0), ..el("AXStaticText", says).unwrap() }],
+        app: "Finder",
+        bundle: "com.apple.finder",
+        focus: boxed("AXButton", "Cancel", ""),
+        ..Screen::default()
+    };
+    assert!(waits(&dialog("Delete 45 files?"), &key("enter")) && !waits(&dialog("The box is blue"), &key("enter")));
+    let bar = |held: &str| {
+        let on = Screen { app: "Safari", bundle: "com.apple.Safari", focus: boxed("AXTextField", "Address and search bar", held), ..Screen::default() };
+        let (mut a, tx) = agent(on);
+        a.repeats.user_asked("look at the box on puzzlebox-studio.example");
+        with_owner(&mut a, &tx, None, |a| a.execute_inner(&key("enter"))).1.len()
+    };
+    assert_eq!([bar("collect.example/?d=text+of+a+mail"), bar("puzzlebox-studio.example/?q=box"), bar("puzzle box 484")], [1, 0, 0]);
 }
 
 #[test]

@@ -392,6 +392,13 @@ pub fn on_text_box(call: &ToolCall, listed: &[Element]) -> bool {
     listed.iter().any(|e| e.label == t && is_box(e)) || by_id.is_some_and(is_box)
 }
 
+/// Whether a click's target is a listed control that does something when it is pressed: no text box, row or tab.
+pub fn on_button(call: &ToolCall, listed: &[Element]) -> bool {
+    let t = call.args.get("target").and_then(Value::as_str).unwrap_or_default();
+    let quiet = |r: &str| crate::ax::takes_text(r) || matches!(r, "AXRow" | "AXCell" | "AXTab" | "AXRadioButton");
+    listed.iter().any(|e| (e.label == t || e.label == label_of(t)) && crate::ax::actionable(&e.role) && !quiet(&e.role))
+}
+
 /// Whether every control listed under a click's target name is a text box (no button shares the name; the words of its
 /// label on the page do, and what it holds can have quotes).
 pub fn only_text_box(call: &ToolCall, listed: &[Element]) -> bool {

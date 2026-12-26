@@ -164,10 +164,7 @@ pub fn state_of(label: &str) -> (&str, String) {
 }
 
 /// A control's whole name for the guard. Only what is surely a state goes off its end: “Step 3: Pay now” is no “Step 3”.
-pub fn own_name<'a>(role: &str, label: &'a str) -> &'a str {
-    if role == "AXPopUpButton" {
-        return state_of(label).0;
-    }
+pub fn own_name(label: &str) -> &str {
     let label = label.strip_suffix(DISABLED).unwrap_or(label);
     let state = |s: &str| s.split(", ").all(|w| matches!(w, "on" | "off" | "mixed" | "selected" | "expanded" | "collapsed"));
     label.rsplit_once(": ").filter(|(_, s)| state(s)).map_or(label, |(name, _)| name)
@@ -178,7 +175,7 @@ pub fn own_name<'a>(role: &str, label: &'a str) -> &'a str {
 /// reminder that reads "Send the invoice" is not a message box. `held` is the box's value.
 pub fn field_name<'a>(e: &'a Element, held: Option<&str>) -> &'a str {
     if !takes_text(&e.role) {
-        return own_name(&e.role, &e.label);
+        return own_name(&e.label);
     }
     let name = state_of(&e.label).0;
     let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace() && !matches!(c, '\u{23ce}' | '\u{2026}')).collect::<String>();
