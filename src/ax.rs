@@ -2130,7 +2130,9 @@ mod mac {
             return Some((Some(s.window), s.bundle.into()));
         }
         let app = focused_app()?;
-        let win = attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"));
+        // A menu or a bubble can have the keyboard for a moment: Docklane does not know its number.
+        let real = |w: &Owned| matches!(attr_string(w.0, "AXSubrole").as_deref(), Some("AXStandardWindow" | "AXDialog"));
+        let win = ["AXFocusedWindow", "AXMainWindow"].iter().find_map(|name| attr(app.0, name).filter(real));
         Some((win.and_then(|w| window_id(w.0)), crate::apps::bundle_of(pid_of(app.0)?)?))
     }
 

@@ -98,7 +98,8 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
             match word() {
                 Ok(w) if still() && last(&mut lines) && still() => {
                     hello = Some(w.clone());
-                    json!({"ok": true, "v": 1, "word": w})
+                    // `finger`: a yes that Gnomon's own card took by finger or password counts here.
+                    json!({"ok": true, "v": 1, "word": w, "finger": true})
                 }
                 Ok(_) => json!({"error": "wait for the answer to hello"}),
                 Err(e) => json!({"error": format!("no word: {e}")}),
@@ -942,7 +943,9 @@ mod tests {
                     writeln!(here, "{line}").unwrap();
                     answers.next().unwrap()
                 };
-                let word = says(json!({"op": "hello"}))["word"].clone();
+                let hello = says(json!({"op": "hello"}));
+                assert_eq!(hello["finger"], true, "Gnomon asks this before it shows such a card");
+                let word = hello["word"].clone();
                 let finger = |id: &str| json!({"op": "review", "id": id, "what": "Click Send", "allow": true, "word": word, "by": "finger"});
                 let face = |id: &str| json!({"op": "face", "review": id, "word": word, "finger": true});
                 let mut refused = |line: Value, why: &str| assert!(says(line)["error"].is_string() && shared.finger.load(std::sync::atomic::Ordering::SeqCst) == 0, "{app} {why}");

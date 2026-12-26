@@ -30,7 +30,7 @@ pub fn token(_: &std::os::unix::net::UnixStream) -> Option<Token> {
 mod mac {
     use super::Token;
     use objc2::rc::Retained;
-    use objc2_foundation::{NSData, NSDictionary, NSObject, NSString};
+    use objc2_foundation::{NSArray, NSData, NSDictionary, NSObject, NSString};
     use std::ffi::c_void;
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
@@ -45,6 +45,9 @@ mod mac {
     #[link(name = "Security", kind = "framework")]
     unsafe extern "C" {
         static kSecGuestAttributeAudit: &'static NSString;
+        static kSecCodeInfoCertificates: &'static NSString;
+        fn SecCodeCopySigningInformation(code: Ref, flags: u32, info: *mut Ref) -> i32;
+        fn SecCertificateCopyData(certificate: Ref) -> *mut NSData;
         fn SecCodeCopySelf(flags: u32, code: *mut Ref) -> i32;
         fn SecCodeCopyDesignatedRequirement(code: Ref, flags: u32, rule: *mut Ref) -> i32;
         fn SecCodeCopyGuestWithAttributes(host: Ref, attributes: Ref, flags: u32, code: *mut Ref) -> i32;
@@ -53,20 +56,21 @@ mod mac {
         fn SecRequirementCreateWithString(text: Ref, flags: u32, rule: *mut Ref) -> i32;
     }
     unsafe extern "C" {
+        fn CC_SHA1(data: *const c_void, len: u32, out: *mut u8) -> *mut u8;
         fn getsockopt(fd: i32, level: i32, name: i32, value: *mut c_void, len: *mut u32) -> i32;
         fn csops_audittoken(pid: i32, op: u32, out: *mut c_void, size: usize, token: *const [u32; 8]) -> i32;
     }
 
     /// Whether that program may give the owner's yes, or their no.
     pub fn answers(who: &Token, yes: bool) -> bool {
-        let Some(own) = own_rule() else { return false };
-        let is = |id| rule_for(&own, id).is_some_and(|rule| fits(who, &rule));
+        let Some((own, leaf)) = own_rule().zip(own_leaf()) else { return false };
+        let is = |id| rule_for(&own, &leaf, id).is_some_and(|rule| fits(who, &rule));
         if yes { is(GNOMON) && state(who).is_some_and(closed) } else { is(GNOMON) || is(SERVICE) }
     }
 
     /// Whether that is the real Docklane: what it says of the open windows goes to the model.
     pub fn docklane(who: &Token) -> bool {
-        let rule = own_rule().and_then(|own| rule_for(&own, DOCKLANE));
+        let rule = own_rule().zip(own_leaf()).and_then(|(own, leaf)| rule_for(&own, &leaf, DOCKLANE));
         rule.is_some_and(|rule| fits(who, &rule)) && state(who).is_some_and(closed)
     }
 
@@ -89,10 +93,31 @@ mod mac {
         (r == 0).then_some(flags)
     }
 
-    /// This app's own signing rule with another id in it. None when it names no signer: such a build trusts no program.
-    fn rule_for(own: &str, id: &str) -> Option<String> {
+    /// This app's own signing rule with another id in it, and the very certificate (`leaf`) of this app: its own rule names
+    /// the signer only, and another certificate can have that name. None when it names no signer: such a build trusts no
+    /// program.
+    fn rule_for(own: &str, leaf: &str, id: &str) -> Option<String> {
         let signer = own.strip_prefix("identifier \"")?.split_once("\" and ")?.1;
-        Some(format!("identifier \"{id}\" and ({signer})"))
+        Some(format!("identifier \"{id}\" and ({signer}) and certificate leaf = H\"{leaf}\""))
+    }
+
+    /// The SHA-1 of the certificate that signed this app, as a signing rule has it.
+    fn own_leaf() -> Option<String> {
+        leaf_of(&*made::<NSObject>(|out| unsafe { SecCodeCopySelf(0, out) })?)
+    }
+
+    fn leaf_of(code: &NSObject) -> Option<String> {
+        const SIGNING: u32 = 2;
+        unsafe {
+            let info = made::<NSDictionary<NSString, NSObject>>(|out| SecCodeCopySigningInformation(at(code), SIGNING, out))?;
+            let chain = info.objectForKey(kSecCodeInfoCertificates)?;
+            // The signer's own certificate is the first one.
+            let first = (*Retained::as_ptr(&chain).cast::<NSArray<NSObject>>()).firstObject()?;
+            let data = Retained::from_raw(SecCertificateCopyData(at(&*first)))?.to_vec();
+            let mut sha = [0u8; 20];
+            CC_SHA1(data.as_ptr().cast(), data.len() as u32, sha.as_mut_ptr());
+            Some(sha.iter().map(|b| format!("{b:02x}")).collect())
+        }
     }
 
     /// What a call gives back that its caller owns.
@@ -157,6 +182,12 @@ mod mac {
             for other in ["identifier \"dev.sundial-rust.gnomon\" and anchor apple", other_signer, "no rule", ""] {
                 assert!(!fits(&conn, other), "{other}");
             }
+            // The very certificate, read from the program itself, and one that differs in one place.
+            let leaf = leaf_of(&peer(&conn).unwrap()).unwrap();
+            let mut other = leaf.clone();
+            other.replace_range(..1, if leaf.starts_with('0') { "1" } else { "0" });
+            let rule = |leaf: &str| rule_for("identifier \"dev.openskydive.app\" and anchor apple", leaf, "com.apple.nc").unwrap();
+            assert!(fits(&conn, &rule(&leaf)) && !fits(&conn, &rule(&other)), "{leaf}");
             assert!(!answers(&conn, true) && !answers(&conn, false) && !docklane(&conn));
             assert!(state(&conn).is_some_and(|f| f & 1 == 1), "the kernel knows it");
             nc.kill().unwrap();
@@ -199,13 +230,14 @@ mod mac {
         #[test]
         fn gnomon_has_the_signer_of_this_app() {
             let own = "identifier \"dev.openskydive.app\" and anchor apple generic and certificate leaf[subject.OU] = PUZZLEBOX";
-            assert_eq!(rule_for(own, GNOMON).unwrap(), "identifier \"dev.sundial-rust.gnomon\" and (anchor apple generic and certificate leaf[subject.OU] = PUZZLEBOX)");
+            let rule = "identifier \"dev.sundial-rust.gnomon\" and (anchor apple generic and certificate leaf[subject.OU] = PUZZLEBOX) and certificate leaf = H\"00ff\"";
+            assert_eq!(rule_for(own, "00ff", GNOMON).unwrap(), rule);
             // A build with no signer, as of these tests, has only its own hash.
             for none in ["cdhash H\"00ff\"", "anchor apple generic or identifier \"x\"", ""] {
-                assert!(rule_for(none, GNOMON).is_none(), "{none}");
+                assert!(rule_for(none, "00ff", GNOMON).is_none(), "{none}");
             }
             let own = own_rule();
-            assert!(own.as_ref().is_none_or(|own| rule_for(own, GNOMON).is_none()), "{own:?}");
+            assert!(own.as_ref().is_none_or(|own| rule_for(own, "00ff", GNOMON).is_none()), "{own:?}");
         }
     }
 }

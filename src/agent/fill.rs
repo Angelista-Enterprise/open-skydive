@@ -133,7 +133,7 @@ fn steps(call: &ToolCall, listed: &[Element]) -> Result<Vec<(Element, Vec<ToolCa
                         _ => None,
                     });
                     // An option given by its name: "text": "walnut".
-                    let on = on.or_else(|| (r == "AXRadioButton" && text.is_some_and(|t| t.eq_ignore_ascii_case(name(&e)))).then_some(true));
+                    let on = on.or_else(|| (r == "AXRadioButton" && text.is_some_and(|t| t.eq_ignore_ascii_case(name(e)))).then_some(true));
                     match on {
                         Some(on) if on == is => vec![],
                         // One option goes off when another is chosen.
