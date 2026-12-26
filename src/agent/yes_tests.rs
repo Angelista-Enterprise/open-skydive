@@ -106,6 +106,30 @@ fn click() -> ToolCall {
 }
 
 #[test]
+fn the_owner_s_own_hands_are_no_reason_to_end_a_task() {
+    let (mut a, _tx) = agent(slack());
+    let held = |a: &mut Agent| {
+        let step = key("cmd+f");
+        let text = a.answered(&step, "not run: the owner is using the mouse or keyboard".into());
+        a.history.push(Message::ToolResult { call_id: "c".into(), name: "key".into(), text });
+    };
+    // The verdict, and whether the task goes on.
+    let judge = |a: &mut Agent, verdict: &str| {
+        let (text, after) = a.assess(&call("assess", json!({"verdict": verdict, "reason": "The owner is using the computer."})));
+        a.history.push(Message::ToolResult { call_id: "c".into(), name: "assess".into(), text });
+        after == After::Continue
+    };
+    for verdict in ["not_possible", "unclear"] {
+        held(&mut a);
+        assert!(judge(&mut a, verdict), "{verdict}: their hands are no reason");
+        assert!(!judge(&mut a, verdict), "{verdict}: it was told, and says it again");
+    }
+    assert!(!judge(&mut a, "not_possible"), "no hands in between");
+    held(&mut a);
+    assert!(judge(&mut a, "go"));
+}
+
+#[test]
 fn a_call_with_broken_arguments_is_not_run() {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

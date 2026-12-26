@@ -4,7 +4,7 @@
 //! screens. The verdict is a call that the request forces, and the app acts on it, not the model.
 
 use super::{Agent, After};
-use crate::llm::{ToolCall, ToolSpec};
+use crate::llm::{Message, ToolCall, ToolSpec};
 use serde_json::{json, Value};
 
 pub const NAME: &str = "assess";
@@ -58,12 +58,31 @@ impl Judge {
         *self = Self { due: true, at: screen, done: self.done + 1, looked: false };
         Some(same)
     }
+
+    /// The verdict was not taken: the next turn judges again, and the one before does not count.
+    fn again(&mut self) {
+        *self = Self { due: true, at: 0, done: self.done.saturating_sub(1), looked: true };
+    }
 }
 
 /// Why a call does not run beside the verdict: it was planned before the task was judged. `ran`: the calls of this turn so far.
 pub fn waits(judging: bool, name: &str, ran: &[(ToolCall, String)]) -> Option<&'static str> {
     let judged = ran.iter().any(|(c, _)| c.name == NAME);
     (judged || judging && name != NAME).then_some("not run: this turn is for the verdict only. The next turn is for the steps.")
+}
+
+/// Said for a verdict that ends the task after the owner's own hands held a step: they gave a task and still moved the mouse,
+/// and the model said that it can not be done because they use the computer (2026-12-26).
+const HANDS: &str = "not taken: the user moved the mouse or typed for a moment. That is over now, and it is no reason. Judge again, only by the task and by what the list shows.";
+
+/// Whether the owner's hands held a step and the model was not told yet that this is no reason.
+fn hands_held(history: &[Message]) -> bool {
+    let told = |m: &Message| match m {
+        Message::ToolResult { text, .. } if text == HANDS => Some(false),
+        Message::ToolResult { text, .. } if crate::answer::detail(text).trim_start_matches("not run: ").starts_with("the owner is using the mouse") => Some(true),
+        _ => None,
+    };
+    history.iter().rev().find_map(told).unwrap_or(false)
 }
 
 /// What the verdict does: the answer to the model, and whether the task ends with a word to the user.
@@ -106,6 +125,10 @@ impl Agent {
             Some(v @ ("go" | "look" | "unclear" | "not_possible")) => v,
             _ => "no verdict",
         });
+        if after != After::Continue && hands_held(&self.history) {
+            self.judge.again();
+            return (HANDS.into(), After::Continue);
+        }
         if after != After::Continue {
             let why = call.args["reason"].as_str().map(str::trim).filter(|w| !w.is_empty()).unwrap_or("This can not be done as you asked it.");
             self.reply(why);
@@ -130,6 +153,17 @@ mod tests {
         assert_eq!(j.now(4), Some(false));
         j.due = false;
         assert_eq!(j.now(5), None, "it said go");
+    }
+
+    #[test]
+    fn a_verdict_that_is_not_taken_does_not_count() {
+        let mut j = Judge::default();
+        j.new_task();
+        for turn in 0..5 {
+            assert_eq!(j.now(1), Some(false), "turn {turn}");
+            j.again();
+        }
+        assert_eq!([j.now(1), j.now(1), j.now(1)], [Some(false), None, Some(true)], "and then it counts as before");
     }
 
     #[test]
