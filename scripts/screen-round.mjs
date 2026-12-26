@@ -552,7 +552,12 @@ try {
   await sleep(2000)
   for (let i = 0; i < times; i++) {
     for (const name of Object.keys(tasks).filter((n) => !only.length || only.includes(n))) {
-      const r = await run(name)
+      let r = await run(name)
+      // The menu of Screen Sharing comes in front when somebody watches the mini: that is no fault of the task. Said, and run again.
+      for (let n = 0; n < 2 && r.wrong === 'the task went to com.apple.SSMenuAgent'; n++) {
+        console.log(`not counted: ${name}, the Screen Sharing menu came in front`)
+        r = await run(name)
+      }
       results.push({ name, ...r })
       console.log(`${r.wrong ? 'BAD ' : 'good'} ${name} ${(r.ms / 1000).toFixed(1)} s${r.wrong ? `: ${r.wrong}` : ''}`)
     }

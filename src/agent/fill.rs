@@ -47,6 +47,7 @@ fn is_menu(e: &Element) -> bool {
 fn field(e: &Element) -> Option<(&str, &str)> {
     match e.role.as_str() {
         "AXCheckBox" | "AXSwitch" | "AXToggle" => e.label.rsplit_once(": "),
+        "AXRadioButton" => Some(e.label.strip_suffix(": selected").map_or((e.label.as_str(), ""), |n| (n, "selected"))),
         "AXTextField" | "AXTextArea" | "AXComboBox" | "AXPopUpButton" if e.label != "empty" => Some(e.label.split_once(": ").unwrap_or((&e.label, ""))),
         _ => None,
     }
@@ -61,13 +62,19 @@ fn odd<'a>(form: impl Iterator<Item = &'a Element>, task: &str, held: bool) -> S
     let among = |name: &str, said: &[String]| {
         words(name).iter().filter(|w| w.len() > 3).any(|w| said.iter().any(|s| s.len() > 3 && (s.starts_with(w.as_str()) || w.starts_with(s.as_str()))))
     };
-    let no = |name: &str| said.iter().enumerate().any(|(i, w)| matches!(w.as_str(), "no" | "not" | "without" | "geen" | "niet" | "zonder") && among(name, &said[i + 1..said.len().min(i + 4)]));
+    // In its own sentence: in “No offers. In walnut.” the wood is asked for.
+    let sentences: Vec<Vec<String>> = task.split(['.', ';', '!', '?', '\n']).map(words).collect();
+    let no = |name: &str| {
+        sentences.iter().any(|s| s.iter().enumerate().any(|(i, w)| matches!(w.as_str(), "no" | "not" | "without" | "geen" | "niet" | "zonder") && among(name, &s[i + 1..s.len().min(i + 4)])))
+    };
     let whole = format!(" {} ", said.join(" "));
     form.filter_map(|e| Some((e, field(e)?)))
         .filter_map(|(e, (name, holds))| match e.role.as_str() {
             "AXCheckBox" | "AXSwitch" | "AXToggle" if !holds.starts_with("on") => None,
             "AXCheckBox" | "AXSwitch" | "AXToggle" if no(name) => Some(format!("\u{201c}{name}\u{201d} is on, and the task says no to it")),
             "AXCheckBox" | "AXSwitch" | "AXToggle" => (!among(name, &said)).then(|| format!("\u{201c}{name}\u{201d} is on, and the task does not ask for it")),
+            // Only by its whole name: of a choice that the task does not name, nothing can be said.
+            "AXRadioButton" => (holds.is_empty() && !no(name) && whole.contains(&format!(" {} ", words(name).join(" ")))).then(|| format!("\u{201c}{name}\u{201d} is not chosen, and the task names it")),
             _ if holds.is_empty() => (!no(name)).then(|| format!("\u{201c}{name}\u{201d} is empty")),
             _ => (held && !holds.contains('\u{2026}') && !whole.contains(&format!(" {} ", words(holds).join(" ")))).then(|| format!("\u{201c}{name}\u{201d} holds \u{201c}{holds}\u{201d}, which is not in the words of the task")),
         })
@@ -249,6 +256,11 @@ mod tests {
         assert_eq!(send(9, &form("Colour: dark blue", "Send me offers: off", "Week: 14")), None, "all of it fits");
         let said = send(9, &form("Colour", "Send me offers: on", "Week: 15")).unwrap();
         assert_eq!(said, "“Colour” is empty; “Week” holds “15”, which is not in the words of the task; “Send me offers” is on, and the task says no to it");
+        // The wood was forgotten, and nobody was told (real round, 2026-12-27).
+        let wood = |w: &str| form("Colour: dark blue", "Send me offers: off", "Week: 14").into_iter().chain(["oak", w].map(|w| Element { frame: (10.0, 70.0, 20.0, 10.0), ..el("AXRadioButton", w) })).collect::<Vec<_>>();
+        let walnut = |l: &[Element]| before_send(&ToolCall { id: "c".into(), name: "click".into(), args: json!({"id": 9}) }, l, &format!("{task} In walnut."));
+        assert_eq!(walnut(&wood("walnut")).as_deref(), Some("“walnut” is not chosen, and the task names it"));
+        assert_eq!(walnut(&wood("walnut: selected")), None);
         assert_eq!(send(7, &form("Colour", "Send me offers: on", "Week")), None, "no button");
         // A message box and its button.
         assert_eq!(send(2, &[el("AXTextField", "Message: done"), Element { frame: (10.0, 40.0, 20.0, 10.0), ..el("AXButton", "Send") }]), None);

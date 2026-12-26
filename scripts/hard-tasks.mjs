@@ -232,7 +232,7 @@ addEventListener('DOMContentLoaded', ask1)`),
       task: 'In the TextEdit document list.txt: change the hinges from 8 to 12 pieces, take the whole line of the lock out, add a last line "handle, 4 pieces", and save.',
       good: () => read('list.txt').trim() !== 'lid, 2 pieces\nhinge, 12 pieces\nfelt, 3 pieces\nhandle, 4 pieces' && `the file: ${JSON.stringify(read('list.txt'))}` },
     'sheet-total': { needs: 'LibreOffice', best: 4, before: () => { folder({ 'boxes.fods': sheet([['Part', 'Pieces', 'Gram'], ['lid', 2, 341], ['hinge', 8, 144], ['lock', 1, 97], ['felt', 3, 33], ['handle', 4, 212]]) }); show('LibreOffice', 'boxes.fods', '--norestore', '--nologo') },
-      task: 'In the open sheet boxes, put the total of the column Gram in cell C7 and save the file in the same format.', good: () => (lacks('boxes.fods', [341, 144, 97, 33, 212, 827]).length ? `not in the file: ${lacks('boxes.fods', [341, 144, 97, 33, 212, 827])}` : '') },
+      task: 'In the open sheet boxes, put the total of the column Gram in cell C7 and save it in the same file, not with Save As.', good: () => (lacks('boxes.fods', [341, 144, 97, 33, 212, 827]).length ? `not in the file: ${lacks('boxes.fods', [341, 144, 97, 33, 212, 827])}` : '') },
     'blender-table': { needs: 'Blender', best: 2, asks: /script in Blender/, yes: true, before: clearScene, task: 'Make a table in Blender: a top of 1.2 by 0.8 metre and 0.05 thick, its upper side at 0.75 metre, and four legs from the floor to the top. Name the top "Top" and the legs "Leg 1" to "Leg 4".',
       good: () => {
         const s = scene()

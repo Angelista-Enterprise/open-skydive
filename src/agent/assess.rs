@@ -106,10 +106,12 @@ impl Agent {
         if call.name != "click" {
             return None;
         }
-        let (what, why) = if let Some(why) = crate::textmode::other_row(call, &self.listed) {
-            ("another row", why)
-        } else if let Some(odd) = super::fill::before_send(call, &self.listed, &self.kept.words) {
-            ("the form", format!("not sent yet, hold the form against the task first: {odd}. The task: \u{201c}{}\u{201d}. Correct what is wrong. If all of it is meant so, click again.", self.kept.words))
+        // A form is on a page. In LibreOffice it held “Accept” and the “Save” of a dialog for a font and a folder (2026-12-27).
+        let web = self.listed_in.as_deref().and_then(|w| w.split(" | ").next()).is_some_and(crate::apps::is_browser);
+        let (what, why) = if let Some((why, ids)) = crate::textmode::other_row(call, &self.listed) {
+            (format!("another row: {ids}"), why)
+        } else if let Some(odd) = web.then(|| super::fill::before_send(call, &self.listed, &self.kept.words)).flatten() {
+            ("the form".into(), format!("not sent yet, hold the form against the task first: {odd}. The task: \u{201c}{}\u{201d}. Correct what is wrong. If all of it is meant so, click again.", self.kept.words))
         } else {
             return None;
         };
@@ -117,7 +119,7 @@ impl Agent {
             return None;
         }
         self.kept.looked_twice = Some(why.clone());
-        self.log("second look", what);
+        self.log("second look", &what);
         Some(why)
     }
 

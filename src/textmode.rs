@@ -544,8 +544,9 @@ pub fn which(name: &str, at: (f64, f64), elements: &[Element]) -> Option<String>
 
 /// Of controls with one name, why a click by id is held: its reason fits another row better, or names nothing of its row. The
 /// model gave the id of the drawer from the page before and chose the glass, and with no reason at all it took the expense of
-/// 207 euro for the highest, beside one of 767 (rounds of 2026-12-26). None when the reason fits the row best.
-pub fn other_row(call: &ToolCall, elements: &[Element]) -> Option<String> {
+/// 207 euro for the highest, beside one of 767 (rounds of 2026-12-26). None when the reason fits the row best. The second text
+/// is for the record: the ids and no words of the screen.
+pub fn other_row(call: &ToolCall, elements: &[Element]) -> Option<(String, String)> {
     let words = |t: &str| t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1 || w.chars().all(|c| c.is_ascii_digit()) && !w.is_empty()).map(String::from).collect::<std::collections::BTreeSet<_>>();
     let said = words(call.args.get("reason").and_then(Value::as_str).unwrap_or_default());
     let id = call.args.get("id")?.as_u64()? as usize;
@@ -565,10 +566,14 @@ pub fn other_row(call: &ToolCall, elements: &[Element]) -> Option<String> {
     };
     let own = fits(&mine);
     if let Some((n, row)) = rows.iter().max_by_key(|(_, r)| fits(r)).filter(|(_, r)| fits(r) > own) {
-        return Some(format!("not clicked: [{id}] is at \u{201c}{mine}\u{201d}, and your reason fits [{n}] at \u{201c}{row}\u{201d} better. Click the one that the task asks for."));
+        let why = format!("not clicked: [{id}] is at \u{201c}{mine}\u{201d}, and your reason fits [{n}] at \u{201c}{row}\u{201d} better. Click the one that the task asks for.");
+        return Some((why, format!("clicked [{id}], the reason fits [{n}]")));
     }
     let all: Vec<String> = rows.iter().take(12).map(|(n, r)| format!("[{n}] at \u{201c}{r}\u{201d}")).collect();
-    (own == 0).then(|| format!("not clicked: {} controls are named \u{201c}{name}\u{201d}: {}. You gave [{id}]. Which one does the task ask for? Compare them, then click that one and name its row in the reason. If it is on another page, go there first: ids change with each page.", rows.len(), all.join(", ")))
+    (own == 0).then(|| {
+        let why = format!("not clicked: {} controls are named \u{201c}{name}\u{201d}: {}. You gave [{id}]. Which one does the task ask for? Compare them, then click that one and name its row in the reason. If it is on another page, go there first: ids change with each page.", rows.len(), all.join(", "));
+        (why, format!("clicked [{id}], the reason fits no row"))
+    })
 }
 
 /// What a form sends: its boxes with what they hold (“<name>: <text>”), its menus, and what is ticked. Not a real search field,
@@ -594,11 +599,24 @@ pub fn filled(elements: &[Element], page: Option<(f64, f64, f64, f64)>, browser:
     elements.iter().filter(sends).collect()
 }
 
-/// The boxes of a web page (`page`: where it is) whose label says nothing of a text in them: they can be empty.
+/// The round buttons of a web page of which none is chosen, group by group: an order went out with no wood, and its question
+/// did not say so (round of 2026-12-27).
+// ponytail: a group is what stands in a row in the list, so two groups with nothing in between are one.
+pub fn unchosen(elements: &[Element], page: (f64, f64, f64, f64)) -> Vec<String> {
+    let radio = |e: &Element| e.role == "AXRadioButton" && Element { frame: page, ..e.clone() }.contains(e.center());
+    let chosen = |e: &Element| crate::ax::state_of(&e.label).1.split(", ").any(|w| w == "selected");
+    elements
+        .chunk_by(|a, b| radio(a) == radio(b))
+        .filter(|g| radio(&g[0]) && !g.iter().any(chosen))
+        .map(|g| format!("{}: none chosen", g.iter().take(6).map(|e| crate::ax::state_of(&e.label).0).collect::<Vec<_>>().join(", ")))
+        .collect()
+}
+
+/// The boxes and menus of a web page (`page`: where it is) whose label says nothing of a text in them: they can be empty.
 pub fn blank(elements: &[Element], page: (f64, f64, f64, f64)) -> impl Iterator<Item = &Element> {
     let inside = move |e: &Element| Element { frame: page, ..e.clone() }.contains(e.center());
     let named = |e: &Element| !e.label.is_empty() && e.label != "empty" && !e.label.contains(": ");
-    elements.iter().filter(move |e| crate::ax::takes_text(&e.role) && e.role != "AXSearchField" && named(e) && inside(e))
+    elements.iter().filter(move |e| (crate::ax::takes_text(&e.role) || e.role == "AXPopUpButton") && e.role != "AXSearchField" && named(e) && inside(e))
 }
 
 /// The words that say what a button at `at` pays for or approves: those beside it, and each total of the window.
@@ -949,8 +967,9 @@ mod tests {
         let row = |y: f64, text: &str| [Element { frame: (0.0, y, 200.0, 20.0), ..el("AXStaticText", text, 0.0) }, Element { frame: (300.0, y, 60.0, 20.0), ..el("AXButton", "Choose", 0.0) }];
         let page: Vec<Element> = [row(0.0, "clasp, 11 euro, in stock: yes"), row(40.0, "glass, 26 euro, in stock: yes"), row(80.0, "music box, 45 euro, in stock: no")].concat();
         let on = |id: u64, reason: &str| other_row(&call(json!({"id": id, "target": "Choose", "reason": reason})), &page);
-        assert!(on(4, "selecting the most expensive in-stock part (drawer, 27 euro)").unwrap().contains("You gave [4]"), "a row of the page before");
-        assert!(on(4, "the glass of 26 euro").is_none() && on(2, "the glass of 26 euro").unwrap().contains("fits [4] at “glass, 26 euro"));
+        assert!(on(4, "selecting the most expensive in-stock part (drawer, 27 euro)").unwrap().0.contains("You gave [4]"), "a row of the page before");
+        assert!(on(4, "the glass of 26 euro").is_none() && on(2, "the glass of 26 euro").unwrap().0.contains("fits [4] at “glass, 26 euro"));
+        assert_eq!((on(2, "the glass of 26 euro").unwrap().1.as_str(), on(4, "").unwrap().1.as_str()), ("clicked [2], the reason fits [4]", "clicked [4], the reason fits no row"), "no words of the screen in the record");
         let two: Vec<Element> = [row(0.0, "glass, 26 euro, in stock"), row(40.0, "music box, 45 euro, sold out")].concat();
         assert!(other_row(&call(json!({"id": 2, "target": "Choose", "reason": "the most expensive in-stock part (drawer at 27 euro, on page 3)"})), &two).is_some(), "in stock too, at another price");
         // No reason names no row. With one control of that name none is needed.

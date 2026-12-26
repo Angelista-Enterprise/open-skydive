@@ -810,6 +810,23 @@ fn a_form_is_not_filled_when_the_keyboard_stays_in_another_box() {
 }
 
 #[test]
+fn a_form_is_held_against_the_task_only_on_a_web_page() {
+    let (mut a, _tx) = agent(page(SHOP, "AXButton", "Save"));
+    let at = |role: &str, label: &str, y: f64| ax::Element { role: role.into(), label: label.into(), frame: (100.0, y, 80.0, 20.0) };
+    a.listed = vec![at("AXTextField", "Name: Tulip", 100.0), at("AXTextField", "Week", 140.0), at("AXButton", "Save", 180.0)];
+    a.kept.words = "Save the box Tulip for week 14.".into();
+    let mut held = |window: &str| {
+        a.listed_in = Some(window.into());
+        a.kept.looked_twice = None;
+        let save = call("click", json!({"id": 3, "target": "Save", "reason": "saves it"}));
+        [a.second_look(&save).is_some(), a.second_look(&save).is_some()]
+    };
+    assert_eq!(held("Chrome | BOX-484"), [true, false], "once, and then it is meant");
+    // The dialog of an app: its font and its folder are not in the task.
+    assert_eq!(held("LibreOffice | Save"), [false, false]);
+}
+
+#[test]
 fn a_click_does_not_end_the_selection_that_the_next_text_replaces() {
     let city = boxed("AXTextField", "City: aBreda", "aBreda");
     let (mut a, _tx) = agent(Screen { focus: city.clone(), under: city.clone().map(|c| c.0), ..page(SHOP, "", "") });
@@ -856,6 +873,13 @@ fn a_question_about_a_form_shows_what_stands_in_it() {
     assert!(!asked(vec![bar, field("City: Breda")]).contains("with"), "one box is no form");
     let said = asked(vec![field("Street: aKade 105"), field("Colour")]);
     assert!(said.contains("“Colour: empty”"), "{said}");
+    let said = asked(vec![field("Street: aKade 105"), el("AXPopUpButton", "Colour").unwrap()]);
+    assert!(said.contains("“Colour: empty”"), "a menu too: {said}");
+    // Of a choice with round buttons, that nothing is chosen.
+    let wood = |oak: &str| asked([field("Street: aKade 105")].into_iter().chain([oak, "beech"].map(|w| el("AXRadioButton", w).unwrap())).chain([field("City: Breda")]).collect());
+    let (none, one) = (wood("oak"), wood("oak: selected"));
+    assert!(none.contains("“oak, beech: none chosen”"), "{none}");
+    assert!(one.contains("“oak: selected”") && !one.contains("none chosen"), "{one}");
     // What is chosen and ticked goes out too, and a box that the page calls a search.
     let more = [("AXPopUpButton", "From: Savings"), ("AXCheckBox", "Weekly: on"), ("AXCheckBox", "Gift: off"), ("AXTextField", "Search code: lid"), ("AXSearchField", "Find: hinge")];
     let said = asked([field("Street: aKade 105")].into_iter().chain(more.map(|(r, l)| el(r, l).unwrap())).collect());
