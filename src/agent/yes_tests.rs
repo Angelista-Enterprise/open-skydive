@@ -566,6 +566,36 @@ fn after_a_no_the_same_button_is_not_asked_again_until_the_owner_speaks() {
 }
 
 #[test]
+fn a_send_with_no_text_goes_back_to_the_model_once() {
+    let full = |name: &str, text: &str| Screen { under: el("AXButton", name), focus: boxed("AXTextArea", "Message to Mira Bakker", text), ..slack() };
+    let (mut a, tx) = agent(slack());
+    let mut asks = |new_task: bool, on: Screen| {
+        if new_task {
+            a.begin(&AgentCmd::FromApp("send it".into(), None));
+            a.repeats.user_asked("send BOX-484 is done to Mira");
+        }
+        show(on);
+        let ((said, _), asked) = with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&click()));
+        (said == NO_TEXT, asked.len())
+    };
+    assert_eq!(asks(true, full("Versturen", " ")), (true, 0));
+    assert_eq!(asks(false, full("Versturen", "")), (false, 1), "it means it: a file with no text");
+    assert_eq!(asks(true, full("Send", "BOX-484 is done")), (false, 1));
+    assert_eq!(asks(true, full("Delete", "")), (false, 1), "this sends no text");
+    assert!(did(&a).is_empty());
+}
+
+#[test]
+fn a_flag_on_a_line_in_a_message_box_asks_nothing_and_its_return_does() {
+    let (mut a, tx) = agent(slack());
+    for (text, asks) in [("BOX-484 is klaar", 0), ("BOX-484 is klaar\n", 1)] {
+        let step = call("type_text", json!({"text": text, "sensitive": true, "reason": "sensitive"}));
+        assert_eq!(with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&step)).1.len(), asks, "{text:?}");
+    }
+    assert!(did(&a).is_empty(), "{:?}", hands(&a));
+}
+
+#[test]
 fn a_second_send_of_the_same_text_says_so_also_in_another_task() {
     let full = |text: &str| Screen { under: el("AXButton", "Send"), focus: boxed("AXTextArea", "Message to Mira Bakker", text), ..slack() };
     let (mut a, tx) = agent(full("BOX-484 is done"));

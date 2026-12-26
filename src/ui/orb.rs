@@ -320,7 +320,7 @@ impl App {
 
         // Paint: orb, then the pill over its glow.
         let p = ui.painter();
-        paint_orb(p, orb_rect.center(), ORB_R, t, mood, self.level, hover);
+        paint_orb(p, orb_rect.center(), ORB_R, if mood == Mood::Idle { 0.0 } else { t }, mood, self.level, hover);
         p.add(small_shadow(pal).as_shape(pill_rect, CornerRadius::same((PILL_H / 2.0) as u8)));
         p.rect_filled(pill_rect, PILL_H / 2.0, pal.surface);
         p.rect_stroke(pill_rect, PILL_H / 2.0, Stroke::new(1.0, pal.surface_stroke), StrokeKind::Inside);

@@ -547,11 +547,10 @@ impl eframe::App for App {
             || self.shared.status().is_active();
         ctx.request_repaint_after(if busy {
             Duration::from_millis(16)
-        } else if !self.open {
-            // The orb breathes.
+        } else if !self.open && crate::speech::is_speaking() {
             Duration::from_millis(40)
-        } else if running {
-            // Keep the elapsed timer ticking.
+        } else if running || !self.open {
+            // Keep the elapsed timer ticking. The orb stands still at rest: its breath took 11% of a core all day.
             Duration::from_millis(250)
         } else {
             Duration::from_millis(500)

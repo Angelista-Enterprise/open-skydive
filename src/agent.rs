@@ -113,7 +113,8 @@ const NO_BOX: &str = "not typed: no text box has the keyboard. Click the box fir
 /// How a task ends that tries again what the owner said no to.
 const SAID_NO: &str = "Not done: you said no.";
 const SAID_PRIVATE: &str = "Not done: a private window is in front, and I cannot see it.";
-const CANCELLED: &str = "The user cancelled this action during review. Do not retry it unless they ask.";
+const CANCELLED: &str = "The user cancelled this action during review. They said no: never do it again, and not in another way. If nothing else of the task is left, call done now and say that they said no.";
+const NO_TEXT: &str = "not done yet: there is no text in the box that has the keyboard, so nothing would be sent. Click the box of the message, type the text, and then do this step. If it is right with no text, do this step again.";
 const IN_THE_BOX: &str = " What you typed is in the box and is not sent: never type it a second time.";
 const MOVED: &str = "not done: the window, its text box or the text in it changed while this waited for the owner's OK, so the OK was for another screen. Look at what is in front now; if the step is still right there, do it again and the owner is asked again.";
 
@@ -290,6 +291,8 @@ struct Kept {
     selected: Option<String>,
     /// It was told to compare a form with the task before it goes out.
     form_told: bool,
+    /// It was told that it sends with no text.
+    empty_told: bool,
     /// How often it tried something else with a private window in front.
     private_tries: u32,
 }
@@ -2339,6 +2342,11 @@ impl Agent {
         if !form.is_empty() && !typed && !std::mem::replace(&mut self.kept.form_told, true) {
             return Err(NotDone(format!("not done yet: you typed nothing in this form{form}. Compare each box with the task, letter for letter. Correct what differs. If all is right, do this step again.")).into());
         }
+        // It clicked “Send” before its text was in the box, and the owner was asked about nothing (Kapitsa 4-bit, 2026-12-25).
+        let empty = ask.at.is_some() && form.is_empty() && guard::sends_text(&ask.to.name) && ask.to.held.as_deref().unwrap_or(&ask.to.wrote).trim().is_empty();
+        if empty && !self.repeats.said.is_empty() && !std::mem::replace(&mut self.kept.empty_told, true) {
+            return Err(NotDone(NO_TEXT.into()).into());
+        }
         // A second task sent the same message once more, and its question did not say so (2026-12-25).
         let same = ask.to.held.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&ask.to.wrote).trim();
         let same = (!same.is_empty()).then(|| hash_of([ask.to.place(), same.to_string()].into_iter()));
@@ -2369,6 +2377,10 @@ impl Agent {
     fn note_cancelled(&mut self, reason: &str) {
         self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
         self.log("review", &format!("cancelled: {reason}"));
+        // Our window came to the front for the no, and stayed there after the task. Not when the owner wrote to us instead.
+        if self.pending.is_empty() {
+            let _ = self.focus_for_keys();
+        }
     }
 
     fn press_key(&mut self, combo: &str) -> Result<()> {

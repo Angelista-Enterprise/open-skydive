@@ -120,7 +120,9 @@ pub fn answer(raw: &str, before: &Seen, hands: &mut impl Hands, typing: bool) ->
         raw = raw.replace(crate::agent::PRESSED, crate::agent::PRESSED_THEN_POINTER);
         after = hands.look();
     }
-    let (o, text) = if differs(before, &after) {
+    let (o, text) = if let Some(left) = dragged.then(|| still_there(&raw, before, &after)).flatten() {
+        (Outcome::NoEffect, format!("{NO_EFFECT}\nIt did not move: {left} is still in its old place. Do not say that it moved. Drag it again, or select it, key cmd+c, open the folder, key cmd+option+v."))
+    } else if differs(before, &after) {
         (Outcome::Changed, format!("{CHANGED}\n{}\n{raw}", what_changed(before, &after)))
     } else if raw.contains(SELECTED) {
         (Outcome::Changed, format!("{CHANGED}\n{raw}"))
@@ -130,6 +132,17 @@ pub fn answer(raw: &str, before: &Seen, hands: &mut impl Hands, typing: bool) ->
         (Outcome::NoEffect, format!("{NO_EFFECT}\n{raw}"))
     };
     (o, text, Some(after))
+}
+
+/// The file of a drag in Finder that is where it was. The drag had selected its row, “the screen changed”, and the model
+/// said that the file had moved (2026-12-25). In Finder only: a shop's page keeps what goes in the cart.
+fn still_there(raw: &str, before: &Seen, after: &Seen) -> Option<String> {
+    let finder = |s: &Seen| s.around.window.as_deref().is_some_and(|w| w.starts_with("Finder"));
+    let (what, _) = raw.strip_prefix("ok; dragged ")?.split_once(" onto ")?;
+    let was = before.list.iter().find(|e| e.describe() == what).filter(|_| finder(before) && finder(after))?;
+    let name = |e: &Element| crate::ax::state_of(&e.label).0.to_string();
+    let there = on_screen(&after.list).iter().any(|e| e.role == was.role && name(e) == name(was) && crate::ax::same_frame(e.frame, was.frame));
+    there.then(|| format!("\u{201c}{}\u{201d}", name(was)))
 }
 
 /// A call as the loop guard compares it: the tool, the control it means (by kind and label, from the list for a
@@ -285,6 +298,21 @@ mod tests {
         let mut f = fake(vec![a.clone()], true);
         answer("ok; clicked button \u{201c}Buy\u{201d}", &a, &mut f, false);
         assert_eq!(f.pointed, 0);
+    }
+
+    #[test]
+    fn a_file_that_a_drag_only_selected_did_not_move() {
+        let raw = "ok; dragged row \u{201c}a.txt\u{201d} onto row \u{201c}boxes\u{201d}";
+        let end = |app: &str, rows: &[Element]| {
+            let on = |rows: &[Element]| seen(&format!("{app} | puzzlebox"), rows);
+            let mut f = Fake { late: Some(on(rows)), ..fake(vec![on(rows)], false) };
+            answer(raw, &on(&[el("AXRow", "a.txt"), el("AXRow", "boxes")]), &mut f, false)
+        };
+        let picked = [el("AXRow", "a.txt: selected"), el("AXRow", "boxes")];
+        let (o, t, _) = end("Finder", &picked);
+        assert!(o == Outcome::NoEffect && t.contains("\u{201c}a.txt\u{201d} is still in its old place") && !t.contains("ok; dragged"), "{t}");
+        assert_eq!(end("Finder", &picked[1..]).0, Outcome::Changed, "it is gone from there");
+        assert_eq!(end("Safari", &picked).0, Outcome::Changed, "a page keeps what goes in the cart");
     }
 
     #[test]

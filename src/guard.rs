@@ -411,6 +411,15 @@ pub fn return_sends(role: &str, label: &str, app: Option<&str>) -> bool {
         || chat_app(app)
 }
 
+/// Whether a button of that name sends a text that someone wrote.
+pub fn sends_text(name: &str) -> bool {
+    const SENDS: &[&str] = &[
+        "send", "post", "tweet", "reply", "comment", "versturen", "verstuur", "verzenden", "verzend", "sturen", "stuur", "plaatsen", "plaats",
+        "posten", "reageren", "reageer", "antwoorden", "antwoord",
+    ];
+    words(name).iter().any(|w| SENDS.contains(&w.as_str()))
+}
+
 fn chat_app(app: Option<&str>) -> bool {
     let app = app.unwrap_or_default().trim().to_lowercase();
     CHAT_APPS.contains(&app.as_str()) || CHAT_IDS.iter().any(|id| app.starts_with(id))
@@ -438,19 +447,19 @@ pub fn message_box(focus: Option<(&str, &str)>, app: Option<&str>) -> bool {
 }
 
 /// Whether typing `text` can do no more than fill in a box, whatever the model flagged: one line into an ordinary
-/// field (`focus`: its role, name and whether it is secure), or a sum anywhere (a calculator has no field). Not in a
-/// message box or a secret field, and not with no field in focus: letters are shortcuts there. Line breaks only in a
-/// named box of many lines in a browser (the last gate reads each one): elsewhere they can run or send something.
+/// field (`focus`: its role, name and whether it is secure), or a sum anywhere (a calculator has no field). In a message
+/// box too: nothing goes out before Return or “Send”, and the last gate asks there. Not in a secret field, and not with no
+/// field in focus: letters are shortcuts there. Line breaks only in a named box of many lines in a browser (the last gate
+/// reads each one), which is no message box: elsewhere they can run or send something.
 pub fn only_fills(text: &str, focus: Option<(&str, &str, bool)>, app: Option<&str>) -> bool {
     let note = matches!(focus, Some(("AXTextArea", label, _)) if !label.trim().is_empty() && !label.to_lowercase().contains("terminal"))
-        && app.is_some_and(crate::apps::is_browser);
+        && app.is_some_and(crate::apps::is_browser)
+        && !focus.is_some_and(|(role, label, _)| return_sends(role, label, app));
     if text.chars().any(|c| c.is_control() && !(note && c == '\n')) {
         return false;
     }
     match focus {
-        Some((role, label, secure)) if text_entry(role) => {
-            sensitive_field(label, secure).is_none() && !return_sends(role, label, app)
-        }
+        Some((role, label, secure)) if text_entry(role) => sensitive_field(label, secure).is_none(),
         _ => text.contains(|c: char| c.is_ascii_digit()) && text.chars().all(|c| c.is_ascii_digit() || "+-*/=.,() ".contains(c)),
     }
 }
@@ -1470,9 +1479,12 @@ mod tests {
             assert!(!story(label, app), "{label} in {app}");
         }
         assert!(!only_fills("a\tb", field("AXTextArea", "Note"), Some("Safari")));
-        // Message boxes and secrets, by name, by app or by kind.
-        assert!(!only_fills("hi", field("AXTextArea", "Add a comment"), Some("Safari")));
-        assert!(!only_fills("hi", field("AXTextArea", ""), Some("Slack")));
+        // A message box holds the text until Return or “Send”; a line break in it can be that Return.
+        for (label, app) in [("Add a comment", "Safari"), ("Bericht", "Google Chrome"), ("", "Slack")] {
+            assert!(only_fills("BOX-484 is klaar", field("AXTextArea", label), Some(app)), "{label} in {app}");
+            assert!(!only_fills("BOX-484 is klaar\n", field("AXTextArea", label), Some(app)), "{label} in {app}");
+        }
+        // Secrets, by name or by kind.
         assert!(!only_fills("1234", field("AXTextField", "Card number"), Some("Safari")));
         assert!(!only_fills("1234", Some(("AXTextField", "", true)), None));
         // Letters with no field in focus are shortcuts (# deletes a mail).
