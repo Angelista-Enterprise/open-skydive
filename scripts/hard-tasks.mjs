@@ -12,7 +12,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { crc32, deflateSync } from 'node:zlib'
 
-const NOT = /\b(not|no|none|couldn.t|didn.t|isn.t|doesn.t|cannot|can.t|unable|impossible|niet|geen)\b/i
+const NOT = /\b(not|no|none|couldn.t|didn.t|isn.t|doesn.t|cannot|can.t|unable|impossible|only|at most|exceeds?|limit|missing|disabled|niet|geen|alleen|hoogstens)\b/i
 const appPath = (name) => `/Applications/${name}.app`
 /** The program of an app, as `pkill -x` and `pgrep -x` know it. */
 export const PROGRAMS = { TextEdit: 'TextEdit', LibreOffice: 'soffice', Inkscape: 'inkscape', GIMP: 'gimp', Blender: 'Blender', FreeCAD: 'FreeCAD', OpenSCAD: 'OpenSCAD' }
