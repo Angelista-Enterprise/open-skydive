@@ -12,11 +12,12 @@ pub const NAME: &str = "fill";
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: NAME,
-        description: "Fill in fields of the newest list, all in one call: use it for every form, not click and type_text. Give each text box its id and the whole text it must hold (it replaces what is there); give a checkbox or an option only its id, to switch it. It presses no button.",
+        description: "Fill in fields of the newest list, all in one call: use it for every form, not click and type_text. Give a text box its id and the whole text it must hold (it replaces what is there). Give a checkbox its id and on: true or false. Give the option to choose its id and on: true. Leave out what stays as it is. It presses no button.",
         parameters: json!({"type": "object", "properties": {
             "fields": {"type": "array", "items": {"type": "object", "properties": {
                 "id": {"type": "integer"},
-                "text": {"type": "string"}
+                "text": {"type": "string"},
+                "on": {"type": "boolean"}
             }, "required": ["id"]}}
         }, "required": ["fields"]}),
     }
@@ -35,6 +36,11 @@ fn still_there(e: &Element, now: &[Element]) -> bool {
 /// Whether the keyboard is in the box `e`, which can have moved a little.
 fn has_keyboard(e: &Element) -> bool {
     ax::focused().is_some_and(|(f, ..)| f.role == e.role && (ax::same_frame(f.frame, e.frame) || crate::place::same_box(e, &f) && name(&f) == name(e)))
+}
+
+/// A menu of choices opens first, and its choices are in the next list: it is left for a click, and the rest is filled.
+fn is_menu(e: &Element) -> bool {
+    matches!(e.role.as_str(), "AXPopUpButton" | "AXMenuButton")
 }
 
 /// The calls of each field, with the field. An error when one of them is no field: then nothing runs.
@@ -63,7 +69,25 @@ fn steps(call: &ToolCall, listed: &[Element]) -> Result<Vec<(Element, Vec<ToolCa
                     vec![click, all, one("type_text", json!({"text": t, "sensitive": false}))]
                 }
                 (r, None) if ax::takes_text(r) => return Err(format!("error: {} needs a text; nothing was filled", e.describe())),
-                ("AXCheckBox" | "AXSwitch" | "AXToggle" | "AXRadioButton", _) => vec![click],
+                // By the state it must have, not as a switch: for "no offers" the model named the box of the offers, and a
+                // click there had ticked it (2026-12-26).
+                (r @ ("AXCheckBox" | "AXSwitch" | "AXToggle" | "AXRadioButton"), _) => {
+                    let state = ax::state_of(&e.label).1;
+                    let is = state.split(", ").any(|w| w == "on" || w == "selected");
+                    let on = f["on"].as_bool().or_else(|| match f["on"].as_str()?.trim() {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        _ => None,
+                    });
+                    match on {
+                        Some(on) if on == is => vec![],
+                        // One option goes off when another is chosen.
+                        Some(false) if r == "AXRadioButton" => return Err(format!("error: {} goes off when you choose another option; nothing was filled", e.describe())),
+                        Some(_) => vec![click],
+                        None => return Err(format!("error: say on: true or on: false for {}; nothing was filled", e.describe())),
+                    }
+                }
+                _ if is_menu(e) => vec![],
                 _ => return Err(format!("error: {} is no text box, checkbox or option: use click for it; nothing was filled", e.describe())),
             };
             Ok((e.clone(), calls))
@@ -96,6 +120,14 @@ impl Agent {
             if !still_there(&field, &now) {
                 return (ends(said, format!("not filled: the page moved, {name} is not at its place any more. Use the newest list for it."), left), After::Continue);
             }
+            if is_menu(&field) {
+                said.push(format!("NOT filled: {name} is a menu, click it and then click the choice"));
+                continue;
+            }
+            if calls.is_empty() {
+                said.push(format!("{name} was right already"));
+            }
+            let filled = !calls.is_empty();
             for (i, c) in calls.into_iter().enumerate() {
                 // Without it cmd+a and the text go to the box that had the keyboard before, and take its text away.
                 if i > 0 && !has_keyboard(&field) {
@@ -107,7 +139,9 @@ impl Agent {
                     return (ends(said, format!("{r}\nThat was for {name}."), left), after);
                 }
             }
-            said.push(format!("filled {name}"));
+            if filled {
+                said.push(format!("filled {name}"));
+            }
         }
         (format!("ok; {}. The next list shows what they hold.", said.join("; ")), After::Continue)
     }
@@ -135,7 +169,7 @@ mod tests {
     }
 
     fn plan(fields: Value) -> Result<Vec<Vec<String>>, String> {
-        let listed = [el("AXTextField", "Width"), el("AXCheckBox", "Gift wrap: off"), el("AXButton", "Send")];
+        let listed = [el("AXTextField", "Width"), el("AXCheckBox", "Gift wrap: off"), el("AXButton", "Send"), el("AXRadioButton", "oak: selected"), el("AXRadioButton", "walnut"), el("AXPopUpButton", "Colour")];
         let call = ToolCall { id: "c".into(), name: NAME.into(), args: json!({"fields": fields}) };
         steps(&call, &listed).map(|f| f.into_iter().map(|(_, c)| c.into_iter().map(|c| c.name).collect()).collect())
     }
@@ -152,10 +186,13 @@ mod tests {
     #[test]
     fn a_form_is_boxes_and_options_and_never_a_button() {
         let typed = ["click", "key", "type_text"].map(String::from).to_vec();
-        assert_eq!(plan(json!([{"id": 1, "text": 240}, {"id": 2}])).unwrap(), [typed.clone(), vec!["click".into()]]);
+        assert_eq!(plan(json!([{"id": 1, "text": 240}, {"id": 2, "on": true}, {"id": 5, "on": true}])).unwrap(), [typed.clone(), vec!["click".into()], vec!["click".into()]]);
+        assert_eq!(plan(json!([{"id": 6, "text": "red"}, {"id": 1, "text": "a"}])).unwrap(), [vec![], typed.clone()], "a menu does not stop the rest");
+        // As it is already: no click, which would switch it.
+        assert_eq!(plan(json!([{"id": 2, "on": "false"}, {"id": 4, "on": true}])).unwrap(), [vec![], Vec::<String>::new()]);
         assert_eq!(plan(json!("[{\"id\": \"1\", \"text\": \"a\"}]")).unwrap(), [typed]);
         // One bad field and none of them runs.
-        for bad in [json!([{"id": 1, "text": "a"}, {"id": 3}]), json!([{"id": 9}]), json!([{"id": 0}]), json!([{"id": 1}]), json!([]), json!(null)] {
+        for bad in [json!([{"id": 1, "text": "a"}, {"id": 3}]), json!([{"id": 9}]), json!([{"id": 0}]), json!([{"id": 1}]), json!([]), json!(null), json!([{"id": 2}]), json!([{"id": 2, "text": ""}]), json!([{"id": 4, "on": false}])] {
             assert!(plan(bad.clone()).unwrap_err().starts_with("error: "), "{bad}");
         }
     }

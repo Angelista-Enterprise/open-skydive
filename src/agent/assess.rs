@@ -14,7 +14,7 @@ const MOST: u8 = 3;
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: NAME,
-        description: "Judge the task before anything is done.",
+        description: "Judge the task before anything is done. You are made to call it when it is time: never call it by yourself.",
         parameters: json!({"type": "object", "properties": {
             "needs": {"type": "string", "description": "Each thing, limit and name that the task asks for, short."},
             "found": {"type": "string", "description": "For each of them: what the list shows of it. Work out sums. Count how many things fit each word of the task, and say when a thing only looks like the asked one."},
