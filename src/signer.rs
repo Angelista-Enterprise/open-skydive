@@ -3,10 +3,15 @@
 //! when macOS lets no other program put code in it (the hardened runtime). Its service may pass on a no from the phone.
 
 #[cfg(target_os = "macos")]
-pub use mac::{answers, token};
+pub use mac::{answers, docklane, token};
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn answers(_: &std::os::unix::net::UnixStream, _yes: bool) -> bool {
+    false
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn docklane(_: &std::os::unix::net::UnixStream) -> bool {
     false
 }
 
@@ -26,6 +31,7 @@ mod mac {
 
     const GNOMON: &str = "dev.sundial-rust.gnomon";
     const SERVICE: &str = "dev.sundial-rust.runner";
+    const DOCKLANE: &str = "io.github.mertdurukan.docklane";
 
     type Ref = *const c_void;
 
@@ -49,6 +55,12 @@ mod mac {
         let Some(own) = own_rule() else { return false };
         let is = |id| rule_for(&own, id).is_some_and(|rule| fits(conn, &rule));
         if yes { is(GNOMON) && state(conn).is_some_and(closed) } else { is(GNOMON) || is(SERVICE) }
+    }
+
+    /// Whether the real Docklane is at the other end: what it says of the open windows goes to the model.
+    pub fn docklane(conn: &UnixStream) -> bool {
+        let rule = own_rule().and_then(|own| rule_for(&own, DOCKLANE));
+        rule.is_some_and(|rule| fits(conn, &rule)) && state(conn).is_some_and(closed)
     }
 
     /// Whether a program with these code signing flags runs with the hardened runtime, with no debugger in it now or allowed.
@@ -137,7 +149,7 @@ mod mac {
             for other in ["identifier \"dev.sundial-rust.gnomon\" and anchor apple", other_signer, "no rule", ""] {
                 assert!(!fits(&conn, other), "{other}");
             }
-            assert!(!answers(&conn, true) && !answers(&conn, false));
+            assert!(!answers(&conn, true) && !answers(&conn, false) && !docklane(&conn));
             assert!(state(&conn).is_some_and(|f| f & 1 == 1), "the kernel knows it");
             nc.kill().unwrap();
             nc.wait().unwrap();

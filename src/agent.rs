@@ -238,7 +238,7 @@ pub struct Agent {
     prodded: bool,
     /// How often the model flagged a step as sensitive that is harmless ([`CRIES_WOLF`]).
     unfounded: u32,
-    /// `[behavior] live_session`: events mid-task, `wait`, the list as its changes, slices.
+    /// `[behavior] live_session`: events mid-task, `wait`, the list as its changes.
     live: stream::Live,
     /// Commands that came while something else ran: the main loop takes them before the channel, none is dropped.
     later: std::collections::VecDeque<AgentCmd>,
@@ -263,7 +263,6 @@ pub struct Agent {
 #[derive(Default)]
 struct Unsaved {
     said: Vec<(String, String)>,
-    slices: Vec<String>,
     timings: Vec<crate::timings::Entry>,
 }
 
@@ -1175,10 +1174,8 @@ impl Agent {
             let notes: Vec<String> = timed.iter().map(|(_, n)| n.clone()).collect();
             if !notes.is_empty() && !said.is_empty() {
                 let log = format!("What happened on this Mac before now (oldest first). It is the past: an app may have closed since, so act on the screen now, not on these lines:\n{}", notes.join("\n"));
-                self.log("notes", &log);
                 parts.push(Part::Text(log));
             } else if let Some(events) = self.live_events(&timed) {
-                self.log("events", &events);
                 parts.push(Part::Text(events));
             }
             // The asking app's task can hold a hidden value too ("type 20 * [amount]", bench 2026-12-19).
@@ -1292,7 +1289,6 @@ impl Agent {
             } else if use_eyes {
                 self.listed.clear();
                 let desc = self.describe_screen(cfg, &frames)?;
-                self.log("screen", &desc);
                 parts.push(Part::Text(format!("Screen description (from the live feed):\n{desc}")));
             } else {
                 self.listed.clear();
@@ -1380,7 +1376,6 @@ impl Agent {
                     text: result.clone(),
                 });
             }
-            self.live_slice(&turn, &executed);
             self.trim_history();
             if std::mem::take(&mut self.loop_stop) {
                 self.log("stuck", "stopped: the loop guard refused repeats too often");
@@ -2262,12 +2257,10 @@ impl Agent {
         }
         let r = self.execute_inner(call);
         self.live_after(call, &r.0);
-        let target = call.args.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let entry = crate::timings::Entry {
             at: crate::timings::now(),
             live: self.shared.live.load(Ordering::SeqCst),
             tool: call.name.clone(),
-            target,
             ms: t.elapsed().as_millis() as u64,
             outcome: crate::timings::outcome(&r.0),
             via: self.last_via.map(str::to_string),

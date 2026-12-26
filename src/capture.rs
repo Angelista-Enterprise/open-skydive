@@ -513,7 +513,8 @@ impl LiveFeed {
         }
     }
 
-    fn ingest(&self, img: RgbaImage) {
+    fn ingest(&self, mut img: RgbaImage) {
+        private::cover(&mut img);
         let private = self.shared.config.read().privacy.private_mode;
         let (width, quality) = {
             let c = self.shared.config.read();
@@ -676,6 +677,76 @@ pub mod private {
         c.keep = keep;
         c.screen_w = screen_w;
         (c.keep.clone(), c.screen_w)
+    }
+
+    /// One open window, front ones first.
+    struct Open {
+        app: String,
+        at: Rect,
+        private: bool,
+    }
+
+    /// The private browser windows, and what lies over them of the app in front. That app's window hides what is behind
+    /// it; another one can let it show through (the glass sheets of Gnomon and Docklane cover the whole screen).
+    fn hidden(open: &[Open], front: &str) -> Vec<(Rect, Vec<Rect>)> {
+        let over = |i: usize| open[..i].iter().filter(|w| !w.private && w.app == front).map(|w| w.at).collect();
+        open.iter().enumerate().filter(|(_, w)| w.private).map(|(i, w)| (w.at, over(i))).collect()
+    }
+
+    type Covered = (Option<Instant>, Vec<(Rect, Vec<Rect>)>, f64);
+    static COVERED: Mutex<Covered> = Mutex::new((None, Vec::new(), 0.0));
+
+    /// Paints each private browser window out of a picture of the main display: no model, no other program and no chat gets
+    /// it. A browser window whose title cannot be read counts as private.
+    pub fn cover(img: &mut RgbaImage) {
+        let mut c = COVERED.lock();
+        if c.0.is_none_or(|t| t.elapsed() >= REFRESH) {
+            let open: Vec<Open> = xcap::Window::all().unwrap_or_default().iter().filter_map(|w| {
+                let app = w.app_name().ok()?;
+                let at = (w.x().ok()? as f64, w.y().ok()? as f64, w.width().ok()? as f64, w.height().ok()? as f64);
+                let private = cfg!(target_os = "macos") && crate::apps::is_browser(&app)
+                    && crate::ax::window_title(w.pid().ok()? as i32, w.id().ok()?).is_none_or(|t| crate::guard::private(&t));
+                Some(Open { app, at, private })
+            }).collect();
+            let wide = super::LiveFeed::primary_monitor().ok().and_then(|m| m.width().ok()).unwrap_or(0) as f64;
+            *c = (Some(Instant::now()), hidden(&open, &crate::apps::front().unwrap_or_default()), wide);
+        }
+        if c.2 > 0.0 {
+            let scale = img.width() as f64 / c.2;
+            paint_out(img, &c.1, scale);
+        }
+    }
+
+    fn paint_out(img: &mut RgbaImage, hidden: &[(Rect, Vec<Rect>)], scale: f64) {
+        let within = |r: &Rect, x: f64, y: f64| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3;
+        for (at, over) in hidden {
+            let end = |from: f64, size: f64, max: u32| ((from + size) * scale).ceil().clamp(0.0, max as f64) as u32;
+            let begin = |from: f64| (from * scale).floor().max(0.0) as u32;
+            for y in begin(at.1)..end(at.1, at.3, img.height()) {
+                for x in begin(at.0)..end(at.0, at.2, img.width()) {
+                    let (px, py) = ((x as f64 + 0.5) / scale, (y as f64 + 0.5) / scale);
+                    if !over.iter().any(|r| within(r, px, py)) {
+                        img.get_pixel_mut(x, y).0 = [24, 24, 24, 255];
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_private_window_is_painted_out_but_not_what_lies_over_it() {
+        let open = |app: &str, at: Rect, private: bool| Open { app: app.into(), at, private };
+        let all = [
+            open("Gnomon", (0.0, 0.0, 100.0, 60.0), false),
+            open("Notes", (0.0, 0.0, 30.0, 30.0), false),
+            open("Safari", (20.0, 20.0, 40.0, 20.0), true),
+            open("Notes", (50.0, 30.0, 40.0, 20.0), false),
+        ];
+        let mut img = RgbaImage::from_pixel(200, 120, image::Rgba([200, 200, 200, 255]));
+        paint_out(&mut img, &hidden(&all, "Notes"), 2.0);
+        let dark = |x: u32, y: u32| img.get_pixel(x * 2, y * 2).0 == [24, 24, 24, 255];
+        assert!(dark(40, 30) && dark(55, 35), "it, also where a window lies behind it and under a glass sheet");
+        assert!(!dark(25, 25) && !dark(10, 10) && !dark(80, 45), "the window in front of it, and the rest");
     }
 
     pub fn mask(img: &mut RgbaImage) {

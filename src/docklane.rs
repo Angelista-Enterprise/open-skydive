@@ -34,12 +34,17 @@ pub struct Window {
     pub app: String,
     title: String,
     focused: bool,
+    /// Whether it is a private browser window, when Docklane knows.
+    #[serde(default)]
+    private: Option<bool>,
 }
 
 pub struct Link {
     path: PathBuf,
     /// The title a window has for a screen reader.
     title: fn(&Window) -> Option<String>,
+    /// Whether that is Docklane at the other end.
+    known: bridge::Known,
     /// It gave no answer in time: this task goes on without it, and does not wait for it again.
     hangs: std::cell::Cell<bool>,
     /// How many windows it gave last. None: no good answer.
@@ -48,13 +53,13 @@ pub struct Link {
 
 impl Default for Link {
     fn default() -> Self {
-        Self::to(dirs::data_dir().unwrap_or_default().join("Docklane/link.sock"), |w| ax::window_title(w.pid, w.id))
+        Link { known: bridge::DOCKLANE, ..Self::to(dirs::data_dir().unwrap_or_default().join("Docklane/link.sock"), |w| ax::window_title(w.pid, w.id)) }
     }
 }
 
 impl Link {
     fn to(path: PathBuf, title: fn(&Window) -> Option<String>) -> Self {
-        Link { path, title, hangs: Default::default(), got: Default::default() }
+        Link { path, title, known: |_| true, hangs: Default::default(), got: Default::default() }
     }
 
     fn ask(&self, req: Value, wait: Duration) -> Option<Value> {
@@ -62,7 +67,7 @@ impl Link {
             return None;
         }
         let began = std::time::Instant::now();
-        let answer = bridge::ask_socket(&self.path, &req, Some(READY_WAIT), wait);
+        let answer = bridge::ask_socket(&self.path, &req, Some((READY_WAIT, self.known)), wait);
         self.hangs.set(answer.is_err() && began.elapsed() >= wait / 2);
         answer.ok().filter(|r| r["ok"] == true)
     }
@@ -75,9 +80,11 @@ impl Link {
     }
 
     /// Whether the model may get this window. Docklane's title of a private browser window is the page's name only, so
-    /// a browser window counts as private until its title for a screen reader says otherwise.
+    /// a browser window counts as private until its title for a screen reader says otherwise. That is not there for one on
+    /// another desktop: then Docklane's own look counts, from when the window was on the screen.
     fn public(&self, w: &Window) -> bool {
-        !private(&w.title) && (!apps::is_browser(&w.app) || (self.title)(w).is_some_and(|t| !private(&t)))
+        let seen = || (self.title)(w).map_or(w.private == Some(false), |t| !private(&t));
+        w.private != Some(true) && !private(&w.title) && (!apps::is_browser(&w.app) || seen())
     }
 
     /// Adds the open windows that can matter for `task` to the turn, one short line each, and gives them back.
@@ -274,6 +281,13 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_is_not_docklane_is_not_asked() {
+        let (link, asked) = with(slack());
+        let link = Link { known: |_| false, ..link };
+        assert!(link.windows().is_none() && asked.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
     fn without_docklane_the_turn_and_the_way_an_app_opens_stay_the_same() {
         let refused = socket();
         drop(UnixListener::bind(&refused).unwrap());
@@ -347,6 +361,14 @@ mod tests {
         let page = |id| window(id, "Google Chrome", "BOX-484 lid");
         let (link, asked) = with(vec![page(22), page(23), page(21), window(24, "Safari", "BOX-484 \u{2014} Priv\u{e9}")]);
         assert_eq!(told(&link, "read BOX-484 lid in Google Chrome").1.iter().map(|w| w.id).collect::<Vec<_>>(), [21]);
+        // Docklane saw window 23 on its own desktop; its word does not open one that Accessibility calls private.
+        let says = |id: u32, private: bool| {
+            let mut w = page(id);
+            w["private"] = json!(private);
+            w
+        };
+        let (other, _) = with(vec![says(22, false), says(23, false), says(21, true), says(25, true)]);
+        assert_eq!(told(&other, "read BOX-484 lid in Google Chrome").1.iter().map(|w| w.id).collect::<Vec<_>>(), [23]);
         let opened = std::cell::Cell::new(0);
         let usual = |_: &str| {
             opened.set(opened.get() + 1);

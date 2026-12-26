@@ -16,8 +16,6 @@ pub struct Entry {
     pub at: f64,
     pub live: bool,
     pub tool: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub target: String,
     pub ms: u64,
     /// How it ended: "ok", "not clicked", "error", "skipped", "cancelled"…
     pub outcome: String,
@@ -121,7 +119,7 @@ mod tests {
     use super::*;
 
     fn e(tool: &str, ms: u64, outcome: &str, via: Option<&str>) -> String {
-        let e = Entry { at: 1.0, live: true, tool: tool.into(), target: String::new(), ms, outcome: outcome.into(), via: via.map(Into::into) };
+        let e = Entry { at: 1.0, live: true, tool: tool.into(), ms, outcome: outcome.into(), via: via.map(Into::into) };
         serde_json::to_string(&e).unwrap()
     }
 

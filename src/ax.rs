@@ -1578,6 +1578,7 @@ mod mac {
             unread: browser && url.is_none() && (page || !actionable(&control.role)),
             site: url.and_then(|u| crate::links::sites(&u).into_iter().next()),
             page,
+            bookmark: browser && !page && e.as_ref().is_some_and(|e| in_bookmarks(e.0)),
             default: at.is_none().then(button).flatten().unwrap_or_default(),
             role: control.role,
             frame: control.frame,
@@ -1893,6 +1894,21 @@ mod mac {
             return s.at_point().under;
         }
         element(holder(&hit(x, y)?).0)
+    }
+
+    /// Whether `e` stands in a browser's bar or menu of bookmarks, by the names of what holds it.
+    fn in_bookmarks(e: CFTypeRef) -> bool {
+        const NAMES: [&str; 6] = ["bookmark", "favorite", "favourite", "bladwijzer", "favoriet", "lesezeichen"];
+        let mut cur = attr(e, "AXParent");
+        for _ in 0..12 {
+            let Some(p) = cur.filter(|p| !matches!(role_of(p.0).as_str(), "AXWindow" | "AXApplication")) else { return false };
+            let named = |a: &str| attr_string(p.0, a).is_some_and(|t| NAMES.iter().any(|n| t.to_lowercase().contains(n)));
+            if ["AXTitle", "AXDescription", "AXIdentifier"].into_iter().any(named) {
+                return true;
+            }
+            cur = attr(p.0, "AXParent");
+        }
+        false
     }
 
     /// The button, link or field that holds `h`, or `h` itself.

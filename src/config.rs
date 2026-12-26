@@ -393,8 +393,6 @@ pub struct BehaviorConfig {
     /// tagged by who likely caused them; the model may wait for the next event; after the first full list a
     /// turn sends only how the list changed.
     pub live_session: bool,
-    /// With live_session: write each turn to slices.jsonl in the data folder (screen text, this Mac only).
-    pub record_slices: bool,
     /// Checks in code right before each action, with no model call: the owner's own mouse or keyboard holds the
     /// hands until they are quiet, an action chosen on a screen that changed since is not run, and a dialog in
     /// front is named first in the turn (`sentinel.rs`). Off by default.
@@ -442,7 +440,6 @@ impl Default for BehaviorConfig {
             guide_mode: false,
             allow_other_apps: false,
             live_session: false,
-            record_slices: true,
             reflexes: false,
             probe: false,
             unattended: Unattended::Ask,

@@ -102,16 +102,22 @@ const way = http.createServer((q, r) => {
 
 // ---- the test app
 
-/** One request on a connection of its own. */
+/** One request on a connection of its own. A yes says hello first, as Gnomon does. */
 const ask = (req, wait = 5000) =>
   new Promise((ok, no) => {
     const c = net.connect(sock)
-    let got = ''
+    let [got, hello] = ['', req.op === 'review' && req.allow]
+    const line = (r) => c.write(JSON.stringify(r) + '\n')
     c.setTimeout(wait, () => c.destroy(new Error(`no answer to ${req.op}`)))
-    c.on('connect', () => c.write(JSON.stringify(req) + '\n'))
+    c.on('connect', () => line(hello ? { op: 'hello' } : req))
     c.on('data', (d) => {
       got += d
       if (got.endsWith('\n')) {
+        const { word } = JSON.parse(got)
+        if (hello && word) {
+          ;[got, hello] = ['', false]
+          return line({ ...req, word })
+        }
         c.destroy()
         ok(JSON.parse(got))
       }

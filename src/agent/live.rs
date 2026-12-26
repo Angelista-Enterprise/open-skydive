@@ -331,7 +331,6 @@ impl Agent {
                                 at: crate::timings::now(),
                                 live: true,
                                 tool: "find".into(),
-                                target: target.clone(),
                                 ms: t.elapsed().as_millis() as u64,
                                 outcome: if found { "found" } else { "not found" }.into(),
                                 via: None,

@@ -1,11 +1,11 @@
 //! The live session (`[behavior] live_session`). Lines that come in over the bridge during a task go to the next
 //! turn, each tagged with who most likely caused it. The model may `wait` for the next event instead of acting.
 //! After the first full list a turn sends only how the list changed, kept in the history, so the request grows at
-//! its end and a server prefix cache can hit. Each turn can be written to `slices.jsonl` as training data.
+//! its end and a server prefix cache can hit.
 
 use super::{After, Agent};
 use crate::ax::Element;
-use crate::llm::{Message, Part, ToolCall, ToolSpec, Turn};
+use crate::llm::{Message, Part, ToolCall, ToolSpec};
 use crate::shared::Status;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -32,8 +32,6 @@ const WAITS_MAX: usize = 3;
 const FULL_EVERY: usize = 8;
 /// More changed lines than this and the full list goes again.
 const DELTA_MAX: usize = 12;
-/// `slices.jsonl` starts a new file past this size (the old one is kept as `.1`).
-const SLICES_MAX_BYTES: u64 = 20 * 1024 * 1024;
 use crate::textmode::GONE;
 
 pub(super) const PROMPT: &str = "\n\nLIVE SESSION: a turn may begin with events, lines on what happened on this Mac \
@@ -62,8 +60,6 @@ struct Span {
 #[derive(Default)]
 pub(super) struct Live {
     pub(super) on: bool,
-    record: bool,
-    task: u64,
     spans: VecDeque<Span>,
     acting: Option<Instant>,
     waits: usize,
@@ -73,10 +69,6 @@ pub(super) struct Live {
     /// Turns since the full list; 0 on a turn that sent it.
     pub(super) since_full: usize,
     window: Option<String>,
-    /// This turn, for its slice.
-    events: Option<String>,
-    list: String,
-    turn_at: Option<Instant>,
 }
 
 impl Live {
@@ -198,45 +190,6 @@ fn holds(m: &Message, text: &str) -> bool {
     matches!(m, Message::User(parts) if parts.iter().any(|p| matches!(p, Part::Text(t) if t == text)))
 }
 
-fn slice(task: u64, events: Option<&str>, list: &str, turn: &Turn, executed: &[(ToolCall, String)], ms_turn: u64) -> Value {
-    let calls: Vec<Value> = executed.iter().map(|(c, _)| json!({"name": c.name, "args": c.args})).collect();
-    let waited = !executed.is_empty() && executed.iter().all(|(c, _)| c.name == "wait");
-    let u = &turn.usage;
-    json!({
-        "at": crate::timings::now(),
-        "task": task,
-        "events": events,
-        "list": list,
-        "output": if waited { json!("wait") } else { json!(calls) },
-        "text": turn.text.trim(),
-        "results": executed.iter().map(|(_, r)| r.as_str()).collect::<Vec<_>>(),
-        "ms_ttft": u.ttft_ms,
-        "ms_model": u.total_ms,
-        "ms_turn": ms_turn,
-        "prompt_tokens": u.prompt_tokens,
-        "cached_tokens": u.cached_tokens,
-        "completion_tokens": u.completion_tokens,
-    })
-}
-
-/// Append a line, only this user may read the file (it holds screen text), rotating it past `max` bytes.
-fn append(p: &std::path::Path, line: &str, max: u64) {
-    use std::io::Write;
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if std::fs::metadata(p).is_ok_and(|m| m.len() > max) {
-        let _ = std::fs::rename(p, p.with_extension("jsonl.1"));
-    }
-    let mut o = std::fs::OpenOptions::new();
-    o.create(true).append(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    if let Err(e) = o.open(p).and_then(|mut f| writeln!(f, "{line}")) {
-        log::warn!("can't write {}: {e}", p.display());
-    }
-}
-
 impl Agent {
     /// On for a task run by `turns`, not in a realtime call.
     fn live_active(&self) -> bool {
@@ -244,12 +197,7 @@ impl Agent {
     }
 
     pub(super) fn live_reset(&mut self, cfg: &crate::config::Config) {
-        self.live = Live {
-            on: cfg.behavior.live_session,
-            record: cfg.behavior.record_slices,
-            task: (crate::timings::now() * 1000.0) as u64,
-            ..Live::default()
-        };
+        self.live = Live { on: cfg.behavior.live_session, ..Live::default() };
     }
 
     /// The events block for a turn with no words from the user.
@@ -257,8 +205,7 @@ impl Agent {
         if !self.live_active() {
             return None;
         }
-        self.live.events = events(notes, &self.live.spans);
-        self.live.events.clone()
+        events(notes, &self.live.spans)
     }
 
     /// Text mode's list for this turn, into `parts` (kept in the history): the full list, or how it changed.
@@ -274,7 +221,6 @@ impl Agent {
         if full {
             let text = crate::textmode::list(window, &listed);
             l.shown = lines(&text, &listed);
-            l.list = format!("full {:016x}", super::hash_of(std::iter::once(text.clone())));
             l.full = text.clone();
             l.since_full = 0;
             parts.push(Part::Text("The screen now, as a list of controls:".into()));
@@ -283,12 +229,12 @@ impl Agent {
         }
         l.since_full += 1;
         l.shown = new;
-        l.list = if changed.is_empty() {
+        let said = if changed.is_empty() {
             "The list is the same as on your last turn.".into()
         } else {
             format!("How the list changed since your last turn (other ids as before):\n{}", changed.join("\n"))
         };
-        parts.push(Part::Text(l.list.clone()));
+        parts.push(Part::Text(said));
         stable
     }
 
@@ -297,7 +243,6 @@ impl Agent {
         if !self.live_active() {
             return;
         }
-        self.live.turn_at = Some(Instant::now());
         system.push_str(PROMPT);
         specs.retain(|s| s.name != "wait");
         specs.push(wait_spec());
@@ -360,38 +305,19 @@ impl Agent {
         (format!("ok; waited {} ms: {why}", t.elapsed().as_millis()), After::Continue)
     }
 
-    /// One line per turn in `slices.jsonl`: no pictures, screen text only, this Mac only.
-    pub(super) fn live_slice(&mut self, turn: &Turn, executed: &[(ToolCall, String)]) {
-        if !self.live_active() || !self.live.record {
-            return;
-        }
-        let ms = self.live.turn_at.take().map_or(0, |t| t.elapsed().as_millis() as u64);
-        let events = self.live.events.take();
-        let line = slice(self.live.task, events.as_deref(), &std::mem::take(&mut self.live.list), turn, executed, ms);
-        self.unsaved.get_or_insert_default().slices.push(line.to_string());
-    }
-
-    /// What a task said, saw and clicked goes to disk when it ends, and nothing of it when it was in a private place.
+    /// What a task said and did goes to disk when it ends, and nothing of it when it was in a private place. Never what
+    /// was on the screen: the lists of windows and controls held the owner's own things (2026-12-25).
     pub(super) fn save_task(&mut self) {
         let Some(u) = self.unsaved.take() else { return };
-        let private = self.shared.private.load(Ordering::SeqCst);
-        if private {
+        if self.shared.private.load(Ordering::SeqCst) {
             self.log("system", "A task in a private app or window: nothing of it is kept.");
         } else {
             for (role, text) in &u.said {
                 self.log(role, text);
             }
-            if !cfg!(test) {
-                for line in &u.slices {
-                    append(&crate::config::Config::data_dir().join("slices.jsonl"), line, SLICES_MAX_BYTES);
-                }
-            }
         }
-        for mut e in u.timings {
-            if private {
-                e.target.clear();
-            }
-            crate::timings::record(&e);
+        for e in &u.timings {
+            crate::timings::record(e);
         }
     }
 
@@ -494,29 +420,4 @@ mod tests {
         assert!(needs_full(&live, kept, Some("W"), 10, 0), "every K turns");
     }
 
-    #[test]
-    fn a_slice_line_has_the_turn_and_no_picture() {
-        let c = ToolCall { id: "c".into(), name: "wait".into(), args: json!({"ms": 500}) };
-        let mut turn = Turn { text: " waiting ".into(), ..Turn::default() };
-        turn.usage.ttft_ms = Some(300);
-        turn.usage.prompt_tokens = Some(900);
-        let v = slice(7, Some("Events"), "full 00ff", &turn, &[(c.clone(), "ok; waited 500 ms: nothing happened".into())], 820);
-        assert_eq!((v["task"].as_u64(), v["output"].as_str(), v["ms_ttft"].as_u64()), (Some(7), Some("wait"), Some(300)));
-        assert_eq!((v["events"].as_str(), v["list"].as_str(), v["text"].as_str(), v["ms_turn"].as_u64()), (Some("Events"), Some("full 00ff"), Some("waiting"), Some(820)));
-        assert_eq!(v["prompt_tokens"].as_u64(), Some(900));
-        let click = ToolCall { name: "click".into(), args: json!({"id": 3}), ..c };
-        let v = slice(7, None, "", &turn, &[(click, "ok".into())], 0);
-        assert_eq!(v["output"][0]["args"]["id"], 3);
-        let dir = std::env::temp_dir().join(format!("osd-slices-{}", std::process::id()));
-        let p = dir.join("slices.jsonl");
-        append(&p, &v.to_string(), 10);
-        append(&p, &v.to_string(), 10);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        assert!(p.with_extension("jsonl.1").exists(), "rotated past the cap");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

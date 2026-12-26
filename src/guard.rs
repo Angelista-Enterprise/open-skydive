@@ -495,6 +495,8 @@ pub struct Target {
     pub unread: bool,
     /// The button that Return presses in this window.
     pub default: String,
+    /// It stands in a browser's bar or menu of bookmarks.
+    pub bookmark: bool,
     /// The agent typed something here, which a “Reply” posts.
     pub typed: bool,
     /// The owner read the terminal line that Return runs here, and said yes.
@@ -730,6 +732,7 @@ const NO_SCRIPT: &str = "refused: the developer tools and scripts of a browser a
 const DEVELOPER: &[&str] = &["developer tools", "devtools", "javascript console", "javascript-console", "web inspector", "web console", "browser console", "console prompt", "allow javascript from", "ontwikkelaarstools", "hulpprogramma's voor ontwikkelaars"];
 const DEVELOPER_ITEMS: &[&str] = &["inspect", "inspect element", "inspect elements", "inspecteren", "element inspecteren"];
 
+const BOOKMARK: &str = "Open a bookmark: it can hold a script that acts by itself";
 const NO_PASSWORDS: &str = "refused: only the user opens their passwords. Do the rest of the task, and tell the user what is left.";
 /// 1Password's keys, in every app.
 const PASSWORD_KEYS: &[&str] = &["cmd+\\", "cmd+shift+\\", "cmd+shift+space"];
@@ -759,13 +762,14 @@ pub fn last_look(input: Input, to: &Target, never: &[String], sends: bool) -> Ve
         Input::Press(said) if !sends => risky_on(&to.role, said).then(|| click(said)),
         // Nothing can be read there, and the model does not say what it is.
         Input::Press("") if to.role.is_empty() && to.name.is_empty() => Some(NO_NAME.into()),
-        Input::Press(said) => [&to.name, said].into_iter().find(|n| to.sends_by(n)).map(click).or_else(|| to.runs(&to.name).or_else(|| to.runs(said))).or(to.ends_form().then(|| click(&to.name))).or(to.nameless().then(|| NO_NAME.into())),
+        Input::Press(said) => [&to.name, said].into_iter().find(|n| to.sends_by(n)).map(click).or_else(|| to.runs(&to.name).or_else(|| to.runs(said))).or(to.ends_form().then(|| click(&to.name))).or(to.bookmark.then(|| BOOKMARK.into())).or(to.nameless().then(|| NO_NAME.into())),
         _ if !sends => None,
         Input::Drop => {
             let trash = words(&to.name).iter().any(|w| matches!(w.as_str(), "trash" | "bin" | "prullenmand" | "airdrop"));
             let why = (trash || to.sends_by(&to.name)).then(|| format!("Drop it on \u{201c}{}\u{201d}", to.name.trim()));
             why.or(to.nameless().then(|| NO_NAME.into()))
         }
+        Input::Key(k) if to.bookmark && pressed(k).is_some_and(|(_, key)| matches!(key, Key::Return | Key::Space)) => Some(BOOKMARK.into()),
         Input::Key(combo) => to.key_sends(combo).or_else(|| to.loses(input)),
         // Typed while a button has the keyboard, a space presses it.
         Input::Text(t) => Some("space").filter(|_| t.contains(' ') && !text_entry(&to.role)).and_then(|k| to.key_sends(k)).or_else(|| to.shortcut(t)).or_else(|| to.loses(input)),
@@ -791,7 +795,15 @@ pub fn window_named(app: &str, title: &str) -> String {
     let plain = title.replace(" \u{2014} ", " - ");
     let mut ends = plain.rsplit(" - ");
     let says = ends.next().is_some_and(private) || ends.next().is_some_and(|e| e.to_lowercase().contains("inprivate"));
-    format!("{app} | {}", if says && crate::apps::is_browser(app) { PRIVATE_WINDOW } else { title })
+    if says && crate::apps::is_browser(app) {
+        return format!("{app} | {PRIVATE_WINDOW}");
+    }
+    // “BOX-484 - Google Chrome - Mira (Work)”: the last part is the owner's profile, which is no one's business.
+    let profile = title.rsplit_once(" - ").filter(|(rest, _)| {
+        let browser = rest.rsplit(" - ").next().unwrap_or_default().to_lowercase();
+        crate::apps::is_browser(app) && browser.split(' ').count() <= 3 && browser.ends_with(&app.to_lowercase())
+    });
+    format!("{app} | {}", profile.map_or(title, |(rest, _)| rest))
 }
 
 /// Whether [`window_named`] gave this name to a private window.
@@ -1163,6 +1175,21 @@ mod tests {
         let long = shown(&"lid ".repeat(1100));
         assert!(long.chars().count() < 4000 && long.contains("499 more letters") && cut(&long), "{long}");
         assert!(cut(&crate::place::given("Hi Mira")) && !cut("Click \u{201c}Send\u{201d}"));
+    }
+
+    #[test]
+    fn a_bookmark_waits_for_a_yes_and_a_browser_profile_is_not_named() {
+        let mark = |role: &str| Target { bookmark: true, ..on(role, "BOX-484", "Google Chrome") };
+        let asks = |i: Input, to: &Target| last_look(i, to, &[], true) == Verdict::Confirm(BOOKMARK.into());
+        for role in ["AXButton", "AXMenuItem", "AXLink"] {
+            assert!(asks(Input::Press("BOX-484"), &mark(role)) && asks(Input::Key("enter"), &mark(role)) && asks(Input::Key("space"), &mark(role)), "{role}");
+        }
+        assert!(!asks(Input::Key("tab"), &mark("AXButton")) && !asks(Input::Press("BOX-484"), &on("AXLink", "BOX-484", "Google Chrome")));
+        assert_eq!(window_named("Chrome", "BOX-484 - Google Chrome - Mira (Work)"), "Chrome | BOX-484 - Google Chrome");
+        for (app, title) in [("Safari", "BOX-484 - the lid"), ("Chrome", "BOX-484 - Google Chrome"), ("Notes", "A - Google Chrome - B")] {
+            assert_eq!(window_named(app, title), format!("{app} | {title}"));
+        }
+        assert!(is_private(&window_named("Chrome", "BOX-484 - Google Chrome (Incognito)")));
     }
 
     #[test]

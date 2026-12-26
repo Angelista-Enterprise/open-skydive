@@ -83,8 +83,9 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
     while lines.read_line(&mut line).is_ok_and(|n| n > 0) {
         let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
         line.clear();
-        // Gnomon does not say hello yet: without it the signature alone counts, until its next version is in.
-        let same = |on: &_| hello.as_ref().is_none_or(|(word, who)| req["word"] == **word && who.is_some() && crate::signer::token(on) == *who);
+        // A no needs no hello: it only stops something.
+        let greeted = |on: &_| hello.as_ref().is_some_and(|(word, who)| req["word"] == **word && who.is_some() && crate::signer::token(on) == *who);
+        let same = |on: &_| req["allow"] == false || greeted(on);
         let answer = if req["op"] == "hello" {
             let who = crate::signer::token(&out);
             match word() {
@@ -286,6 +287,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 "status": format!("{status:?}"),
                 "review": review,
                 "working": shared.running.load(std::sync::atomic::Ordering::SeqCst),
+                "paused": matches!(status, Status::Paused),
                 "done": APP_TASKS_DONE.load(std::sync::atomic::Ordering::SeqCst),
                 "feed": feed
             });
@@ -333,6 +335,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
         }
         "observe" => match crate::capture::grab_main() {
             Ok(mut img) => {
+                crate::capture::private::cover(&mut img);
                 if shared.config.read().privacy.private_mode {
                     crate::capture::private::mask(&mut img);
                 }
@@ -345,6 +348,9 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             let target = req.get("target").and_then(Value::as_str).unwrap_or("");
             if crate::ax::target_words(target).is_empty() {
                 return json!({"error": "give the target's label"});
+            }
+            if crate::ax::screen_key(None).is_some_and(|w| crate::guard::is_private(&w)) {
+                return json!({"found": null, "note": "a private window is in front, and only the user sees it"});
             }
             // The front window: the one under the middle of the main display.
             let (w, h) = {
@@ -445,13 +451,28 @@ pub fn serve_stdio() -> anyhow::Result<()> {
     anyhow::bail!("--mcp needs Unix sockets")
 }
 
-/// One request to the app that listens at `path` and its one-line answer. Given up after `wait` (twice that at most).
-/// `ready`: the longest that app takes to say `{"event":"ready"}` first; one that does not is asked all the same.
+/// Says whether the program at the other end is the one that is meant.
 #[cfg(unix)]
-pub fn ask_socket(path: &std::path::Path, req: &Value, ready: Option<std::time::Duration>, wait: std::time::Duration) -> anyhow::Result<Value> {
+pub type Known = fn(&std::os::unix::net::UnixStream) -> bool;
+#[cfg(not(unix))]
+pub type Known = fn(&()) -> bool;
+#[cfg(unix)]
+pub const DOCKLANE: Known = crate::signer::docklane;
+#[cfg(not(unix))]
+pub const DOCKLANE: Known = |_| false;
+
+/// One request to the app that listens at `path` and its one-line answer. Given up after `wait` (twice that at most).
+/// `ready`: the longest that app takes to say `{"event":"ready"}` first (one that does not is asked all the same), and
+/// the check that it is that app, before its first word and again before ours.
+#[cfg(unix)]
+pub fn ask_socket(path: &std::path::Path, req: &Value, ready: Option<(std::time::Duration, Known)>, wait: std::time::Duration) -> anyhow::Result<Value> {
     let mut s = std::os::unix::net::UnixStream::connect(path)?;
-    if let Some(ready) = ready {
-        match read_answer(&mut s, ready) {
+    if let Some((ready, known)) = ready {
+        let who = crate::signer::token(&s);
+        anyhow::ensure!(known(&s), "another program listens there");
+        let said = read_answer(&mut s, ready);
+        anyhow::ensure!(known(&s) && crate::signer::token(&s) == who, "another program listens there now");
+        match said {
             // It let us in, or it is an older one that waits for us.
             Ok(said) if said["event"] == "ready" => {}
             Ok(no) => return Ok(no),
@@ -480,7 +501,7 @@ fn read_answer(s: &mut std::os::unix::net::UnixStream, wait: std::time::Duration
 }
 
 #[cfg(not(unix))]
-pub fn ask_socket(_: &std::path::Path, _: &Value, _: Option<std::time::Duration>, _: std::time::Duration) -> anyhow::Result<Value> {
+pub fn ask_socket(_: &std::path::Path, _: &Value, _: Option<(std::time::Duration, Known)>, _: std::time::Duration) -> anyhow::Result<Value> {
     anyhow::bail!("needs Unix sockets")
 }
 
@@ -746,18 +767,34 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// The answer to a yes on a new connection, with `hello` first or not, and with `behind` right after its line.
     #[cfg(unix)]
-    #[test]
-    fn a_line_with_another_one_behind_it_gives_no_yes() {
-        use std::os::unix::net::UnixStream;
-        let (tx, rx) = crossbeam_channel::unbounded();
-        for behind in ["a line of Gnomon's log\n", "half a li"] {
-            let (mut here, there) = UnixStream::pair().unwrap();
-            write!(here, "{}\n{behind}", json!({"op": "review", "what": "Click Send", "allow": true})).unwrap();
+    fn yes_line(shared: &Shared, tx: &Sender<AgentCmd>, may: fn(&std::os::unix::net::UnixStream, bool) -> bool, hello: bool, behind: &str) -> Value {
+        let (mut here, there) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| serve(there, shared, tx, may));
+            let mut answers = BufReader::new(here.try_clone().unwrap()).lines().map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap());
+            let mut yes = json!({"op": "review", "what": "Click Send", "allow": true});
+            if hello {
+                writeln!(here, "{}", json!({"op": "hello"})).unwrap();
+                yes["word"] = answers.next().unwrap()["word"].clone();
+            }
+            here.write_all(format!("{yes}\n{behind}").as_bytes()).unwrap();
             here.shutdown(std::net::Shutdown::Write).unwrap();
-            serve(there, &asking(), &tx, |_, _| true);
-            assert!(rx.try_recv().is_err(), "{behind}");
+            answers.next().unwrap()
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_yes_counts_only_after_hello_and_with_no_line_behind_it() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for (hello, behind) in [(true, "a line of Gnomon's log\n"), (true, "half a li"), (false, "")] {
+            assert_eq!(yes_line(&asking(), &tx, |_, _| true, hello, behind), json!({"error": NOT_GNOMON}), "{hello} {behind}");
+            assert!(rx.try_recv().is_err(), "{hello} {behind}");
         }
+        assert_eq!(yes_line(&asking(), &tx, |_, _| true, true, "")["ok"], true);
+        assert!(matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(7))));
     }
 
     #[cfg(unix)]
@@ -799,8 +836,6 @@ mod tests {
         assert_eq!(says(|_, yes| !yes, true)[0], json!({"error": NOT_GNOMON}));
         assert_eq!(says(|_, yes| !yes, false)[0], json!({"ok": true}));
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::CancelReview(7))));
-        assert_eq!(says(|_, _| true, true)[0]["ok"], true);
-        assert!(matches!(rx.try_recv(), Ok(AgentCmd::ApproveReview(7))));
     }
 
     #[test]

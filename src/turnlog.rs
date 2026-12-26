@@ -1,7 +1,7 @@
 //! What a real agent turn sends to the model and where its time goes: one
 //! JSON line per model call in `turns.jsonl` (data folder, rotated at 5 MB),
-//! and with `OPEN_SKYDIVE_DUMP_TURNS=1` the exact request body of each call in
-//! `turn-dumps/` (images replaced by their size; the last 300 are kept).
+//! and in a bench build with `OPEN_SKYDIVE_DUMP_TURNS=1` the exact request body of each
+//! call in `turn-dumps/` (images replaced by their size; the last 300 are kept).
 
 use crate::llm::{Message, Part, ToolSpec, Usage};
 use serde::Serialize;
@@ -115,9 +115,10 @@ pub fn strip_images(v: &Value) -> Value {
     }
 }
 
-/// With `OPEN_SKYDIVE_DUMP_TURNS=1`, write the request body (no image data).
+/// With `OPEN_SKYDIVE_DUMP_TURNS=1`, write the request body (no image data). It holds what is on the screen, so never in
+/// the owner's own app.
 pub fn dump(body: &Value) {
-    if std::env::var("OPEN_SKYDIVE_DUMP_TURNS").is_ok_and(|v| v == "1") {
+    if cfg!(feature = "bench") && std::env::var("OPEN_SKYDIVE_DUMP_TURNS").is_ok_and(|v| v == "1") {
         dump_to(&crate::config::Config::data_dir().join("turn-dumps"), body);
     }
 }

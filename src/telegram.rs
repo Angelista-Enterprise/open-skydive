@@ -569,6 +569,7 @@ fn decode_audio(bytes: &[u8], rate: u32) -> Result<Vec<f32>> {
 
 fn screenshot(shared: &Shared) -> Option<Vec<u8>> {
     let mut img = crate::capture::grab_main().ok()?;
+    crate::capture::private::cover(&mut img);
     if shared.config.read().privacy.private_mode {
         crate::capture::private::mask(&mut img);
     }
