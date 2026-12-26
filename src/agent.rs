@@ -1355,8 +1355,8 @@ impl Agent {
                 specs.insert(0, fill::spec());
                 specs.insert(0, assess::spec());
             }
-            // With nothing listed there is nothing to judge by.
-            self.judging = cfg.capture.text_first && !self.listed.is_empty() && self.judge.now(self.state_key);
+            // With nothing listed there is nothing to judge by, and a ready text only has to be put in its box.
+            self.judging = cfg.capture.text_first && !self.listed.is_empty() && self.kept.exact.is_none() && self.judge.now(self.state_key);
             specs.extend(extension_specs(&active_skills));
             self.live_specs(&mut system, &mut specs);
             self.shared.set_status(Status::Thinking);
@@ -1644,6 +1644,8 @@ impl Agent {
                         } else if unseen {
                             let r = "not run: you have not seen what your last action did. The next turn shows the screen: check the result there, then go on.";
                             (self.answered(&c, r.to_string()), After::Continue)
+                        } else if let Some(no) = assess::waits(self.judging && !chat_mode, &c.name, &executed) {
+                            (no.into(), After::Continue)
                         } else if c.name == assess::NAME && !chat_mode {
                             self.assess(&c)
                         } else if c.name == fill::NAME && !chat_mode {

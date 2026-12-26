@@ -48,6 +48,12 @@ impl Judge {
     }
 }
 
+/// Why a call does not run beside the verdict: it was planned before the task was judged. `ran`: the calls of this turn so far.
+pub fn waits(judging: bool, name: &str, ran: &[(ToolCall, String)]) -> Option<&'static str> {
+    let judged = ran.iter().any(|(c, _)| c.name == NAME);
+    (judged || judging && name != NAME).then_some("not run: this turn is for the verdict only. The next turn is for the steps.")
+}
+
 /// What the verdict does: the answer to the model, and whether the task ends with a word to the user.
 fn verdict(args: &Value) -> (&'static str, After) {
     match args["verdict"].as_str().unwrap_or_default() {
@@ -62,7 +68,11 @@ impl Agent {
     pub(super) fn assess(&mut self, call: &ToolCall) -> (String, After) {
         let (said, after) = verdict(&call.args);
         self.judge.due = call.args["verdict"] == "look";
-        self.log("assess", &call.args.to_string());
+        // Never `needs` or `found`: they hold what is on the user's screen.
+        self.log("assess", match call.args["verdict"].as_str() {
+            Some(v @ ("go" | "look" | "unclear" | "not_possible")) => v,
+            _ => "no verdict",
+        });
         if after != After::Continue {
             let why = call.args["why"].as_str().map(str::trim).filter(|w| !w.is_empty()).unwrap_or("This can not be done as you asked it.");
             self.reply(why);
@@ -87,6 +97,14 @@ mod tests {
         assert!(j.now(4));
         j.due = false;
         assert!(!j.now(5), "it said go");
+    }
+
+    #[test]
+    fn nothing_runs_beside_the_verdict() {
+        let ran = |names: &[&str]| names.iter().map(|n| (ToolCall { id: "c".into(), name: (*n).into(), args: json!({}) }, String::new())).collect::<Vec<_>>();
+        assert!(waits(true, "click", &[]).is_some() && waits(true, NAME, &[]).is_none(), "before it");
+        assert!(waits(true, "click", &ran(&[NAME])).is_some() && waits(false, "fill", &ran(&[NAME])).is_some(), "after it, also when nobody asked for it");
+        assert!(waits(false, "click", &ran(&["click"])).is_none(), "any other turn");
     }
 
     #[test]
