@@ -120,6 +120,9 @@ enum Backend {
     Fake((i32, i32), Vec<String>),
 }
 
+/// The tests run on the Mac that the owner works on: none of them reaches its pointer, its keys, its apps or its voice.
+pub const NOT_IN_A_TEST: &str = "not in a test";
+
 /// Raised when the user stops or takes over mid-action.
 #[derive(Debug)]
 pub struct Interrupted;
@@ -208,6 +211,7 @@ impl Controller {
     }
 
     fn new_enigo() -> Result<Enigo> {
+        anyhow::ensure!(!cfg!(test), NOT_IN_A_TEST);
         let settings = Settings {
             release_keys_when_dropped: true,
             open_prompt_to_get_permissions: true,
@@ -1167,6 +1171,12 @@ pub(crate) mod tests {
     /// Docklane is on the left 100 points, Gnomon's card on the right 100, the owner's work between them.
     fn left_and_right(x: i32, _: i32) -> Option<String> {
         Some(if x < 100 { DOCKLANE } else if x >= 1340 { GNOMON } else { "com.example.puzzlebox-studio" }.into())
+    }
+
+    #[test]
+    fn no_test_gets_the_real_hands() {
+        assert!(Controller::new(Shared::new(crate::config::Config::default())).is_err());
+        assert!(!crate::apps::activate("Finder"));
     }
 
     #[test]

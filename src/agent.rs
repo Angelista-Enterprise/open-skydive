@@ -3931,6 +3931,7 @@ fn coordinate_rules(space: CoordinateSpace, w: u32, h: u32) -> String {
 
 #[cfg(target_os = "macos")]
 fn open_app(name: &str) -> Result<()> {
+    anyhow::ensure!(!cfg!(test), crate::control::NOT_IN_A_TEST);
     let st = std::process::Command::new("open").args(["-a", name]).status()?;
     if !st.success() {
         anyhow::bail!("no application named {name:?}");
@@ -3991,6 +3992,7 @@ fn mailto_url(to: &str, subject: &str, body: &str) -> String {
 fn open_url_in(url: &str, browser: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        anyhow::ensure!(!cfg!(test), crate::control::NOT_IN_A_TEST);
         // "Chrome" is "Google Chrome" on disk (bench 2026-12-19: `open -a Chrome` failed).
         let picked = crate::apps::pick_app(&crate::apps::installed(), browser);
         let browser = picked.as_deref().unwrap_or(browser);
@@ -4015,6 +4017,7 @@ fn open_url_in(url: &str, browser: &str) -> Result<()> {
 }
 
 fn open_target(target: &str) -> Result<()> {
+    anyhow::ensure!(!cfg!(test), crate::control::NOT_IN_A_TEST);
     #[cfg(target_os = "macos")]
     let st = std::process::Command::new("open").arg(target).status()?;
     #[cfg(target_os = "windows")]

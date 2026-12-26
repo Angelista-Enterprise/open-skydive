@@ -312,6 +312,7 @@ end run"
 
     /// Run an AppleScript with arguments; killed after [`WAIT`].
     fn osascript(script: &str, args: &[&str]) -> anyhow::Result<String> {
+        anyhow::ensure!(!cfg!(test), crate::control::NOT_IN_A_TEST);
         let mut cmd = Command::new("/usr/bin/osascript");
         for line in script.lines() {
             cmd.args(["-e", line]);

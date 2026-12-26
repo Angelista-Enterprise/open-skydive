@@ -190,7 +190,7 @@ pub fn behind_us() -> Option<String> {
 #[cfg(target_os = "macos")]
 pub fn activate(name: &str) -> bool {
     use objc2_app_kit::NSApplicationActivationOptions;
-    running(name).is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::empty()))
+    !cfg!(test) && running(name).is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::empty()))
 }
 
 /// The process id of the running app `name` names (as `activate` picks it).
@@ -260,7 +260,7 @@ pub fn quit(name: &str) -> String {
         if n.eq_ignore_ascii_case("Open Skydive") {
             continue;
         }
-        if same_app(&n, name) {
+        if same_app(&n, name) && !cfg!(test) {
             targets.push((n, app));
         }
     }

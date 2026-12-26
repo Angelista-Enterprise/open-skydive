@@ -87,7 +87,8 @@ pub fn speak(text: &str, settings: &Settings) {
 pub fn queue(text: &str, settings: &Settings) {
     let text = speakable(text);
     let text = text.trim();
-    if text.is_empty() {
+    // A test said “The owner is using the computer” aloud, in each run, to the owner beside this Mac (2026-12-27).
+    if text.is_empty() || cfg!(test) {
         return;
     }
     let item = match &settings.api {
@@ -657,6 +658,13 @@ fn spawn(_text: &str, _voice: Option<&str>) -> std::io::Result<Child> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_test_speaks() {
+        speak("BOX-484", &Settings::default());
+        let st = STATE.lock();
+        assert!(st.queue.is_empty() && st.child.is_none() && !st.worker);
+    }
 
     #[test]
     fn own_voice_misheard_is_still_echo() {
