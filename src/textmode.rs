@@ -521,13 +521,21 @@ pub fn which(name: &str, at: (f64, f64), elements: &[Element]) -> Option<String>
     named().any(|o| !o.contains(e.center()) && !e.contains(o.center())).then(|| beside(e, elements))?
 }
 
-/// The boxes of the window that hold something, with what they hold: “<name>: <text>”. Not a search or an address.
-pub fn filled(elements: &[Element], page: bool) -> Vec<&Element> {
-    let looks_up = |e: &Element| {
-        let name = e.label.split(": ").next().unwrap_or_default().to_string();
-        crate::guard::Target { role: e.role.clone(), name, page, ..Default::default() }.searches()
+/// What a form sends: its boxes with what they hold (“<name>: <text>”), its menus, and what is ticked. Not a real search field,
+/// nor the address bar. A page picks the names of its boxes, so one that is only called “search” counts.
+// ponytail: no radio buttons, the tabs of a browser are those too; it needs to know what is inside the page.
+pub fn filled(elements: &[Element]) -> Vec<&Element> {
+    let sends = |e: &&Element| {
+        let Some((name, held)) = e.label.split_once(": ") else { return false };
+        let bar = || crate::guard::Target { role: e.role.clone(), name: name.into(), page: true, ..Default::default() }.searches() && crate::guard::address(held);
+        match e.role.as_str() {
+            "AXSearchField" => false,
+            "AXPopUpButton" => true,
+            "AXCheckBox" | "AXSwitch" | "AXToggle" => held.starts_with("on") || held.starts_with("mixed"),
+            r => crate::ax::takes_text(r) && !bar(),
+        }
     };
-    elements.iter().filter(|e| crate::ax::takes_text(&e.role) && e.label.contains(": ") && !looks_up(e)).collect()
+    elements.iter().filter(sends).collect()
 }
 
 /// The words that say what a button at `at` pays for or approves: those beside it, and each total of the window.

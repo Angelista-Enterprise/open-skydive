@@ -125,6 +125,8 @@ const NO_TEXT: &str = "not done yet: there is no text in the box that has the ke
 const IN_THE_BOX: &str = " What you typed is in the box and is not sent: never type it a second time.";
 const MOVED: &str = "not done: the window, its text box or the text in it changed while this waited for the owner's OK, so the OK was for another screen. Look at what is in front now; if the step is still right there, do it again and the owner is asked again.";
 
+const KEEPS_CHANGING: &str = "not done: this page keeps changing, and two times the user's OK was for a screen that was gone. Do not try it again: call done and say that the page keeps changing, so that the user does this step.";
+
 /// A step that was held back, with what the model is told.
 #[derive(Debug)]
 struct NotDone(String);
@@ -312,6 +314,8 @@ struct Kept {
     gone_told: Vec<String>,
     /// How often a list had moved before the owner was asked.
     moved: u32,
+    /// How often in a row a yes was lost, for the screen had changed.
+    lost: u32,
     /// How often it tried something else with a private window in front.
     private_tries: u32,
 }
@@ -2464,6 +2468,13 @@ impl Agent {
         ask.what.push_str(&which);
         let form = if self.unseen().is_none() { form(&ask.to.form) } else { String::new() };
         ask.what.push_str(&form);
+        let amount = [&ask.to.name, &which, &form].iter().any(|t| t.contains(|c: char| c.is_ascii_digit()));
+        if guard::pays(&ask.to.name) && !amount && self.unseen().is_none() {
+            ask.what.push_str(". No amount can be read here");
+        }
+        if self.kept.lost >= 2 {
+            return Err(NotDone(KEEPS_CHANGING.into()).into());
+        }
         // Return sends the same text that the Send button does.
         let text = ask.to.held.as_ref().filter(|t| !t.trim().is_empty()).map(|t| format!("{:?} sends {t}", ask.to.window));
         if self.kept.refused.contains(&key) || text.as_ref().is_some_and(|t| self.kept.refused.contains(t)) {
@@ -2505,7 +2516,10 @@ impl Agent {
                 return Err(NotDone(CANCELLED.into()).into());
             }
             ReviewOutcome::Stopped => return Err(Interrupted.into()),
-            ReviewOutcome::NoOwner(msg) => return Err(NotDone(msg).into()),
+            ReviewOutcome::NoOwner(msg) => {
+                self.kept.lost += u32::from(msg == MOVED);
+                return Err(NotDone(msg).into());
+            }
         }
         self.confirmed = true;
         self.sent.extend(same.map(|h| (h, chrono::Local::now().format("%H:%M").to_string())));
@@ -2514,7 +2528,9 @@ impl Agent {
         }
         self.shared.set_status(Status::Acting(ask.what));
         self.ctl_mut()?.know.allow(ask.to);
-        let done = act(self).map_err(|e| if e.is::<Ask>() { NotDone(MOVED.into()).into() } else { e })?;
+        let done = act(self);
+        self.kept.lost = if done.as_ref().is_err_and(|e| e.is::<Ask>()) { self.kept.lost + 1 } else { 0 };
+        let done = done.map_err(|e| if e.is::<Ask>() { NotDone(MOVED.into()).into() } else { e })?;
         self.kept.gone_out.push(step);
         Ok(done)
     }

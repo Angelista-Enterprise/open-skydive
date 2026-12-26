@@ -295,6 +295,8 @@ const KEEPS: &[&str] = &["save", "update", "add", "allow", "install", "share", "
 const AGREE_NAMES: &[&str] = &[
     "agree", "i agree", "accept", "i accept", "agree and continue", "accept and continue", "akkoord", "ik ga akkoord", "akkoord gaan", "accepteren",
     "ik accepteer", "akkoord en doorgaan", "instemmen",
+    // Words that do something as a whole name only: “Order history” and “Reset filters” do not.
+    "order", "book", "replace", "overwrite", "reset", "revoke", "connect", "follow", "vervang", "vervangen", "intrekken", "verbinden", "volgen",
 ];
 /// A word in the name of a button that only changes how a page or a draft looks, or opens something.
 const TOOL_WORDS: &[&str] = &[
@@ -581,8 +583,29 @@ pub enum Input<'a> {
     Over,
 }
 
+/// A text without what runs on by itself: “2 min ago”, “4:59 left”. A clock time alone stays, for it can be another row.
+fn untimed(text: &str) -> String {
+    const RUNS_ON: &[&str] = &["ago", "geleden", "left", "remaining", "resterend", "expires", "ends", "verloopt", "nog"];
+    const UNITS: &[&str] = &["s", "sec", "secs", "second", "seconds", "m", "min", "mins", "minute", "minutes", "h", "hour", "hours", "seconde", "seconden", "minuut", "minuten", "uur"];
+    let bare = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let all: Vec<&str> = text.split_whitespace().collect();
+    if !all.iter().any(|w| RUNS_ON.contains(&bare(w).as_str())) {
+        return text.into();
+    }
+    let number = |w: &str| w.starts_with(|c: char| c.is_ascii_digit()) && w.chars().all(|c| c.is_ascii_digit() || c == ':');
+    let (mut out, mut i) = (Vec::new(), 0);
+    while let Some(w) = all.get(i) {
+        let time = bare(w);
+        let unit = number(&time) && all.get(i + 1).is_some_and(|u| UNITS.contains(&bare(u).as_str()));
+        let runs = unit || number(&time) && time.contains(':') || time.strip_suffix(['s', 'm', 'h']).is_some_and(number);
+        out.push(if runs { "\u{231b}" } else { w });
+        i += if unit { 2 } else { 1 };
+    }
+    out.join(" ")
+}
+
 /// What an input goes to, read as it goes out (`ax::reached`): the control at its point, or the one with the keyboard.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct Target {
     /// Its app, as [`known_as`] gives it.
     pub app: String,
@@ -613,6 +636,19 @@ pub struct Target {
     pub bookmark: bool,
     /// The agent typed something here, which a “Reply” posts.
     pub typed: bool,
+}
+
+/// Whether a yes to one is a yes to the other. A page that counts down, or that moves a button by a point, is the same: each
+/// yes was lost there, and an owner who has to say it again and again reads no question any more.
+impl PartialEq for Target {
+    fn eq(&self, o: &Self) -> bool {
+        let Target { app, screen, window, role, name, frame, beside, form, held, wrote, picked, site, page, unread, default, bookmark, typed } = self;
+        let near = [(frame.0, o.frame.0), (frame.1, o.frame.1), (frame.2, o.frame.2), (frame.3, o.frame.3)].iter().all(|(a, b)| (a - b).abs() <= 2.0);
+        near && (app, window, role, form, held, wrote, picked) == (&o.app, &o.window, &o.role, &o.form, &o.held, &o.wrote, &o.picked)
+            && (site, page, unread, default, bookmark, typed) == (&o.site, &o.page, &o.unread, &o.default, &o.bookmark, &o.typed)
+            && [(screen, &o.screen), (name, &o.name)].iter().all(|(a, b)| untimed(a) == untimed(b))
+            && beside.as_deref().map(untimed) == o.beside.as_deref().map(untimed)
+    }
 }
 
 impl Target {
@@ -662,7 +698,7 @@ impl Target {
     /// under the pointer. In Finder a row under a dragged file reads with no name, so in the same window that is the same.
     pub fn still(&self, before: &Target) -> bool {
         (&self.app, self.window) == (&before.app, before.window)
-            && ((&self.role, &self.name) == (&before.role, &before.name) || self.name.trim().is_empty() && !self.nameless())
+            && (self.role == before.role && untimed(&self.name) == untimed(&before.name) || self.name.trim().is_empty() && !self.nameless())
     }
 
     /// A button that says nothing of what it does.
@@ -1564,6 +1600,19 @@ mod tests {
             assert!(carries(url, said).is_some(), "{url}");
         }
         assert!(address("collect.example/?d=a lid") && address("http://mini/x") && !address("puzzle lid 3.5") && !address("lid"));
+    }
+
+    #[test]
+    fn a_yes_holds_while_a_page_counts_down_and_not_for_another_row() {
+        let row = |beside: &str, x: f64| Target { beside: Some(beside.into()), frame: (x, 10.0, 80.0, 30.0), ..on("AXButton", "Pay", "Safari") };
+        for (a, b) in [("Mira, 2 min ago", "Mira, 3 min ago"), ("Mira, 59 sec geleden", "Mira, 1 minuut geleden"), ("10 euro, 4:59 left", "10 euro, 4:12 left"), ("Offer ends in 30s", "Offer ends in 9s")] {
+            assert_eq!(row(a, 10.0), row(b, 11.0), "{a}");
+        }
+        for (a, b) in [("Mira, 2 min ago", "Sam, 2 min ago"), ("10 euro, 4:59 left", "900 euro, 4:59 left"), ("Mira 14:00", "Mira 15:00"), ("2 boxes left", "3 boxes left")] {
+            assert_ne!(row(a, 10.0), row(b, 10.0), "{a}");
+        }
+        assert_ne!(row("Mira", 10.0), row("Mira", 40.0));
+        assert!(["Order", "Book", "Overwrite", "Vervangen"].iter().all(|n| risky_click(n)) && !["Order history", "Reset filters", "Bookings"].iter().any(|n| risky_click(n)));
     }
 
     #[test]

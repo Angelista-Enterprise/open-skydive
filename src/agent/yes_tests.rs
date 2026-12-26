@@ -713,6 +713,10 @@ fn a_question_about_a_form_shows_what_stands_in_it() {
     let said = asked(vec![bar.clone(), field("Street: aKade 105"), field("City: Breda")]);
     assert!(said.contains(", with “Street: aKade 105”, “City: Breda”") && !said.contains("search bar"), "{said}");
     assert!(!asked(vec![bar, field("City: Breda")]).contains("with"), "one box is no form");
+    // What is chosen and ticked goes out too, and a box that the page calls a search.
+    let more = [("AXPopUpButton", "From: Savings"), ("AXCheckBox", "Weekly: on"), ("AXCheckBox", "Gift: off"), ("AXTextField", "Search code: lid"), ("AXSearchField", "Find: hinge")];
+    let said = asked([field("Street: aKade 105")].into_iter().chain(more.map(|(r, l)| el(r, l).unwrap())).collect());
+    assert!(["From: Savings", "Weekly: on", "Search code: lid"].iter().all(|w| said.contains(w)) && !said.contains("Gift") && !said.contains("hinge"), "{said}");
 }
 
 #[test]
@@ -913,6 +917,30 @@ fn a_key_that_was_typed_as_text_is_pressed_and_passes_the_gate() {
     let (mut a, tx) = agent(slack());
     let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&typed("cmd+enter")));
     assert!(asked.len() == 1 && did(&a).is_empty(), "{asked:?}");
+}
+
+#[test]
+fn a_page_that_keeps_changing_ends_the_questions() {
+    let on = |n: u32| Screen { under: el("AXButton", &format!("Pay box {n}")), ..page(SHOP, "AXButton", "Pay") };
+    let (mut a, tx) = agent(on(0));
+    let mut n = 0;
+    let mut go = |a: &mut Agent| {
+        with_owner(a, &tx, Some(true), |a| {
+            a.gated(|a| {
+                n += 1;
+                show(on(n));
+                a.ctl_mut()?.click(500, 500, enigo::Button::Left, 1)
+            })
+        })
+    };
+    for (said, questions) in [(MOVED, 1), (MOVED, 1), (KEEPS_CHANGING, 0)] {
+        let (r, asked) = go(&mut a);
+        assert_eq!((r.unwrap_err().to_string().as_str(), asked.len()), (said, questions));
+    }
+    assert!(did(&a).is_empty());
+    let (mut a, tx) = agent(Screen { under: el("AXButton", "Pay now"), ..on(0) });
+    let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&click()));
+    assert!(asked[0].description.contains("No amount can be read here"), "{asked:?}");
 }
 
 /// The review of 2026-12-26 by Sundial, hole by hole.
