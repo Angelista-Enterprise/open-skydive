@@ -20,8 +20,11 @@ if security find-certificate -c "$NAME" "$KEYCHAIN" >/dev/null 2>&1; then
   exit 0
 fi
 
+case "$NAME" in *[[:cntrl:]]*) echo "The name has a line break in it: give it on one line." >&2; exit 1 ;; esac
+
 TMP="$(mktemp -d)"
 trap 'rm -rf -- "$TMP"' EXIT
+failed() { echo "openssl could not make the certificate:" >&2; cat "$TMP/err" >&2; exit 1; }
 cat > "$TMP/req.cnf" <<CNF
 [req]
 distinguished_name = dn
@@ -35,8 +38,8 @@ extendedKeyUsage = critical, codeSigning
 basicConstraints = critical, CA:false
 CNF
 /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
-  -keyout "$TMP/key.pem" -out "$TMP/cert.pem" -config "$TMP/req.cnf" 2>/dev/null
+  -keyout "$TMP/key.pem" -out "$TMP/cert.pem" -config "$TMP/req.cnf" 2>"$TMP/err" || failed
 /usr/bin/openssl pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
-  -name "$NAME" -out "$TMP/id.p12" -passout pass:open-skydive 2>/dev/null
+  -name "$NAME" -out "$TMP/id.p12" -passout pass:open-skydive 2>"$TMP/err" || failed
 security import "$TMP/id.p12" -k "$KEYCHAIN" -P open-skydive -T /usr/bin/codesign >/dev/null
 echo "Created $NAME"
