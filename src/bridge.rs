@@ -423,7 +423,9 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 reply["task"] = json!(task_id(shared));
             }
             if reply["paused"] == true {
-                reply["paused_why"] = json!(if shared.voice_paused.load(std::sync::atomic::Ordering::SeqCst) { "voice" } else { "mouse" });
+                // `app`: the owner works in the app of a task in the background.
+                let hands = if reply["mode"] == "background" { "app" } else { "mouse" };
+                reply["paused_why"] = json!(if shared.voice_paused.load(std::sync::atomic::Ordering::SeqCst) { "voice" } else { hands });
             }
             if let Some(placed) = *shared.placed.lock() {
                 reply["placed"] = json!(placed.ok());

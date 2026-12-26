@@ -331,7 +331,7 @@ mod tests {
         assert!(waits(&seen, "browser_click", json!({"element": "Next", "ref": "e4"})) && waits(&seen, "browser_click", json!({"element": "Pay", "ref": "e6"})));
         assert!(waits(&seen, "browser_mouse_click_xy", json!({"x": 5, "y": 5})) && waits(&seen, "browser_drag", json!({"startTarget": "e13", "endTarget": "e4"})));
         let (_, what) = look(&seen, "browser_click", json!({"element": "the blue button", "target": "e4"}));
-        assert_eq!(what.unwrap(), "Click \u{201c}Send\u{201d} in browser | puzzlebox-studio.example");
+        assert_eq!(what.unwrap(), "Click \u{201c}Send\u{201d} in browser | puzzlebox-studio.example. The text could not be read: look at it first");
         // The next step of a form, at the same address: “Next” can be “Pay” now, and Return goes to what is there.
         let mut seen = seen;
         let next = json!({"element": "Next", "target": "e6"});

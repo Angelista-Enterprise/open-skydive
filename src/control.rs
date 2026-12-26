@@ -341,7 +341,7 @@ impl Controller {
         self.check()?;
         match at {
             Some((x, y)) => self.free_at(x, y)?,
-            None => self.free((self.apps_with_keys)())?,
+            None => self.free((self.apps_with_keys)()).map_err(|e| if e.to_string() == guard::KEPT_OUT { anyhow!(guard::KEYS_OUT) } else { e })?,
         }
         let to = self.reach(at);
         // The menu of an editor pastes into its terminal.
@@ -1277,6 +1277,7 @@ pub(crate) mod tests {
         for keys in [(|| vec![GNOMON.into(), "com.apple.TextEdit".into()]) as fn() -> Vec<String>, || vec![DOCKLANE.into()]] {
             let mut c = fake(nowhere, keys);
             assert!(c.type_text("yes").is_err() && c.key_combo("enter").is_err() && c.key_combo("cmd+v").is_err());
+            assert_eq!(c.key_combo("tab").unwrap_err().to_string(), guard::KEYS_OUT, "it says what gives the keyboard back");
             assert!(sent(&c).is_empty(), "{:?}", sent(&c));
         }
         let mut c = fake(nowhere, || vec!["com.apple.TextEdit".into()]);

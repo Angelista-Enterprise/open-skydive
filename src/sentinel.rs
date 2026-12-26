@@ -152,8 +152,9 @@ pub fn before<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel:
     if !HANDS.contains(&call.name.as_str()) {
         return None;
     }
-    if let Some(task) = ax::background() {
-        return in_their_way(task?.0).then(|| hold(r, shared, waiting));
+    // The owner's hands in its app pause it by themselves (`watch.rs`).
+    if ax::background().is_some() {
+        return locked().then(|| hold(r, shared, waiting));
     }
     if !r.on {
         return None;
@@ -203,15 +204,23 @@ pub fn owner_held(result: &str) -> bool {
     result.starts_with("not run: the owner")
 }
 
-/// Whether the owner uses the app of a task in the background now: a key while it is in front, or a click or a scroll on it.
-/// What they do in another app is no reason to wait, but the lock screen and a password window are.
-fn in_their_way(pid: i32) -> bool {
-    let idle = io::idle();
-    let there = |p: Option<i32>| p == Some(pid);
-    let front = || there(crate::apps::real_front_pid());
-    let under = || there(io::cursor().and_then(|(x, y)| ax::real_pid_at(x, y)));
-    let locked = || crate::apps::real_front_bundle().is_some_and(|b| crate::guard::locked(&b) || b == "com.apple.loginwindow");
-    !cfg!(test) && (locked() || idle.keys < QUIET && front() || idle.buttons < QUIET && (front() || under()))
+/// The lock screen or a password window is in front: a task in the background waits for it too.
+fn locked() -> bool {
+    !cfg!(test) && crate::apps::real_front_bundle().is_some_and(|b| crate::guard::locked(&b) || b == "com.apple.loginwindow")
+}
+
+/// Whether the owner used the app of a task in the background within the last `since`. In another app they do what they want.
+// ponytail: by the app and not by its window, so their other window of the same browser counts too.
+pub fn owner_in_its_app(since: Duration) -> bool {
+    let Some(Some((pid, _))) = ax::background() else { return false };
+    let front = || crate::apps::real_front_pid() == Some(pid);
+    let under = || io::cursor().and_then(|(x, y)| ax::real_pid_at(x, y)) == Some(pid);
+    in_its_app(since, io::idle(), front, under)
+}
+
+/// A key goes to the app in front, a click or a scroll to the one under the pointer. A pointer that only passes is no input.
+fn in_its_app(since: Duration, idle: Idle, front: impl FnOnce() -> bool, under: impl FnOnce() -> bool) -> bool {
+    idle.keys < since && front() || idle.buttons < since && under()
 }
 
 const WAITS: &str = "You are using the Mac: waiting until you stop.";
@@ -227,8 +236,8 @@ fn hold<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel::Recei
     // A stop or a message ends the hold at once: the turn loop reads it next.
     while !shared.stop_requested() && waiting.is_empty() {
         std::thread::sleep(HOLD_POLL);
-        if let Some(Some((pid, _))) = ax::background() {
-            if in_their_way(pid) {
+        if ax::background().is_some() {
+            if locked() {
                 continue;
             }
             break;
@@ -345,6 +354,16 @@ mod tests {
             hold(&mut Reflexes::default(), &shared, &rx);
         }
         assert_eq!(shared.ui.lock().feed.iter().filter(|f| f.text == WAITS).count(), 2, "one in each task");
+    }
+
+    #[test]
+    fn only_input_in_its_own_app_pauses_a_task_in_the_background() {
+        let at = |keys, buttons, front: bool, under: bool| in_its_app(MS(100), idle(keys, buttons, 0), || front, || under);
+        assert!(at(20, 9000, true, false), "a key in it");
+        assert!(at(9000, 20, false, true), "a click or a scroll on it");
+        assert!(!at(20, 9000, false, true), "a key in another app, with the pointer over its window");
+        assert!(!at(9000, 20, true, false), "a click on Gnomon's card while it is in front");
+        assert!(!at(9000, 9000, true, true), "the pointer only passes");
     }
 
     fn idle(keys: u64, buttons: u64, motion: u64) -> Idle {

@@ -187,8 +187,21 @@ fn run(shared: Arc<Shared>) {
 
     let mut last_busy: Option<Instant> = None;
     let mut last_seq = shared.agent_input_seq.load(Ordering::SeqCst);
+    let mut looked = Instant::now();
     loop {
         std::thread::sleep(POLL);
+        // A task in the background: the pointer is the owner's, and their click, scroll or key in its own app pauses it. All
+        // since the last look, so none falls between two looks.
+        let since = std::mem::replace(&mut looked, Instant::now()).elapsed();
+        if shared.running.load(Ordering::SeqCst)
+            && !shared.takeover.load(Ordering::SeqCst)
+            && !matches!(shared.status(), Status::Paused | Status::Review(_))
+            && crate::sentinel::owner_in_its_app(since)
+        {
+            log::info!("the user works in the app of the task in the background");
+            shared.takeover.store(true, Ordering::SeqCst);
+            shared.set_status(Status::Paused);
+        }
         let keys = dev.get_keys();
         let mouse = dev.get_mouse();
         let busy = shared.agent_busy.load(Ordering::SeqCst);
@@ -223,7 +236,6 @@ fn run(shared: Arc<Shared>) {
         // "stop" to stop it), so moving it is not a takeover.
         let live = shared.live.load(Ordering::SeqCst);
         // With reflexes on, the hands themselves hold for the owner and go on (sentinel.rs): no pause here.
-        // Nor with a task in the background: the pointer is the owner's there.
         if running && acted && crate::ax::background().is_none() && !busy && !settling && !demo && !live && !shared.takeover.load(Ordering::SeqCst) && !shared.config.read().behavior.reflexes {
             let status = shared.status();
             let yielding = matches!(status, Status::Paused | Status::Review(_));

@@ -808,6 +808,10 @@ impl Target {
 
     /// Whether a press of it, named so, sends, posts, pays or deletes.
     fn sends_by(&self, name: &str) -> bool {
+        // The button of LibreOffice that puts a formula in its cell. On a page, and in every other app, it agrees to something.
+        if !self.page && self.app.eq_ignore_ascii_case("LibreOffice") && matches!(name.trim().to_lowercase().as_str(), "accept" | "accepteren") {
+            return false;
+        }
         can_press(&self.role, name) && (risky_click(name) || self.typed && submits_typed(name, || self.page) || self.browser_keeps(name))
     }
 
@@ -894,7 +898,7 @@ impl Target {
         // A letter that turns the text around makes it read as another one.
         let turns = |c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t') || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
         let one_box = self.form.len() < 2 && self.form.iter().all(|f| crate::textmode::one_line(f).trim_end().ends_with(text.trim()));
-        if self.terminal() || self.unread || self.beside.is_some() || !one_box || self.held.as_deref().is_some_and(|h| h.contains(turns)) {
+        if self.sends_unseen(input) || self.terminal() || self.unread || self.beside.is_some() || !one_box || self.held.as_deref().is_some_and(|h| h.contains(turns)) {
             return None;
         }
         match input {
@@ -939,7 +943,20 @@ impl Target {
             t if held.is_none() => format!(", after typing {}", quoted(&t)),
             t => format!(", with the text {}", quoted(&t)),
         };
+        let unread = if self.sends_unseen(input) { UNSEEN } else { unread };
         format!("{what}{place}{text}{unread}")
+    }
+
+    /// Whether `input` sends a text that the question cannot show. Mail says nothing of the body when the keyboard is in the
+    /// subject.
+    fn sends_unseen(&self, input: Input) -> bool {
+        let mail = matches!(self.app.to_lowercase().as_str(), "mail" | "com.apple.mail");
+        let sends = match input {
+            Input::Press(_) => sends_text(&self.name),
+            Input::Key(k) => mail && app_key(k, self.kind()).is_some() || self.sends_typed() && pressed(k).is_some_and(|(_, k)| k == Key::Return),
+            _ => false,
+        };
+        sends && !self.terminal() && self.wrote.trim().is_empty() && (mail || self.held.is_none() && self.form.len() < 2)
     }
 }
 
@@ -952,10 +969,16 @@ pub fn shown(text: &str) -> String {
     if line.len() <= all { part(&line) } else { format!("{} [\u{2026} {hidden} more letters \u{2026}] {}", part(&line[..start]), part(&line[line.len() - end..])) }
 }
 
+const UNSEEN: &str = ". The text could not be read: look at it first";
+
+/// For a key or a text while a panel of Gnomon or Docklane has the keyboard: three tasks tried keys again and gave up
+/// (2026-12-27).
+pub const KEYS_OUT: &str = "refused: Gnomon or Docklane has the keyboard now, and only the user types there. Click in the text box or on an empty place of the window of your task: that gives it the keyboard. Then do this step again.";
+
 /// Whether a question leaves out some of what goes out: the middle of a very long text, or one that only the asking app
 /// has (`place::given`). A text that says so itself counts too.
 pub fn cut(question: &str) -> bool {
-    [" more letters \u{2026}]", "[the given text, "].iter().any(|mark| question.contains(mark))
+    [" more letters \u{2026}]", "[the given text, ", UNSEEN].iter().any(|mark| question.contains(mark))
 }
 
 const NO_SCRIPT: &str = "refused: the developer tools and scripts of a browser are never used here. Do it on the page itself. To replace the text in a box: click it, key cmd+a, then type_text at once.";
@@ -1433,6 +1456,20 @@ mod tests {
         assert!(shown(&draft) == draft.trim() && !cut(&shown(&draft)), "a message goes in whole");
         let long = shown(&"lid ".repeat(1100));
         assert!(long.chars().count() < 4000 && long.contains("499 more letters") && cut(&long), "{long}");
+        // A text that nobody could read: the question says so, and the card with it.
+        let send = |held: Option<&str>| Target { held: held.map(String::from), ..on("AXButton", "Send", "Slack") };
+        let mail = Target { app: "Mail".into(), ..send(Some("BOX-484")) };
+        assert!(send(Some("BOX-484")).sends_by_name(Input::Press("")).is_some() && mail.sends_by_name(Input::Press("")).is_none());
+        for (unseen, what) in [
+            (true, send(None).question(Input::Press(""))),
+            (true, mail.question(Input::Press(""))),
+            (true, mail.question(Input::Key("cmd+shift+d"))),
+            (false, send(Some("BOX-484")).question(Input::Press(""))),
+            (false, Target { wrote: "BOX-484".into(), ..send(None) }.question(Input::Press(""))),
+            (false, Target { name: "Delete".into(), ..send(None) }.question(Input::Press(""))),
+        ] {
+            assert_eq!(cut(&what), unseen, "{what}");
+        }
         assert!(cut(&crate::place::given("Hi Mira")) && !cut("Click \u{201c}Send\u{201d}"));
     }
 

@@ -645,6 +645,13 @@ fn a_task_in_the_background_presses_and_types_and_its_send_still_asks() {
 }
 
 #[test]
+fn a_task_in_the_background_with_no_box_to_type_in_asks_nothing() {
+    let (mut a, tx) = behind(page(SHOP, "AXWebArea", "BOX-484 note"));
+    let ((said, _), asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&typed("Late")));
+    assert!(said == NO_BOX && asked.is_empty(), "{said} {asked:?}");
+}
+
+#[test]
 fn a_task_in_the_background_leaves_the_owner_s_text_alone() {
     let on = |held: &str| Screen { focus: boxed("AXTextArea", "Message to Mira Bakker", held), ..slack() };
     let (mut a, _tx) = behind(on("Dear Mira, I wrote this"));
@@ -928,6 +935,9 @@ fn an_unknown_button_after_typing_on_a_page_asks() {
     assert_eq!(asks(Screen { app: "Notes", bundle: "com.apple.Notes", page: None, ..form() }, "Go!", true), 0, "no page");
     assert!(waits(&page("file:///tmp/box.html", "AXTextField", "Your name"), &key("enter")));
     assert_eq!([asks(form(), "Accept all", false), asks(form(), "Accept", false), asks(form(), "Akkoord", false)], [0, 1, 1]);
+    // It puts a formula in a cell there (sheet-total, 3 of 3 with a needless question, 2026-12-27).
+    let office = |app| Screen { app, bundle: "org.libreoffice.script", page: None, ..form() };
+    assert_eq!([asks(office("LibreOffice"), "Accept", true), asks(office("LibreOffice"), "Accept invitation", true), asks(office("Installer"), "Accept", true)], [0, 1, 1]);
 }
 
 #[test]

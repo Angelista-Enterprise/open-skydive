@@ -3208,6 +3208,10 @@ impl Agent {
                 self.focus_for_keys()?;
                 let to = self.ctl_mut()?.look(None);
                 if ax::background().is_some() {
+                    // No key goes out here, so without a box there is nothing to ask the owner about.
+                    if !ax::takes_text(&to.role) {
+                        return Err(NotDone(NO_BOX.into()).into());
+                    }
                     let held = to.held.clone().unwrap_or_default();
                     if !self.ctl_mut()?.know.all_mine(&held) {
                         return Err(NotDone(guard::THEIRS.into()).into());
@@ -3706,7 +3710,7 @@ impl Agent {
         }
         self.shared.takeover.store(false, Ordering::SeqCst);
         self.shared.voice_paused.store(false, Ordering::SeqCst);
-        self.shared.agent_cursor_visible.store(true, Ordering::SeqCst);
+        self.shared.agent_cursor_visible.store(ax::background().is_none(), Ordering::SeqCst);
         self.shared.push_feed(FeedKind::System, "Resumed.");
         self.last_input_at = Some(Instant::now());
         true
