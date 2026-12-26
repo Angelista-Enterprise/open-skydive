@@ -320,6 +320,9 @@ impl TextBox for Focused<'_> {
     }
 
     fn paste(&mut self, text: &str) -> Result<bool> {
+        if self.ctl.look(None).terminal() {
+            return Ok(false);
+        }
         let was = self.held();
         self.lost = !clip::readable();
         clip::lend(text, || {

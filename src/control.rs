@@ -46,8 +46,6 @@ pub struct Controller {
 /// What the last gate ([`Controller::gate`]) takes into account besides what an input goes to.
 #[derive(Default)]
 pub struct Known {
-    /// The owner gave this command in their own words, so nothing is asked.
-    pub own: bool,
     /// Why the next press, key or drop is asked about whatever it goes to: the model flagged it.
     pub flag: Option<String>,
     /// What the model calls the control it clicks.
@@ -322,6 +320,10 @@ impl Controller {
             None => self.free((self.apps_with_keys)())?,
         }
         let to = self.reach(at);
+        // The menu of an editor pastes into its terminal.
+        if matches!(input, Input::Press(_)) && guard::pastes(&to.name) && (to.terminal() || ax::reached(None).terminal()) {
+            bail!(guard::NO_PASTE);
+        }
         let b = &self.shared.config.read().behavior;
         match guard::last_look(input, &to, &b.never_apps, b.confirm_sends) {
             Verdict::Block(why) => bail!("{why}"),
@@ -348,7 +350,9 @@ impl Controller {
         let point = if own {
             Some(at.map_or((x + w / 2.0, y + h / 2.0), |(x, y)| (x.into(), y.into())))
         } else {
-            all.iter().find(|e| e.role == "AXButton" && ax::own_name(&e.label) == name).map(ax::Element::center)
+            // Two of that name: any of them can be the one, so all texts count.
+            let mut named = all.iter().filter(|e| e.role == "AXButton" && ax::own_name(&e.label) == name);
+            named.next().filter(|_| named.next().is_none()).map(ax::Element::center)
         };
         let texts = point.map_or_else(|| all.iter().filter(|e| e.role == "AXStaticText").map(|e| e.label.as_str()).collect(), |p| crate::textmode::above(p, &all));
         let risky = texts.into_iter().find(|t| guard::risky_words(t))?;
@@ -373,7 +377,7 @@ impl Controller {
         let does = matches!(input, Input::Press(_) | Input::Drop | Input::Key(_));
         let why = rule.or(self.know.flag.take_if(|_| does));
         let pass = self.know.pass.take_if(|_| !matches!(input, Input::Over));
-        let asks = !self.know.own && (why.is_some() || pass.is_some());
+        let asks = why.is_some() || pass.is_some();
         if asks {
             if pass.is_none() && to.terminal() {
                 std::thread::sleep(SHOWN);
@@ -584,6 +588,9 @@ impl Controller {
             bail!("only cmd, ctrl, alt or shift can be held during a click");
         }
         let (x, y) = self.arrive(x, y)?;
+        if button == Button::Middle && self.reach(Some((x, y))).terminal() {
+            bail!(guard::NO_PASTE);
+        }
         let count = self.gate_click(x, y, count)?;
         let _busy = BusyGuard::new(&self.shared);
         if let Some(key) = key {
@@ -677,7 +684,7 @@ impl Controller {
         std::thread::sleep(DROP_PAUSE);
         let end = self.cursor();
         let free = self.judge(Input::Drop, Some(end)).and_then(|(now, why)| {
-            if now.still(&agreed) || self.know.own || !asked && why.is_none() {
+            if now.still(&agreed) || !asked && why.is_none() {
                 return Ok(());
             }
             let to = self.look_whole(Some(end));

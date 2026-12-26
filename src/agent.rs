@@ -795,9 +795,11 @@ impl Agent {
         let refused = self.refused(&guard::as_action(&cmd));
         if let Some(c) = &mut self.ctl {
             c.know.new_step();
-            // The owner's own words are the yes.
-            c.know.own = !from_app;
         }
+        // These words can be a video that the microphone heard, so they pass the gate like any step: they are no yes. What the
+        // gate tells a model first (look again, compare the form) is for no one here.
+        (self.kept.form_told, self.kept.empty_told, self.kept.moved) = (true, true, u32::MAX);
+        self.kept.gone_out.clear();
         let done = match &cmd {
             _ if refused.is_some() => Err(anyhow::anyhow!(refused.unwrap_or_default())),
             crate::instant::Cmd::Scroll(lines) => {
@@ -844,9 +846,11 @@ impl Agent {
                 r
             }
         };
-        if let Some(c) = &mut self.ctl {
-            c.know.own = false;
-        }
+        let done = done.map_err(|e| match e.downcast::<NotDone>() {
+            Ok(n) if n.0 == CANCELLED => anyhow::anyhow!(SAID_NO),
+            Ok(_) => anyhow::anyhow!("Not done: no yes came, or the screen changed after the question."),
+            Err(e) => e,
+        });
         if matches!(self.shared.status(), Status::Review(_) | Status::Acting(_)) {
             self.shared.set_status(Status::Idle);
         }
@@ -3113,6 +3117,7 @@ impl Agent {
                 let (draft, end) = place::draft(text);
                 self.ctl_mut()?.know.writes(draft);
                 if text.contains(|c: char| c.is_ascii_digit())
+                    && !to.terminal()
                     && let Some(now) = self.gated(|a| a.ctl_mut()?.enter(text, ax::set_when))?
                 {
                     return ok(&format!("ok; the field now holds \u{201c}{now}\u{201d}"));

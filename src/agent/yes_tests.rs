@@ -1170,10 +1170,18 @@ fn a_terminal_asks_once_before_each_return_whatever_the_line_is() {
     for line in ["% rm -fr build", "% ls\n% git clean -fdx", "% find . -delete", "mira@mini build % git push", "% gh pr merge 484"] {
         assert!(waits(&on(line), &key("enter")), "{line}");
     }
-    for t in ["rm -fr build", "sh x.sh # ls", "git push --force", "ls"] {
+    // The menu of an editor, with the keyboard in its terminal.
+    let editor = Screen { app: "Code", bundle: "com.microsoft.VSCode", under: el("AXMenuItem", "Paste"), focus: boxed("AXTextField", "Terminal 1, zsh", ""), ..Screen::default() };
+    let menu = Screen { under: el("AXMenuItem", "Paste"), ..on("% ") };
+    for (on, step) in [(on("% "), key("cmd+v")), (menu, click()), (editor, click()), (on("% "), call("click", json!({"x": 500, "y": 500, "button": "middle"})))] {
+        let (mut a, tx) = agent(on);
+        let ((said, _), asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&step));
+        assert!(said.contains("nothing is pasted") && asked.is_empty() && did(&a).is_empty(), "{step:?}: {said}");
+    }
+    for t in ["rm -fr build", "sh x.sh # ls", "git push --force", "ls", "head -5 lid.txt"] {
         let line = on(&format!("% cd build\n% {t}"));
         let with_return = typed(&format!("{t}\n"));
-        assert!(waits(&line, &key("ctrl+j")) && waits(&line, &key("cmd+v")), "{t}");
+        assert!(waits(&line, &key("ctrl+j")), "{t}");
         let (mut a, tx) = agent(line.clone());
         let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&with_return));
         assert!(said.starts_with("not run: ") && asked.len() == 1 && did(&a).is_empty(), "{t}: {said}");
@@ -1209,12 +1217,17 @@ fn return_waits_for_a_default_yes_under_risky_words_and_for_an_address_that_carr
 }
 
 #[test]
-fn the_owner_s_own_words_are_the_yes() {
-    let (mut a, tx) = agent(Screen { under: el("AXButton", "Send"), ..slack() });
-    let (_, asked) = with_owner(&mut a, &tx, None, |a| assert!(a.instant("press enter", false) && a.instant("click", false)));
-    assert!(asked.is_empty() && did(&a).len() == 2, "{asked:?} {:?}", hands(&a));
-    // Not for what the model does after it.
-    assert_eq!(with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&key("enter"))).1.len(), 1);
+fn a_heard_command_that_sends_is_no_yes() {
+    // A video says it, with the pointer on “Send”.
+    for words in ["press enter", "click"] {
+        for (yes, sent) in [(false, 0), (true, 1)] {
+            let (mut a, tx) = agent(Screen { under: el("AXButton", "Send"), ..slack() });
+            let (_, asked) = with_owner(&mut a, &tx, Some(yes), |a| assert!(a.instant(words, false)));
+            assert!(asked.len() == 1 && asked[0].waits && did(&a).len() == sent, "{words}: {asked:?} {:?}", hands(&a));
+        }
+    }
+    let (mut a, tx) = agent(Screen { under: el("AXButton", "Next"), ..page(SHOP, "AXTextArea", "Text") });
+    assert!(with_owner(&mut a, &tx, None, |a| a.instant("click", false)).1.is_empty() && did(&a).len() == 1);
 }
 
 #[test]
