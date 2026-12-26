@@ -16,7 +16,14 @@ const LABEL_MAX: usize = 60;
 const KEEP: [&str; 10] = ["click", "scroll", "type_text", "key", "wait", "open_app", "open_url", "quit_app", "ask_user", "done"];
 
 /// The controls to list: those that act first (buttons, fields, links), plain text after, at most `MAX_LISTED`.
-pub fn lean(mut elements: Vec<Element>) -> Vec<Element> {
+pub fn lean(elements: Vec<Element>) -> Vec<Element> {
+    let mut all = whole(elements);
+    all.truncate(MAX_LISTED);
+    all
+}
+
+/// [`lean`] with none left out.
+pub fn whole(mut elements: Vec<Element>) -> Vec<Element> {
     // A table's cell is a child of its row and of its column: listed once.
     let mut seen = std::collections::BTreeSet::new();
     elements.retain(|e| seen.insert(format!("{} {} {:?}", e.role, e.label, e.frame)));
@@ -24,7 +31,6 @@ pub fn lean(mut elements: Vec<Element>) -> Vec<Element> {
     let holders: Vec<Element> = elements.iter().filter(|e| crate::ax::actionable(&e.role)).cloned().collect();
     elements.retain(|e| e.role != "AXStaticText" || !holders.iter().any(|h| crate::ax::state_of(&h.label).0 == e.label && h.contains(e.center())));
     elements.sort_by_key(|e| e.role == "AXStaticText");
-    elements.truncate(MAX_LISTED);
     elements
 }
 
@@ -385,10 +391,11 @@ pub fn on_text_box(call: &ToolCall, listed: &[Element]) -> bool {
     listed.iter().any(|e| e.label == t && is_box(e)) || by_id.is_some_and(is_box)
 }
 
-/// Whether everything listed under a click's target name is a text box (no button shares the name).
+/// Whether every control listed under a click's target name is a text box (no button shares the name; the words of its
+/// label on the page do, and what it holds can have quotes).
 pub fn only_text_box(call: &ToolCall, listed: &[Element]) -> bool {
-    let t = call.args.get("target").and_then(Value::as_str).map(label_of).unwrap_or_default();
-    let mut named = listed.iter().filter(|e| e.label == t).peekable();
+    let t = call.args.get("target").and_then(Value::as_str).unwrap_or_default();
+    let mut named = listed.iter().filter(|e| (e.label == t || e.label == label_of(t)) && crate::ax::actionable(&e.role)).peekable();
     named.peek().is_some() && named.all(|e| crate::ax::takes_text(&e.role))
 }
 
@@ -513,6 +520,14 @@ fn reachable<'a>(e: &'a Element, elements: &'a [Element], on_top: impl Fn(&Eleme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_box_is_one_beside_the_words_of_its_label() {
+        let held = "Note: the \u{201c}BOX-484\u{201d} list";
+        let els = [el("AXStaticText", "Name", 0.0), el("AXTextField", "Name", 30.0), el("AXTextArea", held, 60.0), el("AXTextField", "Send", 90.0), el("AXButton", "Send", 120.0)];
+        let is = |t: &str| only_text_box(&call(json!({"id": 1, "target": t})), &els);
+        assert!(is("Name") && is(held) && !is("Send") && !is("gone"));
+    }
 
     #[test]
     fn a_to_that_says_none_is_no_drag() {

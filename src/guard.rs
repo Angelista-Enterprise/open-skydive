@@ -492,6 +492,8 @@ pub struct Target {
     pub role: String,
     pub name: String,
     pub frame: (f64, f64, f64, f64),
+    /// What stands beside it, when more controls of its window have its name.
+    pub beside: Option<String>,
     /// What the text box with the keyboard holds, and what the agent typed last when that cannot be read.
     pub held: Option<String>,
     pub wrote: String,

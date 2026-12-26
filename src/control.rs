@@ -290,6 +290,13 @@ impl Controller {
         if to.held.is_none() && to.typed {
             to.wrote = self.know.wrote.clone();
         }
+        // The list moved while the owner read the question, and their yes for the row of Mira Bakker went to the one of
+        // Sam de Wit: the same name at the same place (2026-12-26). A key presses the button that has the keyboard.
+        if !to.name.is_empty() && !guard::text_entry(&to.role) {
+            let (x, y, w, h) = to.frame;
+            let point = at.map_or((x + w / 2.0, y + h / 2.0), |(x, y)| (x.into(), y.into()));
+            to.beside = crate::textmode::which(&to.name, point, &crate::textmode::whole(ax::window_list().0));
+        }
         to
     }
 

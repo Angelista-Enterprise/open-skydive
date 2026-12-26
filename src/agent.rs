@@ -114,6 +114,7 @@ const NO_BOX: &str = "not typed: no text box has the keyboard. Click the box fir
 const SAID_NO: &str = "Not done: you said no.";
 const SAID_PRIVATE: &str = "Not done: a private window is in front, and I cannot see it.";
 const CANCELLED: &str = "The user cancelled this action during review. They said no: never do it again, and not in another way. If nothing else of the task is left, call done now and say that they said no.";
+const LIST_MOVED: &str = "not done: the list moved since you read it, and another row is at that place now. Look at the newest list and do this step on the right row.";
 const NO_TEXT: &str = "not done yet: there is no text in the box that has the keyboard, so nothing would be sent. Click the box of the message, type the text, and then do this step. If it is right with no text, do this step again.";
 const IN_THE_BOX: &str = " What you typed is in the box and is not sent: never type it a second time.";
 const MOVED: &str = "not done: the window, its text box or the text in it changed while this waited for the owner's OK, so the OK was for another screen. Look at what is in front now; if the step is still right there, do it again and the owner is asked again.";
@@ -293,6 +294,8 @@ struct Kept {
     form_told: bool,
     /// It was told that it sends with no text.
     empty_told: bool,
+    /// How often a list had moved before the owner was asked.
+    moved: u32,
     /// How often it tried something else with a private window in front.
     private_tries: u32,
 }
@@ -2325,7 +2328,14 @@ impl Agent {
             Err(Err(e)) => return Err(e),
             Err(Ok(ask)) => ask,
         };
-        let which = ask.at.and_then(|(x, y)| crate::textmode::which(&ask.to.name, (x.into(), y.into()), &self.listed));
+        // The list as it is now, not as the model read it. Nothing of a window that only the owner sees.
+        let which = ask.to.beside.clone().filter(|_| self.unseen().is_none());
+        // The model meant another row, which stood there when it read the list.
+        let meant = ask.at.and_then(|(x, y)| crate::textmode::which(&ask.to.name, (x.into(), y.into()), &self.listed));
+        if meant.is_some() && which.is_some() && meant != which && self.kept.moved < 3 {
+            self.kept.moved += 1;
+            return Err(NotDone(LIST_MOVED.into()).into());
+        }
         let which = which.map(|w| format!(" at \u{201c}{w}\u{201d}")).unwrap_or_default();
         let key = format!("{:?} {} {}{which}", ask.to.window, ask.to.app, if ask.to.name.is_empty() { &ask.what } else { &ask.to.name });
         ask.what.push_str(&which);

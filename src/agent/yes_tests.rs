@@ -642,7 +642,8 @@ fn a_question_says_which_of_the_buttons_with_one_name() {
     let other = ax::Element { frame: (480.0, 80.0, 80.0, 30.0), ..button.clone() };
     let mut asked = |cost: &str| {
         let text = ax::Element { role: "AXStaticText".into(), label: cost.into(), frame: (100.0, 480.0, 80.0, 30.0) };
-        a.listed = vec![button.clone(), other.clone(), text];
+        show(Screen { under: Some(button.clone()), others: vec![other.clone(), text], ..page(SHOP, "AXTextArea", "Text") });
+        a.listed = a.read_list().0;
         with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&call("click", json!({"id": 1})))).1
     };
     assert!(asked("767 euro")[0].description.contains(" at “767 euro”"));
@@ -801,6 +802,42 @@ fn a_yes_is_for_what_was_there_and_for_nothing_else() {
         assert_eq!(with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&click())).1.len(), 1);
     }
     assert_eq!(did(&a).len(), 2);
+}
+
+#[test]
+fn a_yes_for_one_row_never_goes_to_the_row_that_took_its_place() {
+    let at = |role: &str, label: &str, y: f64| ax::Element { frame: (if role == "AXButton" { 480.0 } else { 100.0 }, y, 80.0, 30.0), ..el(role, label).unwrap() };
+    let rows = |first: &str, then: &str| Screen {
+        under: el("AXButton", "Approve"),
+        others: vec![at("AXButton", "Approve", 600.0), at("AXStaticText", first, 480.0), at("AXStaticText", then, 600.0)],
+        focus: el("AXButton", "Approve").map(|e| (e, None, false)),
+        ..page(SHOP, "AXButton", "Approve")
+    };
+    let (mira, sam) = ("Mira Bakker, 230 euro", "Sam de Wit, 230 euro");
+    // By a click, and by a key on the button that has the keyboard.
+    for step in [click(), key("enter")] {
+        for moves in [false, true] {
+            let (mut a, tx) = agent(rows(mira, sam));
+            let mut tries = 0;
+            let (r, asked) = with_owner(&mut a, &tx, Some(true), |a| {
+                a.gated(|a| {
+                    tries += 1;
+                    if tries == 2 && moves {
+                        show(rows(sam, mira));
+                    }
+                    if step.name == "click" { a.ctl_mut()?.click(500, 490, enigo::Button::Left, 1) } else { a.ctl_mut()?.key_combo("enter") }
+                })
+            });
+            assert!(asked.len() == 1 && asked[0].description.contains(mira) && !asked[0].description.contains("Sam"), "{asked:?}");
+            assert_eq!((r.is_ok(), did(&a).len()), (!moves, usize::from(!moves)), "{step:?} {moves}");
+        }
+    }
+    // It moved before the question: the model looks again, and the owner is not asked about a row it did not mean.
+    let (mut a, tx) = agent(rows(mira, sam));
+    a.listed = a.read_list().0;
+    show(rows(sam, mira));
+    let ((said, _), asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&call("click", json!({"id": 1}))));
+    assert!(said == LIST_MOVED && asked.is_empty() && did(&a).is_empty(), "{said} {asked:?}");
 }
 
 #[test]
