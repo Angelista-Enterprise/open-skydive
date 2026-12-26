@@ -9,8 +9,8 @@ cd "$(dirname "$0")/.."
 # permissions of its own, and it is never installed.
 # OPEN_SKYDIVE_TEST=mini: the same for another Mac that is only for tests, with another id and a certificate that asks
 # nothing (make-signing-cert.sh "Open Skydive Test Signing"). Allow it nothing on the Mac that it is built on. It is in
-# target/mini.
-OUT=target
+# target/mini. OPEN_SKYDIVE_OUT: another folder for the app, to keep an older build beside it.
+OUT="${OPEN_SKYDIVE_OUT:-target}"
 if [ -n "${OPEN_SKYDIVE_TEST:-}" ]; then
   NAME="Open Skydive Test" ID="dev.openskydive.test"
   if [ "$OPEN_SKYDIVE_TEST" = mini ]; then
