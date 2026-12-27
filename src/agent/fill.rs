@@ -76,7 +76,7 @@ fn odd<'a>(form: impl Iterator<Item = &'a Element>, task: &str, held: bool) -> S
             // Only by its whole name: of a choice that the task does not name, nothing can be said.
             "AXRadioButton" => (holds.is_empty() && !no(name) && whole.contains(&format!(" {} ", words(name).join(" ")))).then(|| format!("\u{201c}{name}\u{201d} is not chosen, and the task names it")),
             _ if holds.is_empty() => (!no(name)).then(|| format!("\u{201c}{name}\u{201d} is empty")),
-            _ => (held && !holds.contains('\u{2026}') && !whole.contains(&format!(" {} ", words(holds).join(" ")))).then(|| format!("\u{201c}{name}\u{201d} holds \u{201c}{holds}\u{201d}, which is not in the words of the task")),
+            _ => (held && holds != ax::FILLED && !holds.contains('\u{2026}') && !whole.contains(&format!(" {} ", words(holds).join(" ")))).then(|| format!("\u{201c}{name}\u{201d} holds \u{201c}{holds}\u{201d}, which is not in the words of the task")),
         })
         .collect::<Vec<_>>()
         .join("; ")
@@ -263,6 +263,8 @@ mod tests {
         assert_eq!(walnut(&wood("walnut")).as_deref(), Some("“walnut” is not chosen, and the task names it"));
         assert_eq!(walnut(&wood("walnut: selected")), None);
         assert_eq!(send(7, &form("Colour", "Send me offers: on", "Week")), None, "no button");
+        let code = form("Colour: dark blue", "Send me offers: off", "Security code: filled in");
+        assert_eq!(send(9, &code), None, "what a box for a code holds is not told, so it is not compared");
         // A message box and its button.
         assert_eq!(send(2, &[el("AXTextField", "Message: done"), Element { frame: (10.0, 40.0, 20.0, 10.0), ..el("AXButton", "Send") }]), None);
     }
