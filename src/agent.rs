@@ -2328,6 +2328,9 @@ impl Agent {
         self.shared.push_feed(FeedKind::Action, desc.clone());
         self.log("action", &format!("{desc} {}", call.args));
 
+        if !tool_gate::READS.contains(&tool.name.as_str()) {
+            self.shared.acted.store(true, Ordering::SeqCst);
+        }
         // The call can take a while (a page load, a download): run it aside
         // so Stop still works.
         let (tx, rx) = crossbeam_channel::bounded(1);
@@ -2885,6 +2888,10 @@ impl Agent {
             self.log("action", &format!("{desc} {}", call.args));
         }
 
+        // These go another way than through the hands, which say it themselves.
+        if matches!(planned.action, Action::OpenUrl { .. } | Action::QuitApp { .. } | Action::ComposeEmail { .. } | Action::BlenderScript { .. } | Action::Remember { .. }) {
+            self.shared.acted.store(true, Ordering::SeqCst);
+        }
         self.kept.went_on |= !placing && planned.action.is_input();
         let result = if placing { self.gated(Self::place_exact) } else { self.perform(&planned.action) };
         if result.is_err() {

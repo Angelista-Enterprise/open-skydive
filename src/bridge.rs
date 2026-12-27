@@ -387,6 +387,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             *shared.window.lock() = None;
             *shared.ended.lock() = None;
             *shared.background.lock() = background;
+            shared.acted.store(false, std::sync::atomic::Ordering::SeqCst);
             let _ = agent.send(AgentCmd::FromApp(text, exact.map(|e| crate::place::Exact(e.into()))));
             let mut reply = json!({"ok": true, "note": "started; poll skydive_status", "done": done});
             if exact.is_some() {
@@ -457,6 +458,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                     reply["placed_note"] = json!(note);
                 }
             }
+            reply["acted"] = json!(shared.acted.load(std::sync::atomic::Ordering::SeqCst));
             if let Some(ended) = *shared.ended.lock() {
                 reply["ended"] = json!(ended);
             }

@@ -578,6 +578,28 @@ fn a_click_from_the_list_never_lands_in_a_window_of_another_app() {
     }
 }
 
+#[test]
+fn a_task_says_that_it_acted_only_when_a_step_went_out() {
+    let send = || Screen { under: el("AXButton", "Send"), focus: boxed("AXTextArea", "Message to Mira Bakker", "BOX-484 is ready"), ..slack() };
+    let chat = || page("https://web.whatsapp.com/", "AXTextArea", "Text");
+    let url = call("open_url", json!({"url": "https://puzzlebox-studio.example/"}));
+    for (what, on, step, yes, acted) in [
+        ("a no", send(), click(), Some(false), false),
+        ("no answer", send(), click(), None, false),
+        ("a yes", send(), click(), Some(true), true),
+        ("refused", chat(), typed("BOX-484"), Some(true), false),
+        ("a scroll", slack(), call("scroll", json!({"x": 500, "y": 500, "dy": 3})), None, false),
+        ("a text", slack(), typed("BOX-484"), None, true),
+        ("an address, that did not open here", slack(), url, None, true),
+    ] {
+        let (mut a, tx) = agent(on);
+        with_owner(&mut a, &tx, yes, |a| a.execute_inner(&step));
+        assert_eq!(a.shared.acted.load(Ordering::SeqCst), acted, "{what}: {:?}", hands(&a));
+        a.shared.run_begins();
+        assert!(!a.shared.acted.load(Ordering::SeqCst), "the next task");
+    }
+}
+
 /// An agent with a task in the background, in the window of `on`.
 fn behind(on: Screen) -> (Agent, Sender<AgentCmd>) {
     let window = on.window;

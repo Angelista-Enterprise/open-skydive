@@ -415,6 +415,9 @@ impl Controller {
         if types(input) && !to.searches() {
             (self.know.typed, self.know.in_task) = (Some((Instant::now(), to.window, to.app)), true);
         }
+        if !matches!(input, Input::Over) {
+            self.shared.acted.store(true, Ordering::SeqCst);
+        }
         Ok(asks)
     }
 

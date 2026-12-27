@@ -257,6 +257,9 @@ pub struct Shared {
     pub private: AtomicBool,
     /// How the last task ended, for the app that gave it: `done`, `stopped`, `limit` or `error`. None while one runs.
     pub ended: Mutex<Option<&'static str>>,
+    /// Whether a step of that task went out, or it is not sure that none did: a press, a text, an address, a tool that changes
+    /// something. Set just before it goes. Without one the same task can run again with no harm.
+    pub acted: AtomicBool,
     /// The source file that asked for the last stop: `src/bridge.rs` is another app, `src/watch.rs` Esc or the mouse.
     pub stopped_by: Mutex<&'static str>,
     /// When Gnomon last said that its card is on the screen, and the question that stands on it (`face` on the bridge).
@@ -330,6 +333,7 @@ impl Shared {
             face_takes_finger: AtomicBool::new(false),
             linked: AtomicUsize::new(0),
             asks: AtomicU64::new(0),
+            acted: AtomicBool::new(false),
             background: Mutex::new(None),
             needs_drive: AtomicBool::new(false),
             short: Mutex::new((0, String::new())),
@@ -439,6 +443,7 @@ impl Shared {
     pub fn run_begins(&self) {
         *self.window.lock() = None;
         *self.ended.lock() = None;
+        self.acted.store(false, Ordering::SeqCst);
         self.private.store(false, Ordering::SeqCst);
         self.runs.fetch_add(1, Ordering::SeqCst);
         self.running.store(true, Ordering::SeqCst);
