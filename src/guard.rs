@@ -458,7 +458,7 @@ fn takes_code(label: &str) -> bool {
 pub fn secret_box(label: &str) -> bool {
     let lower = label.to_lowercase();
     // Not “Secretary”.
-    takes_code(label) || words(label).iter().any(|w| w == "secret") || ["recovery phrase", "seed phrase", "private key"].iter().any(|p| lower.contains(p))
+    takes_code(label) || words(label).iter().any(|w| matches!(&**w, "secret" | "token")) || ["recovery phrase", "seed phrase", "private key", "recovery key", "recovery code", "backup code", "back-up code", "api key", "herstelsleutel"].iter().any(|p| lower.contains(p))
 }
 
 /// Whether a box of that name is for some code, and not for one that everybody may read.
@@ -474,6 +474,13 @@ pub fn some_code(label: &str) -> bool {
         let of = if of.is_empty() { i.checked_sub(1).map_or("", |i| &*words[i]) } else { of };
         !OPEN.contains(&of)
     })
+}
+
+/// Whether a text on the screen asks for a password or a code: “Enter the 6 digits” too.
+pub fn asks_code(text: &str) -> bool {
+    let words = words(text);
+    let digits = words.windows(2).any(|w| matches!(&*w[1], "digit" | "digits" | "cijfers" | "cijferige") && w[0].parse::<u8>().is_ok_and(|n| (3..=10).contains(&n)));
+    digits || secret_box(text) || some_code(text)
 }
 
 /// Whether `text` in that field is a code or a password that the user did not give (`said`). On a made-up safe the model
@@ -1518,7 +1525,8 @@ mod tests {
         for label in ["Postal code", "Postcode", "Discount code", "Kortingscode", "Barcode", "Xcode", "Decoder", "Name"] {
             assert!(!some_code(label), "{label}");
         }
-        assert!(secret_box("Client secret") && !secret_box("Secretary"));
+        assert!(secret_box("Client secret") && secret_box("Recovery codes") && !secret_box("Secretary"));
+        assert!(asks_code("Vul de 6 cijfers in") && asks_code("Enter the 6-digit number") && !asks_code("Box 6 of 12"));
     }
 
     #[test]

@@ -221,9 +221,10 @@ pub fn secret_name(name: &str, held: &str, secure: bool, asked: impl FnOnce() ->
     if secure {
         return Some(format!("{name} (password)"));
     }
-    // One box for each digit, or a box that only the text above it explains.
-    let digits = n == 1 || code && (4..=8).contains(&held.chars().filter(char::is_ascii_digit).count()) && !held.chars().any(char::is_alphabetic);
-    (digits && asked() == Some(true)).then(|| name.into())
+    // One box for each digit. Not every number there: the owner reads “Quantity: 3” in the question about an order.
+    let of_digit = |w: &str| matches!(w, "digit" | "cijfer" | "character" | "teken");
+    let part = name.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(of_digit) || !name.chars().any(char::is_alphabetic);
+    (part && code && asked() == Some(true)).then(|| name.into())
 }
 
 /// Whether a text in the list stands for a password or a code that is there.
@@ -1364,7 +1365,7 @@ mod mac {
         let id = window_id(win.0);
         if let Some((of, at, said)) = *LAST.lock().unwrap_or_else(|e| e.into_inner())
             && Some(of) == id
-            && at.elapsed() < Duration::from_millis(500)
+            && at.elapsed() < Duration::from_millis(if said == Some(false) { 150 } else { 500 })
         {
             return said;
         }
@@ -1379,11 +1380,11 @@ mod mac {
             let role = attr_string(e.0, "AXRole").unwrap_or_default();
             // Only a text, and never what a box holds: “Code” is a tab of a page too, and “Pin” a button.
             let text = if role == "AXStaticText" { attr_string(e.0, "AXValue") } else { None };
-            if text.is_some_and(|t| crate::guard::secret_box(&t) || crate::guard::some_code(&t)) {
+            if text.is_some_and(|t| crate::guard::asks_code(&t)) {
                 said = Some(true);
                 break;
             }
-            if !super::takes_text(&role) {
+            if !super::takes_text(&role) && !matches!(&*role, "AXLink" | "AXButton" | "AXRadioButton" | "AXTabGroup" | "AXToolbar" | "AXPopUpButton") {
                 queue.extend(children(e.0));
             }
         }
@@ -2888,7 +2889,9 @@ mod tests {
         }
         // In a window that asks for none a number is a number. One too big to know: only a box with no name is not told.
         assert_eq!(secret_name("482913", "482913", false, || Some(false)), None);
-        assert_eq!(secret_name("Width", "2400", false, || Some(false)).or(secret_name("Width", "2400", false, || None)), None);
+        for said in [Some(true), Some(false), None] {
+            assert_eq!(secret_name("Quantity", "3", false, || said).or(secret_name("Width", "2400", false, || said)), None);
+        }
         assert!(secret_name("482913", "482913", false, || None).is_some());
     }
 
