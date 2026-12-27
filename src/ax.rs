@@ -723,7 +723,7 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near, over_front, windows_of, put, raise, real_pid_at, to_front, in_front, select_all, window_for,
+    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near, over_front, windows_of, is_low, put, raise, real_pid_at, to_front, in_front, select_all, window_for,
     named_on_screen, on_top, press, reached, reaches, screen_key, search_shown, set_when, trusted, uncover, web_area, window_in_front, window_list, window_title,
 };
 #[cfg(not(target_os = "macos"))]
@@ -960,6 +960,10 @@ pub fn in_front(_: u32) -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn windows_of(_: i32) -> Vec<u32> {
     Vec::new()
+}
+#[cfg(not(target_os = "macos"))]
+pub fn is_low(_: u32) -> bool {
+    false
 }
 #[cfg(not(target_os = "macos"))]
 pub fn search_shown() -> bool {
@@ -2398,6 +2402,23 @@ mod mac {
             return [s.over, s.under_it].concat();
         }
         shown().into_iter().filter(|w| w.0 == pid).map(|w| w.2).collect()
+    }
+
+    /// Whether window `id` is as low as a question of a page or a window that a page opens: a browser window is higher.
+    pub fn is_low(id: u32) -> bool {
+        /// kCGWindowListOptionIncludingWindow
+        const ONLY_IT: u32 = 8;
+        const LOW: i64 = 400;
+        let (bounds, height) = (cfstr("kCGWindowBounds"), cfstr("Height"));
+        // SAFETY: the list is owned here and outlives the dictionaries and the number read from it; each is checked for null.
+        unsafe {
+            let list = Owned(CGWindowListCopyWindowInfo(ONLY_IT, id));
+            if list.0.is_null() || CFArrayGetCount(list.0) == 0 {
+                return false;
+            }
+            let frame = CFDictionaryGetValue(CFArrayGetValueAtIndex(list.0, 0), bounds.0);
+            !frame.is_null() && int_of(CFDictionaryGetValue(frame, height.0)).is_some_and(|h| h < LOW)
+        }
     }
 
     /// Whether the search panel of macOS is on the screen.

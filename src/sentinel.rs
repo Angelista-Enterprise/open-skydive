@@ -242,8 +242,9 @@ pub struct Front {
     /// The app of the task, for some seconds after its end too.
     pid: Option<i32>,
     theirs: Option<i32>,
-    /// When the app of the task came to the front, while it is not known who did it.
-    came: Option<Instant>,
+    /// When the app of the task came to the front, while it is not known who did it: how long after its last step, and whether it
+    /// can be a link that the owner clicked.
+    came: Option<(Instant, Duration, bool)>,
     /// Command or Control was down last: with these the owner changes apps.
     held: Option<Instant>,
     /// The search of macOS was on the screen last: from there the owner opens an app too.
@@ -296,16 +297,20 @@ impl Front {
         }
         // Once: when the owner stays in it, it is theirs.
         let Some(theirs) = self.theirs else { return false };
-        let came = *self.came.get_or_insert_with(Instant::now);
-        // An alert or a new window: not in the oldest look, for it can be there a moment before its app has the front.
-        let opened = self.windows.front().is_some_and(|(_, was)| ax::windows_of(pid).iter().any(|w| !was.contains(w)));
         let clicked = self.clicked.map_or((Duration::MAX, true), |(t, own)| (t.elapsed(), own));
+        // As it was then: a click ages while this looks on.
+        let (came, stepped, link) = *self.came.get_or_insert_with(|| (Instant::now(), stepped, clicked.1 && a_link(clicked.0, stepped)));
+        // An alert or a new window: not in the oldest look, for it can be there a moment before its app has the front.
+        let new: Option<Vec<u32>> = self.windows.front().map(|(_, was)| ax::windows_of(pid).into_iter().filter(|w| !was.contains(w)).collect());
+        let opened = new.filter(|new| !new.is_empty()).map(|new| new.into_iter().any(ax::is_low));
         // They typed in their own app until now, also after their last click, and did not go through the search: they type on.
         let keys = io::idle().keys;
         let typing = keys < (WENT + came.elapsed()).min(clicked.0) && ago(self.held).min(ago(self.searched)) > Duration::from_secs(10);
-        // From the search they go there themselves, as with Command+Tab.
-        match by_itself(stepped, opened, typing, clicked, ago(self.held).min(ago(self.searched))) {
-            None if came.elapsed() < SHOWS => return false,
+        // From the search they go there themselves, as with Command+Tab and with a click elsewhere.
+        let went = ago(self.held).min(ago(self.searched)).min(if clicked.1 { Duration::MAX } else { clicked.0 });
+        match by_itself(went, typing, link, opened, stepped) {
+            // After a click in their own text the first letters come later than an alert (mini, 2026-12-27).
+            None if came.elapsed() < if link { COMES_UP } else { SHOWS } => return false,
             Some(true) => {}
             _ => {
                 self.theirs = None;
@@ -322,18 +327,23 @@ impl Front {
     }
 }
 
-/// Whether the app of the task came to the front by the task's doing, and not by the owner: a click in the Dock or on its
-/// window, or a key with Command or Control. None: nothing says it yet. Late after a step an opened window says that the page did
-/// it, or that they were `typing` in their own app: the owner can also come by a way that gives no sign (a swipe). A click in
-/// their own app can be a link that opens there, unless they typed after it.
-/// `clicked`: how long ago, and whether in the app they had in front.
-fn by_itself(stepped: Duration, opened: bool, typing: bool, clicked: (Duration, bool), held: Duration) -> Option<bool> {
-    if held <= WENT || clicked.0 < WENT && !clicked.1 {
+/// Whether a click in the owner's own app, that long ago, can be a link that opens in the app of the task: that takes some seconds
+/// at most. Not when the task made a step after it: then the step is the reason.
+fn a_link(clicked: Duration, stepped: Duration) -> bool {
+    clicked < COMES_UP && clicked < stepped
+}
+
+/// Whether the app of the task came to the front by the task's doing, and not by the owner. None: nothing says it yet.
+/// - `went`: how long ago they did what brings an app up: a click in the Dock or on its window, a key with Command or Control.
+/// - `typing`: they type on in their own app, also after their last click there.
+/// - `link`: [`a_link`]. It opens a tab or a browser window.
+/// - `opened`: a window came, and whether it is low: a question of the page, which no link opens.
+/// - `stepped`: late after a step only a window says it, for the owner can come by a way that gives no sign (a swipe).
+fn by_itself(went: Duration, typing: bool, link: bool, opened: Option<bool>, stepped: Duration) -> Option<bool> {
+    if went <= WENT {
         return Some(false);
     }
-    // A link can take some seconds to open there, in a new window too.
-    let link = clicked.1 && clicked.0 < COMES_UP;
-    (typing || !link && (opened || stepped < COMES_UP)).then_some(true)
+    (typing || opened == Some(true) || !link && (opened.is_some() || stepped < COMES_UP)).then_some(true)
 }
 
 /// Waits until the owner makes a pause in their typing and clicking: what a press opens takes no letter then, and no click of
@@ -521,20 +531,21 @@ mod tests {
     #[test]
     fn only_what_the_task_s_last_step_brought_up_is_pushed_back() {
         let (long, now) = (Duration::MAX, MS(30));
-        let none = (long, true);
-        for (stepped, opened, typing, clicked, held, is, what) in [
-            (MS(1200), false, false, none, long, Some(true), "a new tab after a step"),
-            (MS(17000), true, false, none, long, Some(true), "an alert that comes late"),
-            (MS(17000), false, true, none, long, Some(true), "it comes late while they type, and its window is not seen yet"),
-            (MS(4500), false, false, none, long, None, "a swipe, or an alert that is not seen yet"),
-            (now, true, true, (now, false), long, Some(false), "a click in the Dock"),
-            (now, true, true, none, now, Some(false), "Command+Tab"),
-            (MS(17000), true, true, (now, true), long, Some(true), "an alert just after a click in their own text"),
-            (MS(5000), true, false, (MS(1900), true), long, None, "a link in their own app opens a new window there"),
-            (MS(17000), false, true, (MS(300), true), long, Some(true), "a late tab while they type on after a click"),
-            (now, false, false, (now, true), long, None, "a link in their own app, or an alert that is not seen yet"),
+        let (question, window) = (Some(true), Some(false));
+        for (went, typing, clicked, opened, stepped, is, what) in [
+            (long, false, long, None, MS(1200), Some(true), "a new tab after a step"),
+            (long, false, long, question, MS(17000), Some(true), "an alert that comes late"),
+            (long, false, long, window, MS(17000), Some(true), "a browser window that comes late"),
+            (long, true, long, None, MS(17000), Some(true), "it comes late while they type, and its window is not seen yet"),
+            (long, false, long, None, MS(4500), None, "a swipe, or an alert that is not seen yet"),
+            (now, true, long, question, now, Some(false), "a click in the Dock, Command+Tab or the search of macOS"),
+            (long, false, MS(300), question, MS(4500), Some(true), "an alert just after a click in their own text"),
+            (long, false, MS(1300), None, now, Some(true), "a click in their own text, then a press"),
+            (long, false, MS(1900), window, MS(5000), None, "a link in their own app opens a new window there"),
+            (long, false, MS(300), None, MS(2500), None, "a link in their own app, or a late tab just after a click"),
+            (long, true, MS(900), None, MS(3100), Some(true), "that tab, and they type on after the click"),
         ] {
-            assert_eq!(by_itself(stepped, opened, typing, clicked, held), is, "{what}");
+            assert_eq!(by_itself(went, typing, a_link(clicked, stepped), opened, stepped), is, "{what}");
         }
     }
 
