@@ -746,7 +746,21 @@ impl Controller {
         Self::raw_move(&mut self.backend, x, y)
     }
 
+    /// A new enigo when the display is another one than when it began: its button goes down and up at a height that it counts
+    /// from that display, so a drop would land somewhere else than where the gate looked. Never with the button down.
+    fn renew(&mut self) -> Result<()> {
+        if let Backend::Enigo(enigo) = &self.backend
+            && let Some(now) = ax::main_size()
+            && enigo.main_display().ok() != Some(now)
+        {
+            log::info!("control: another display, a new input");
+            self.backend = Self::make_backend()?;
+        }
+        Ok(())
+    }
+
     pub fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
+        self.renew()?;
         let to = self.clamp(to.0, to.1);
         self.free_at(from.0, from.1)?;
         // A file that is dropped on a chat or a page is shared. In the Dock the gate asks for the Trash by its name.

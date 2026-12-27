@@ -315,6 +315,23 @@ fn main() -> anyhow::Result<()> {
                 shot("probe-after");
                 return Ok(());
             }
+            #[cfg(all(target_os = "macos", feature = "bench"))]
+            "--main-display-probe" => {
+                // Test aid: another main display until the file is there, at most 2 minutes, and then the real one again.
+                let until = std::path::PathBuf::from(args.next().unwrap_or_else(|| "/private/tmp/osd-display-ends".into()));
+                let wait = |s| std::thread::sleep(std::time::Duration::from_secs(s));
+                println!("before: {}", vdisplay::report());
+                let vd = vdisplay::VirtualDisplay::new(1470, 956)?;
+                wait(2);
+                vd.lead()?;
+                wait(2);
+                println!("another one is main: {}", vdisplay::report());
+                (0..120).take_while(|_| !until.exists()).for_each(|_| wait(1));
+                drop(vd);
+                wait(3);
+                println!("after: {}", vdisplay::report());
+                return Ok(());
+            }
             "--mcp" => {
                 // An MCP server on stdin/stdout that drives the running app.
                 return bridge::serve_stdio();

@@ -37,6 +37,9 @@ pub struct Window {
     /// Whether it is a private browser window, when Docklane knows.
     #[serde(default)]
     private: Option<bool>,
+    /// The owner hides what is in it.
+    #[serde(default)]
+    blurred: bool,
 }
 
 pub struct Link {
@@ -84,7 +87,8 @@ impl Link {
     /// another desktop: then Docklane's own look counts, from when the window was on the screen.
     fn public(&self, w: &Window) -> bool {
         let seen = || (self.title)(w).map_or(w.private == Some(false), |t| !private(&t));
-        w.private != Some(true) && !private(&w.title) && (!apps::is_browser(&w.app) || seen())
+        // Docklane leaves the title of a window empty that it does not tell of.
+        !w.blurred && !w.title.trim().is_empty() && w.private != Some(true) && !private(&w.title) && (!apps::is_browser(&w.app) || seen())
     }
 
     /// Adds the open windows that can matter for `task` to the turn, one short line each, and gives them back.
@@ -171,6 +175,9 @@ fn words(task: &str) -> Vec<String> {
 /// no word of it. Not for “put BOX-484 in the open TextEdit document”: the name has a digit or a capital, and stands right
 /// behind the kind of document.
 pub fn not_open(task: &str, app: &str, title: &str) -> Option<&'static str> {
+    if title.trim().is_empty() {
+        return None;
+    }
     let task = task.split(place::READY).next().unwrap_or_default();
     let said: Vec<&str> = task.split_whitespace().collect();
     let app = ax::target_words(app);
@@ -369,6 +376,16 @@ mod tests {
         };
         let (other, _) = with(vec![says(22, false), says(23, false), says(21, true), says(25, true)]);
         assert_eq!(told(&other, "read BOX-484 lid in Google Chrome").1.iter().map(|w| w.id).collect::<Vec<_>>(), [23]);
+        // A blurred one, and one with no title: not told of, not brought to the front, and not called another document.
+        let mut blurred = window(26, "TextEdit", "BOX-484 list");
+        blurred["blurred"] = json!(true);
+        let (hidden, focused) = with(vec![blurred, window(27, "Pages", "")]);
+        assert_eq!(told(&hidden, "Go to the TextEdit document BOX-484 list"), (None, vec![]));
+        for app in ["TextEdit", "Pages"] {
+            hidden.open(&[], &[], app, "open the document BOX-484", |_| Ok(())).unwrap();
+        }
+        assert!(focused.try_iter().all(|r| r["op"] == "windows"));
+        assert_eq!(not_open("open the TextEdit document BOX-484", "TextEdit", ""), None);
         let opened = std::cell::Cell::new(0);
         let usual = |_: &str| {
             opened.set(opened.get() + 1);

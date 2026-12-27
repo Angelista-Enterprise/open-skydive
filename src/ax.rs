@@ -1462,6 +1462,9 @@ mod mac {
         }
         let win = attr(e, "AXWindow").or_else(|| attr(e, "AXTopLevelUIElement")).and_then(|w| window_id(w.0));
         let Some(win) = win else { return now };
+        if !now && !was.iter().any(|(w, _, n)| *w == win && n == name) {
+            return false;
+        }
         // Another page in the window is another box.
         let page = page_of(e).and_then(|p| page_url(&p)).map(|u| u.split(['?', '#']).next().unwrap_or_default().to_string());
         let there = was.iter().any(|(w, p, n)| *w == win && *p == page && n == name);
