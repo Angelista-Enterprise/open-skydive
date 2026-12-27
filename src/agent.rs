@@ -170,7 +170,7 @@ fn no_owner(waited: Option<f32>) -> String {
         Some(s) => format!("it waits for the owner's OK (it sends, posts, pays or deletes) and no OK came within {s:.0} s"),
         None => "it sends, posts, pays or deletes, and this Mac runs without its owner (unattended = deny)".into(),
     };
-    format!("not run: {why}. Do not try it again: finish with done and a note that it waits for the owner's OK, or reach the goal another way.")
+    format!("not run: {why}. Do not try it again: finish with done, with finished false and a note that it waits for the owner's OK, or reach the goal another way.")
 }
 
 pub struct Agent {
@@ -326,6 +326,8 @@ struct Kept {
     guesses: u32,
     /// How many answers in a row of a tool that reads had nothing in them ([`NONE_TOLD`], [`NONE_ENDS`]).
     none: u32,
+    /// The owner said no to a step, or no yes came: the task does not end as done, whatever the model says.
+    undone: bool,
     /// What went out in this task after a yes, and what the model was told of that.
     gone_out: Vec<String>,
     gone_told: Vec<String>,
@@ -578,8 +580,8 @@ pub(crate) fn report_instant(shared: &Shared, cmd: &crate::instant::Cmd, done: R
     match done {
         Ok(()) => {
             shared.push_feed(FeedKind::Action, cmd.describe());
-            *shared.outcome.lock() = Some("done");
             if from_app {
+                *shared.outcome.lock() = Some("done");
                 shared.push_feed(FeedKind::Assistant, format!("Done, no model needed: {}", cmd.describe()));
             }
         }
@@ -1315,6 +1317,8 @@ impl Agent {
                 self.been.clear();
                 self.kept.refused.clear();
                 self.kept.no_again = false;
+                (self.kept.none, self.kept.undone) = (0, false);
+                *self.shared.outcome.lock() = None;
                 // A page can make the model cry wolf twice: that is over with the task.
                 self.unfounded = 0;
                 if !cfg.privacy.private_mode && !guiding(cfg) {
@@ -1579,6 +1583,10 @@ impl Agent {
                 }
                 self.nudge = Some("You called no tool again, so the task ends now. Call done: finished is true only when all of the task is done, or its question is answered.".into());
                 continue;
+            }
+            if self.closing && !talked {
+                // It goes on all the same: what it said is not its last word.
+                self.replied = false;
             }
             (self.prodded, self.closing) = (talked, false);
 
@@ -2797,6 +2805,7 @@ impl Agent {
     fn note_cancelled(&mut self, reason: &str) {
         self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
         self.log("review", &format!("cancelled: {reason}"));
+        self.kept.undone = true;
         // Our window came to the front for the no, and stayed there after the task. Not when the owner wrote to us instead.
         if self.pending.is_empty() {
             let _ = self.focus_for_keys();
@@ -3050,6 +3059,10 @@ impl Agent {
         }
         if planned.action.is_input() {
             self.last_input_at = Some(Instant::now());
+            // It found what it needs, or goes on without it.
+            if result.is_ok() {
+                self.kept.none = 0;
+            }
         }
         match result {
             Ok((text, after)) => {
@@ -3709,8 +3722,7 @@ impl Agent {
             Action::Done { summary, finished } => {
                 // In a live call the model says its own summary out loud.
                 let live = self.shared.live.load(Ordering::SeqCst);
-                // After a no a part of it is not done, whatever the model says.
-                let finished = *finished && self.kept.refused.is_empty();
+                let finished = *finished && !self.kept.undone;
                 if !summary.trim().is_empty() && (!self.replied || !finished) && !live {
                     self.reply(summary);
                 }
@@ -4018,6 +4030,7 @@ impl Agent {
         if deny {
             self.log("review", &format!("not run, unattended = deny: {reason}"));
             self.shared.push_feed(FeedKind::System, format!("Not run (no owner here): {reason}"));
+            self.kept.undone = true;
             return ReviewOutcome::NoOwner(no_owner(None));
         }
         // Another app answers by the words alone (`review` on the bridge), so no two questions have the same: they say
@@ -4080,6 +4093,7 @@ impl Agent {
             if review.started.elapsed().as_secs_f32() >= limit.max(secs) {
                 self.log("review", &format!("not run, no OK within {limit:.0} s: {reason}"));
                 self.shared.push_feed(FeedKind::System, format!("Not run (no OK came): {reason}"));
+                self.kept.undone = true;
                 return ReviewOutcome::NoOwner(no_owner(Some(limit)));
             }
             match self.rx.recv_timeout(Duration::from_millis(30)) {
@@ -4617,7 +4631,7 @@ mod no_owner_tests {
             let m = no_owner(w);
             assert!(crate::answer::refused(&m) && m.contains(says), "{m}");
             assert!(!crate::sentinel::owner_held(&m), "the model's call, counted by the loop guard: {m}");
-            assert!(m.contains("finish with done") && m.contains("another way"), "{m}");
+            assert!(m.contains("finished false") && m.contains("another way"), "{m}");
         }
     }
 }

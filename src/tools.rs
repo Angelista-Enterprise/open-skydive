@@ -564,7 +564,8 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
         "reflex" | "react" | "auto_click" | "watch_and_click" => Action::Reflex(parse_reflex(&a)?),
         "done" | "finish" | "complete" | "task_complete" => Action::Done {
             summary: string(&a, "summary").or_else(|| string(&a, "text")).unwrap_or_default(),
-            finished: !a.get("finished").is_some_and(|v| v.as_bool() == Some(false) || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("false"))),
+            // A model that leaves it out says nothing of it; any other word than true is no yes.
+            finished: a.get("finished").is_none_or(|v| v.as_bool() == Some(true) || v.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))),
         },
         other => return Err(anyhow!("unknown tool '{other}'")),
     };
