@@ -2605,6 +2605,8 @@ impl Agent {
         }
         let which = which.map(|w| format!(" at “{}”", guard::shown(&w))).unwrap_or_default();
         let key = format!("{:?} {} {}{which}", ask.to.window, ask.to.app, if ask.to.name.is_empty() { &ask.what } else { &ask.to.name });
+        // The heading of a whole list is not its row. The card of a message shows the text in full, and needs no row.
+        let which = if ask.to.no_row && ask.sends.is_none() { format!("{} (its row cannot be read)", which.replacen(" at “", " under “", 1)) } else { which };
         // “Click “Send” in Slack: “BOX-484 is ready””, for the card: what, where, which one, and the text.
         let line = ask.to.held.as_deref().unwrap_or(&ask.to.wrote);
         let line = if ask.to.terminal() { line.trim_end().lines().last().unwrap_or_default() } else { line }.trim();
