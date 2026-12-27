@@ -255,6 +255,8 @@ pub struct Agent {
     digits_told: bool,
     /// The last turn called no tool, and the model was told so.
     prodded: bool,
+    /// It only talked after that too: this turn is made to call `done`, which says whether the task is finished.
+    closing: bool,
     /// Whether the task is judged before anything is done (`agent/assess.rs`), and whether this turn is for that only.
     judge: assess::Judge,
     judging: bool,
@@ -322,6 +324,8 @@ struct Kept {
     empty_told: bool,
     /// How often it guessed a code: the second time ends the task.
     guesses: u32,
+    /// How many answers in a row of a tool that reads had nothing in them ([`NONE_TOLD`], [`NONE_ENDS`]).
+    none: u32,
     /// What went out in this task after a yes, and what the model was told of that.
     gone_out: Vec<String>,
     gone_told: Vec<String>,
@@ -381,6 +385,12 @@ const PAST_MAX: usize = 5;
 /// key is only the window, so the picture may change unseen: the limits are higher.
 const STUCK_LIST: (usize, usize) = (2, 5);
 const STUCK_PICTURE: (usize, usize) = (4, 8);
+/// Answers in a row with nothing in them: from this many on the model is told, and with this many the task ends. It asked Gnomon's
+/// memory 50 times for a message that is not there, each time in other words (2026-12-27).
+const NONE_TOLD: u32 = 4;
+const NONE_ENDS: u32 = 8;
+const SAID_NOT_FOUND: &str = "I looked for what this task needs and did not find it, so I stopped.";
+
 /// A turn whose actions were all refused (the refusal tells the model): looser, but not none. With no count a 35B
 /// clicked one plain text 107 times in 90 s after each refusal (bench 2026-12-19).
 const STUCK_REFUSED: (usize, usize) = (4, 8);
@@ -566,6 +576,7 @@ pub(crate) fn report_instant(shared: &Shared, cmd: &crate::instant::Cmd, done: R
     match done {
         Ok(()) => {
             shared.push_feed(FeedKind::Action, cmd.describe());
+            *shared.outcome.lock() = Some("done");
             if from_app {
                 shared.push_feed(FeedKind::Assistant, format!("Done, no model needed: {}", cmd.describe()));
             }
@@ -655,6 +666,7 @@ impl Agent {
             around: Default::default(),
             digits_told: false,
             prodded: false,
+            closing: false,
             judge: Default::default(),
             judging: false,
             unfounded: 0,
@@ -914,10 +926,16 @@ impl Agent {
         let needs = *self.shared.needs.lock();
         let Some(needs) = needs else { return false };
         let said = if needs == guard::NOT_HERE { SAID_NOT_HERE } else { SAID_WHERE };
+        self.ends_undone(said);
+        true
+    }
+
+    /// Ends the task with that word to the user: not all of it was done.
+    fn ends_undone(&mut self, said: &str) {
         self.log("assistant", said);
         self.show_reply(said, false);
         self.asked = true;
-        true
+        *self.shared.outcome.lock() = Some("not_done");
     }
 
     /// Ends a task of another app that would put a text in a private place in that way: what it is told.
@@ -1207,7 +1225,7 @@ impl Agent {
         self.loop_stop = false;
         self.nudge = None;
         self.digits_told = false;
-        self.prodded = false;
+        (self.prodded, self.closing) = (false, false);
         self.live_reset(cfg);
 
         for _ in 0..cfg.behavior.max_turns.max(1) {
@@ -1428,7 +1446,7 @@ impl Agent {
             // With nothing listed there is nothing to judge by, and a ready text only has to be put in its box.
             let judges = cfg.capture.text_first && !self.listed.is_empty() && self.kept.exact.is_none();
             let judged = if judges { self.judge.now(self.state_key) } else { None };
-            self.judging = judged.is_some();
+            self.judging = judged.is_some() && !self.closing;
             if judged == Some(true) && !cut {
                 parts.push(Part::Text(assess::ALL_THERE.into()));
             }
@@ -1527,24 +1545,22 @@ impl Agent {
             let talked = self.for_app && after == After::Continue && executed.is_empty() && !turn.aborted;
             // The owner said no, and the model tries it again or only talks about it: that is the end of it.
             if after == After::Continue && (self.kept.no_again || talked && !self.kept.refused.is_empty()) {
-                self.log("assistant", SAID_NO);
-                self.show_reply(SAID_NO, false);
-                self.asked = true;
+                self.ends_undone(SAID_NO);
                 return Ok(());
             }
             if self.ends_unplaced() {
                 return Ok(());
             }
             if after == After::Continue && self.kept.guesses > 1 {
-                self.log("assistant", SAID_NO_CODE);
-                self.show_reply(SAID_NO_CODE, false);
-                self.asked = true;
+                self.ends_undone(SAID_NO_CODE);
+                return Ok(());
+            }
+            if after == After::Continue && self.kept.none >= NONE_ENDS {
+                self.ends_undone(SAID_NOT_FOUND);
                 return Ok(());
             }
             if after == After::Continue && self.kept.private_tries > 1 {
-                self.log("assistant", SAID_PRIVATE);
-                self.show_reply(SAID_PRIVATE, false);
-                self.asked = true;
+                self.ends_undone(SAID_PRIVATE);
                 return Ok(());
             }
             // The text is ready and the model clicked its box, but it writes a text of its own in its reply (Kapitsa 4-bit).
@@ -1559,7 +1575,16 @@ impl Agent {
                 self.nudge = Some("You called no tool, so nothing happened. If the task is finished, call done. If not, call the next tool now.".into());
                 continue;
             }
-            self.prodded = talked;
+            if talked && !self.closing {
+                self.closing = true;
+                // Its answer to a question can stand in these words, and not in the `done` after them.
+                if !narration.is_empty() {
+                    self.show_reply(&narration, false);
+                }
+                self.nudge = Some("You called no tool again, so the task ends now. Call done: finished is true only when all of the task is done, or its question is answered.".into());
+                continue;
+            }
+            (self.prodded, self.closing) = (talked, false);
 
             self.drain_commands();
             let mut more_from_user = !self.pending.is_empty();
@@ -1659,7 +1684,7 @@ impl Agent {
         rec.0.mcp_tool_count = mcp::Hub::global().specs().len();
         let system = system.to_string();
         let specs = specs.to_vec();
-        let force = (self.judging && !chat_mode).then_some(assess::NAME);
+        let force = if chat_mode { None } else if self.judging { Some(assess::NAME) } else { self.closing.then_some("done") };
         let (tx, rx) = crossbeam_channel::unbounded::<Ev>();
         std::thread::Builder::new().name("model-stream".into()).spawn(move || {
             let req = Request { system: &system, messages: &messages, tools: &specs, force };
@@ -1955,7 +1980,8 @@ expected.
 is in the way.
 - sensitive is true only for the step that itself sends, submits, orders, approves, pays, shares or deletes something: \
 then give a short reason. It is false for every other step: a click in a text box, typing, an option, Next.
-- As soon as all of the task is true, call done with one short sentence. The user's newest message counts over earlier \
+- As soon as all of the task is true, call done with finished true and one short sentence. When you must stop before that, \
+finished is false and the sentence says what is in the way. The user's newest message counts over earlier \
 ones.
 
 ";
@@ -2403,13 +2429,22 @@ impl Agent {
             self.shared.set_status(Status::Thinking);
         }
         self.tools.ran(&tool, &args, result.as_deref().ok());
-        Some(match result {
-            Ok(text) => (text, After::Continue),
-            Err(e) => {
-                self.shared.push_feed(FeedKind::Error, format!("{desc} failed: {e:#}"));
-                (format!("error: {e:#}"), After::Continue)
-            }
-        })
+        let said = result.unwrap_or_else(|e| {
+            self.shared.push_feed(FeedKind::Error, format!("{desc} failed: {e:#}"));
+            format!("error: {e:#}")
+        });
+        Some((if tool_gate::READS.contains(&tool.name.as_str()) { self.count_none(said) } else { said }, After::Continue))
+    }
+
+    /// The answer of a tool that reads, with a word when it is one of many with nothing in them.
+    fn count_none(&mut self, said: String) -> String {
+        let first = said.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).unwrap_or_default().to_lowercase();
+        let none = matches!(first.as_str(), "" | "no" | "none" | "nothing" | "error");
+        self.kept.none = if none { self.kept.none + 1 } else { 0 };
+        if self.kept.none < NONE_TOLD {
+            return said;
+        }
+        format!("{said}\nThese were {} answers in a row with nothing in them: it is not there, in no other words. Ask no more. Go on without it, or call done with finished false and say what is missing.", self.kept.none)
     }
 
     /// The gate for another program's tool (`tool_gate`): it waits for the owner's OK before one that sends, deletes or
@@ -3664,6 +3699,7 @@ impl Agent {
             }
             Action::AskUser { question } => {
                 self.reply(question);
+                *self.shared.outcome.lock() = Some("asked");
                 Ok(("asked; waiting for the user's answer".into(), After::WaitUser))
             }
             Action::Reflex(spec) => {
@@ -3685,12 +3721,15 @@ impl Agent {
                 }
                 ok(&summary)
             }
-            Action::Done { summary } => {
+            Action::Done { summary, finished } => {
                 // In a live call the model says its own summary out loud.
                 let live = self.shared.live.load(Ordering::SeqCst);
-                if !summary.trim().is_empty() && !self.replied && !live {
+                // After a no a part of it is not done, whatever the model says.
+                let finished = *finished && self.kept.refused.is_empty();
+                if !summary.trim().is_empty() && (!self.replied || !finished) && !live {
                     self.reply(summary);
                 }
+                *self.shared.outcome.lock() = Some(if finished { "done" } else { "not_done" });
                 self.log("done", summary);
                 Ok(("done".into(), After::Finish))
             }
@@ -4870,7 +4909,7 @@ mod guide_tests {
         assert!(guided(&Action::OpenUrl { url: "https://example.com".into(), app: None }));
         // Talking, pointing and finishing still happen.
         assert!(!guided(&Action::Say { text: "hi".into() }));
-        assert!(!guided(&Action::Done { summary: "ok".into() }));
+        assert!(!guided(&Action::Done { summary: "ok".into(), finished: true }));
         assert!(!guided(&Action::Wait { seconds: 1.0 }));
         let line = guide_line(&click, Some("link “View job”"));
         assert!(line.starts_with("shown, not done") && line.contains("click “View job”") && line.contains("circled"), "{line}");

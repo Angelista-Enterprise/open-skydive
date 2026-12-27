@@ -141,6 +141,7 @@ impl Agent {
         if after != After::Continue {
             let why = call.args["reason"].as_str().map(str::trim).filter(|w| !w.is_empty()).unwrap_or("This can not be done as you asked it.");
             self.reply(why);
+            *self.shared.outcome.lock() = Some(if after == After::WaitUser { "asked" } else { "not_done" });
         }
         (said.into(), after)
     }

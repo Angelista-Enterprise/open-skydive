@@ -49,7 +49,7 @@ pub enum Action {
     ClearOverlay,
     SetOverlayStyle { background: Option<String>, text: Option<String>, accent: Option<String> },
     Say { text: String },
-    Done { summary: String },
+    Done { summary: String, finished: bool },
     AskUser { question: String },
     /// Save what the user asked to be remembered, for every later session.
     Remember { note: String },
@@ -300,8 +300,11 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "done",
-            description: "The task is complete; one-sentence summary.",
-            parameters: json!({"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}),
+            description: "End the task; one-sentence summary.",
+            parameters: json!({"type": "object", "properties": {
+                "finished": {"type": "boolean", "description": "All of the task is done, or its question answered"},
+                "summary": {"type": "string"}
+            }, "required": ["finished", "summary"]}),
         },
     ]
 }
@@ -561,6 +564,7 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
         "reflex" | "react" | "auto_click" | "watch_and_click" => Action::Reflex(parse_reflex(&a)?),
         "done" | "finish" | "complete" | "task_complete" => Action::Done {
             summary: string(&a, "summary").or_else(|| string(&a, "text")).unwrap_or_default(),
+            finished: !a.get("finished").is_some_and(|v| v.as_bool() == Some(false) || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("false"))),
         },
         other => return Err(anyhow!("unknown tool '{other}'")),
     };
@@ -608,7 +612,7 @@ mod tests {
         }
         let total: usize = all.iter().map(size).sum();
         eprintln!("built-in specs: {total} chars");
-        assert!(total < 6800, "built-in tool specs grew to {total} chars");
+        assert!(total < 6900, "built-in tool specs grew to {total} chars");
     }
 
     #[test]
