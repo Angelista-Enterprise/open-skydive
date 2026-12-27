@@ -303,7 +303,8 @@ impl Front {
         // They typed in their own app until now, also after their last click, and did not go through the search: they type on.
         let keys = io::idle().keys;
         let typing = keys < (WENT + came.elapsed()).min(clicked.0) && ago(self.held).min(ago(self.searched)) > Duration::from_secs(10);
-        match by_itself(stepped, opened, typing, clicked, ago(self.held)) {
+        // From the search they go there themselves, as with Command+Tab.
+        match by_itself(stepped, opened, typing, clicked, ago(self.held).min(ago(self.searched))) {
             None if came.elapsed() < SHOWS => return false,
             Some(true) => {}
             _ => {

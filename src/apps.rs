@@ -207,7 +207,9 @@ pub fn give_back(pid: i32) -> bool {
         }
         real_front_pid() == Some(pid)
     };
-    for _ in 0..6 {
+    // Not this app itself: Accessibility then moves our window on this very thread, and macOS ends the app (mini, 2026-12-27).
+    let tries = if pid == std::process::id() as i32 { 0 } else { 6 };
+    for _ in 0..tries {
         crate::ax::to_front(pid);
         if there(50) {
             return true;
