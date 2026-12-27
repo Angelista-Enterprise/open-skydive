@@ -1775,7 +1775,7 @@ fn a_button_with_the_name_of_another_one_is_known_by_its_row() {
         assert!(said == LIST_MOVED && asked.is_empty() && hands(&a).is_empty(), "{said} {asked:?}");
     }
     // Nothing says which one it is: the question says so, and a total above both stays in it.
-    for (name, over, want) in [("Approve", "Expenses", " under “Expenses” (its row cannot be read)"), ("Place order", "Total: 81 euro", " under “Total: 81 euro” (its row cannot be read)")] {
+    for (name, over, want) in [("Approve", "Expenses", " at “Expenses” (its row cannot be read)"), ("Place order", "Total: 81 euro", " at “Total: 81 euro” (its row cannot be read)")] {
         let two = Screen { under: Some(at("AXButton", name, 480.0, 480.0)), others: vec![at("AXStaticText", over, 480.0, 380.0), at("AXButton", name, 480.0, 580.0)], ..page(SHOP, "", "") };
         let (mut a, tx) = agent(two);
         a.listed = a.read_list().0;
