@@ -230,8 +230,19 @@ pub fn secret_name(name: &str, held: &str, secure: bool, asked: impl FnOnce() ->
 /// `label` with none of `secrets` in it: Chrome names a row of a table by all that stands in it, the text of a code box too.
 pub fn without(label: &str, secrets: &[String]) -> String {
     let mut label = label.to_string();
-    for s in secrets.iter().filter(|s| s.chars().count() >= 4) {
-        label = label.replace(s.as_str(), "\u{2026}");
+    for s in secrets.iter().filter(|s| s.chars().count() >= 3) {
+        // Whole words only: a password “test” is not in “latest”.
+        let joined = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        let mut from = 0;
+        while let Some(at) = label[from..].find(s.as_str()).map(|i| from + i) {
+            let end = at + s.len();
+            if joined(label[..at].chars().next_back()) || joined(label[end..].chars().next()) {
+                from = end;
+            } else {
+                label.replace_range(at..end, "\u{2026}");
+                from = at + '\u{2026}'.len_utf8();
+            }
+        }
     }
     // One box for each digit: “7 3 9 1”, “7391”. Which box gave which one is not known here.
     let one = |w: &str| secrets.iter().any(|s| s.chars().count() == 1 && s == w);
@@ -789,7 +800,7 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near, over_front, put, raise, real_pid_at, select_all, window_for,
+    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near, main_size, over_front, put, raise, real_pid_at, select_all, window_for,
     named_on_screen, on_top, press, reached, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list, window_title,
 };
 #[cfg(not(target_os = "macos"))]
@@ -974,6 +985,10 @@ pub fn labelled_near(_: (f64, f64), _: f64, _: &str) -> Vec<Element> {
 }
 #[cfg(not(target_os = "macos"))]
 pub fn focused() -> Option<(Element, Option<String>, bool)> {
+    None
+}
+#[cfg(not(target_os = "macos"))]
+pub fn main_size() -> Option<(i32, i32)> {
     None
 }
 #[cfg(not(target_os = "macos"))]
@@ -1204,6 +1219,7 @@ mod mac {
         fn _AXUIElementGetWindow(e: CFTypeRef, id: *mut u32) -> i32;
         fn CGMainDisplayID() -> u32;
         fn CGDisplayPixelsHigh(display: u32) -> usize;
+        fn CGDisplayPixelsWide(display: u32) -> usize;
         fn CGWindowListCopyWindowInfo(option: u32, window: u32) -> CFTypeRef;
     }
 
@@ -1417,19 +1433,21 @@ mod mac {
 
     /// Whether that box of its window is a password field `now`, or was one: “Show password” makes it an ordinary box.
     fn was_secure(e: CFTypeRef, name: &str, now: bool) -> bool {
-        static WAS: std::sync::Mutex<Vec<(u32, String)>> = std::sync::Mutex::new(Vec::new());
+        static WAS: std::sync::Mutex<Vec<(u32, Option<String>, String)>> = std::sync::Mutex::new(Vec::new());
         let mut was = WAS.lock().unwrap_or_else(|e| e.into_inner());
         if !now && was.is_empty() {
             return false;
         }
         let win = attr(e, "AXWindow").or_else(|| attr(e, "AXTopLevelUIElement")).and_then(|w| window_id(w.0));
         let Some(win) = win else { return now };
-        let there = was.iter().any(|(w, n)| *w == win && n == name);
+        // Another page in the window is another box.
+        let page = page_of(e).and_then(|p| page_url(&p)).map(|u| u.split(['?', '#']).next().unwrap_or_default().to_string());
+        let there = was.iter().any(|(w, p, n)| *w == win && *p == page && n == name);
         if now && !there {
             if was.len() >= 100 {
                 was.remove(0);
             }
-            was.push((win, name.into()));
+            was.push((win, page, name.into()));
         }
         now || there
     }
@@ -2156,6 +2174,13 @@ mod mac {
             Some(task) => task.map(|t| t.0),
             None => pid_there(x, y),
         }
+    }
+
+    /// The size in points of the display that is the main one now.
+    pub fn main_size() -> Option<(i32, i32)> {
+        // SAFETY: plain calls without pointers.
+        let (w, h) = unsafe { (CGDisplayPixelsWide(CGMainDisplayID()), CGDisplayPixelsHigh(CGMainDisplayID())) };
+        (w > 0 && h > 0).then_some((w as i32, h as i32))
     }
 
     fn pid_there(x: f64, y: f64) -> Option<i32> {
@@ -2988,6 +3013,7 @@ mod tests {
         }
         assert_eq!(without("Box 7 of 9", &digits), "Box 7 of 9");
         assert_eq!(without("Week 14", &held(&["14"])), "Week 14", "too short to know");
+        assert_eq!(without("The latest test, test 614", &held(&["test", "614"])), "The latest \u{2026}, \u{2026} \u{2026}");
     }
 
     #[test]

@@ -154,6 +154,11 @@ impl std::fmt::Display for Ask {
 }
 impl std::error::Error for Ask {}
 
+/// The size of the main display `now`, and without one the `last` that was good.
+fn sized(now: Option<(i32, i32)>, last: Option<(i32, i32)>) -> (i32, i32) {
+    now.filter(|(w, h)| *w > 0 && *h > 0).or(last).unwrap_or((1440, 900))
+}
+
 struct BusyGuard<'a>(&'a Shared);
 impl<'a> BusyGuard<'a> {
     fn new(s: &'a Shared) -> Self {
@@ -228,7 +233,9 @@ impl Controller {
             return size;
         }
         let size = match &self.backend {
-            Backend::Enigo(enigo) => enigo.main_display().unwrap_or((1440, 900)),
+            // enigo keeps the display that was there when it began. After a cable or a screen that slept that one is 0 by 0,
+            // and no control was on the screen any more, for as long as the app ran (mini, 2026-12-27).
+            Backend::Enigo(enigo) => sized(ax::main_size().or_else(|| enigo.main_display().ok()), self.screen.get().map(|(size, _)| size)),
             #[cfg(target_os = "linux")]
             Backend::Uinput(u) => u
                 .lock()
@@ -243,7 +250,12 @@ impl Controller {
 
     pub fn cursor(&self) -> (i32, i32) {
         match &self.backend {
-            Backend::Enigo(enigo) => enigo.location().unwrap_or((0, 0)),
+            // It counts from the bottom of that display.
+            Backend::Enigo(enigo) => {
+                let (x, y) = enigo.location().unwrap_or((0, 0));
+                let off = ax::main_size().zip(enigo.main_display().ok()).map_or(0, |(now, then)| now.1 - then.1);
+                (x, y + off)
+            }
             #[cfg(target_os = "linux")]
             Backend::Uinput(u) => u.lock().unwrap_or_else(|e| e.into_inner()).cursor(),
             #[cfg(test)]
@@ -1157,6 +1169,14 @@ pub fn button_from(name: &str) -> Button {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_display_that_is_gone_has_the_size_it_had() {
+        assert_eq!(sized(Some((1920, 1080)), Some((1440, 900))), (1920, 1080));
+        for none in [None, Some((0, 0)), Some((1920, 0))] {
+            assert_eq!((sized(none, Some((1920, 1080))), sized(none, None)), ((1920, 1080), (1440, 900)));
+        }
+    }
 
     #[test]
     fn parses_common_combos() {
