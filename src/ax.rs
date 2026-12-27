@@ -711,7 +711,7 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 #[cfg(target_os = "macos")]
 pub use mac::{
     app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near, over_front, windows_of, put, raise, real_pid_at, to_front, in_front, select_all, window_for,
-    named_on_screen, on_top, press, reached, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list, window_title,
+    named_on_screen, on_top, press, reached, reaches, screen_key, search_shown, set_when, trusted, uncover, web_area, window_in_front, window_list, window_title,
 };
 #[cfg(not(target_os = "macos"))]
 pub fn window_list() -> (Vec<Element>, bool) {
@@ -947,6 +947,10 @@ pub fn in_front(_: u32) -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn windows_of(_: i32) -> Vec<u32> {
     Vec::new()
+}
+#[cfg(not(target_os = "macos"))]
+pub fn search_shown() -> bool {
+    false
 }
 #[cfg(not(target_os = "macos"))]
 pub fn over_front(_: i32) -> (Vec<u32>, Option<u32>) {
@@ -2378,6 +2382,20 @@ mod mac {
             return [s.over, s.under_it].concat();
         }
         shown().into_iter().filter(|w| w.0 == pid).map(|w| w.2).collect()
+    }
+
+    /// Whether the search panel of macOS is on the screen.
+    pub fn search_shown() -> bool {
+        #[cfg(test)]
+        if super::made_up::screen().is_some() {
+            return false;
+        }
+        /// kCGStatusWindowLevel: its sign in the menu bar is always there.
+        const MENU_BAR: i64 = 25;
+        let panel = |&(pid, layer, _): &(i32, i64, u32)| {
+            layer > 0 && layer != MENU_BAR && crate::apps::bundle_of(pid).is_some_and(|b| crate::guard::is_search(&b))
+        };
+        shown().iter().any(panel)
     }
 
     /// The windows on the screen from front to back: of which process, on which layer, and its number.

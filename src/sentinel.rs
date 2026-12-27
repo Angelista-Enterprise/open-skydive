@@ -228,8 +228,10 @@ fn in_its_app(since: Duration, idle: Idle, front: impl FnOnce() -> bool, under: 
 
 /// How long after a step what comes to the front is taken for its doing, whatever it is.
 const COMES_UP: Duration = Duration::from_secs(3);
-/// How long after the last step of a task its app is watched on. A page can open something by a clock of its own.
-const COMES_LATE: Duration = Duration::from_secs(15);
+/// How long after the last step of a task that ended its app is watched on. A page can open something by a clock of its own.
+const COMES_LATE: Duration = Duration::from_secs(60);
+/// How long after its app has the front an alert can still come on the screen: 50 to 170 ms on the mini (2026-12-27).
+const SHOWS: Duration = Duration::from_millis(600);
 /// A click or a key of the owner this short before says that they went there themselves.
 const WENT: Duration = Duration::from_millis(1000);
 
@@ -240,8 +242,12 @@ pub struct Front {
     /// The app of the task, for some seconds after its end too.
     pid: Option<i32>,
     theirs: Option<i32>,
+    /// When the app of the task came to the front, while it is not known who did it.
+    came: Option<Instant>,
     /// Command or Control was down last: with these the owner changes apps.
     held: Option<Instant>,
+    /// The search of macOS was on the screen last: from there the owner opens an app too.
+    searched: Option<Instant>,
     /// The owner's last click, and whether it was in the app that they have in front.
     clicked: Option<(Instant, bool)>,
     looked: Option<Instant>,
@@ -250,8 +256,9 @@ pub struct Front {
 }
 
 impl Front {
-    /// `held`: whether one of these is down now. True: the task's app came up by itself, and it is not there any more.
-    pub fn step(&mut self, shared: &Shared, held: bool) -> bool {
+    /// True: the task's app came up by itself, and it is not there any more.
+    pub fn step(&mut self, shared: &Shared) -> bool {
+        let held = io::held();
         let ago = |t: Option<Instant>| t.map_or(Duration::MAX, |t| t.elapsed());
         let stepped = ago(*shared.stepped.lock());
         match ax::background() {
@@ -275,24 +282,38 @@ impl Front {
             *shared.owner_went.lock() = Some(Instant::now());
         }
         if front != Some(pid) {
-            self.theirs = front;
+            (self.theirs, self.came) = (front, None);
             if self.windows.back().is_none_or(|(t, _)| t.elapsed() > Duration::from_millis(100)) {
                 self.windows.push_back((Instant::now(), ax::windows_of(pid)));
                 if self.windows.len() > 4 {
                     self.windows.pop_front();
                 }
+                if ax::search_shown() {
+                    self.searched = Some(Instant::now());
+                }
             }
             return false;
         }
         // Once: when the owner stays in it, it is theirs.
-        let Some(theirs) = self.theirs.take() else { return false };
+        let Some(theirs) = self.theirs else { return false };
+        let came = *self.came.get_or_insert_with(Instant::now);
         // An alert or a new window: not in the oldest look, for it can be there a moment before its app has the front.
         let opened = self.windows.front().is_some_and(|(_, was)| ax::windows_of(pid).iter().any(|w| !was.contains(w)));
-        self.windows.clear();
         let clicked = self.clicked.map_or((Duration::MAX, true), |(t, own)| (t.elapsed(), own));
-        if !by_itself(stepped, opened, clicked, ago(self.held)) {
-            return false;
+        // They typed in their own app until now, also after their last click, and did not go through the search: they type on.
+        let keys = io::idle().keys;
+        let typing = keys < (WENT + came.elapsed()).min(clicked.0) && ago(self.held).min(ago(self.searched)) > Duration::from_secs(10);
+        match by_itself(stepped, opened, typing, clicked, ago(self.held)) {
+            None if came.elapsed() < SHOWS => return false,
+            Some(true) => {}
+            _ => {
+                self.theirs = None;
+                self.windows.clear();
+                return false;
+            }
         }
+        self.theirs = None;
+        self.windows.clear();
         let back = crate::apps::give_back(theirs);
         log::info!("the app of the task in the background came to the front; given back: {back}");
         shared.came_up.store(true, Ordering::SeqCst);
@@ -301,13 +322,17 @@ impl Front {
 }
 
 /// Whether the app of the task came to the front by the task's doing, and not by the owner: a click in the Dock or on its
-/// window, or a key with Command or Control. Letters are no sign: they type on in their own app, and so is a click there, when
-/// a window opened with it. Late after a step only an opened window says that the page did it: the owner can come by a way that
-/// gives no sign (a swipe, the search of macOS).
+/// window, or a key with Command or Control. None: nothing says it yet. Late after a step an opened window says that the page did
+/// it, or that they were `typing` in their own app: the owner can also come by a way that gives no sign (a swipe). A click in
+/// their own app can be a link that opens there, unless they typed after it.
 /// `clicked`: how long ago, and whether in the app they had in front.
-fn by_itself(stepped: Duration, opened: bool, clicked: (Duration, bool), held: Duration) -> bool {
-    let click = clicked.0 < WENT && !(clicked.1 && opened);
-    held > WENT && !click && (stepped < COMES_UP || stepped < COMES_LATE && opened)
+fn by_itself(stepped: Duration, opened: bool, typing: bool, clicked: (Duration, bool), held: Duration) -> Option<bool> {
+    if held <= WENT || clicked.0 < WENT && !clicked.1 {
+        return Some(false);
+    }
+    // A link can take some seconds to open there, in a new window too.
+    let link = clicked.1 && clicked.0 < COMES_UP;
+    (typing || !link && (opened || stepped < COMES_UP)).then_some(true)
 }
 
 /// Waits until the owner makes a pause in their typing and clicking: what a press opens takes no letter then, and no click of
@@ -388,6 +413,7 @@ mod io {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
+        fn CGEventSourceFlagsState(state: i32) -> u64;
         fn CGEventCreate(source: *const c_void) -> *mut c_void;
         fn CGEventGetLocation(event: *const c_void) -> CGPoint;
     }
@@ -416,6 +442,14 @@ mod io {
         }
     }
 
+    /// Whether Command or Control is down.
+    pub fn held() -> bool {
+        /// kCGEventFlagMaskControl and kCGEventFlagMaskCommand
+        const KEYS: u64 = 0x4_0000 | 0x10_0000;
+        // SAFETY: a plain CoreGraphics query with no pointers.
+        unsafe { CGEventSourceFlagsState(HID_SYSTEM) & KEYS != 0 }
+    }
+
     /// The pointer, in screen points.
     pub fn cursor() -> Option<(f64, f64)> {
         // SAFETY: a null source is allowed; the event is checked for null and released after reading its location.
@@ -438,6 +472,10 @@ mod io {
 
     pub fn idle() -> Idle {
         Idle { keys: Duration::MAX, buttons: Duration::MAX, clicks: Duration::MAX, motion: Duration::MAX }
+    }
+
+    pub fn held() -> bool {
+        false
     }
 
     pub fn cursor() -> Option<(f64, f64)> {
@@ -483,17 +521,19 @@ mod tests {
     fn only_what_the_task_s_last_step_brought_up_is_pushed_back() {
         let (long, now) = (Duration::MAX, MS(30));
         let none = (long, true);
-        for (stepped, opened, clicked, held, is, what) in [
-            (MS(1200), false, none, long, true, "a new tab after a step"),
-            (MS(4500), true, none, long, true, "an alert that comes late"),
-            (MS(4500), false, none, long, false, "the owner came by a swipe"),
-            (long, true, none, long, false, "no step of the task"),
-            (now, true, (now, false), long, false, "a click in the Dock"),
-            (now, true, none, now, false, "Command+Tab"),
-            (now, true, (now, true), long, true, "an alert just after a click in their own text"),
-            (now, false, (now, true), long, false, "a link in their own app"),
+        for (stepped, opened, typing, clicked, held, is, what) in [
+            (MS(1200), false, false, none, long, Some(true), "a new tab after a step"),
+            (MS(17000), true, false, none, long, Some(true), "an alert that comes late"),
+            (MS(17000), false, true, none, long, Some(true), "it comes late while they type, and its window is not seen yet"),
+            (MS(4500), false, false, none, long, None, "a swipe, or an alert that is not seen yet"),
+            (now, true, true, (now, false), long, Some(false), "a click in the Dock"),
+            (now, true, true, none, now, Some(false), "Command+Tab"),
+            (MS(17000), true, true, (now, true), long, Some(true), "an alert just after a click in their own text"),
+            (MS(5000), true, false, (MS(1900), true), long, None, "a link in their own app opens a new window there"),
+            (MS(17000), false, true, (MS(300), true), long, Some(true), "a late tab while they type on after a click"),
+            (now, false, false, (now, true), long, None, "a link in their own app, or an alert that is not seen yet"),
         ] {
-            assert_eq!(by_itself(stepped, opened, clicked, held), is, "{what}");
+            assert_eq!(by_itself(stepped, opened, typing, clicked, held), is, "{what}");
         }
     }
 

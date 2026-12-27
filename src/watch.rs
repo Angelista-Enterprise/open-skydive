@@ -192,8 +192,7 @@ fn run(shared: Arc<Shared>) {
     loop {
         std::thread::sleep(POLL);
         let keys = dev.get_keys();
-        let held = [Keycode::Command, Keycode::RCommand, Keycode::LMeta, Keycode::RMeta, Keycode::LControl, Keycode::RControl].iter().any(|k| keys.contains(k));
-        if front.step(&shared, held) {
+        if front.step(&shared) {
             // What the owner typed meanwhile was for their own app: it is no reason to pause.
             looked = Instant::now();
             continue;
