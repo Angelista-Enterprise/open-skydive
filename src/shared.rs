@@ -267,9 +267,8 @@ pub struct Shared {
     pub place: Mutex<Option<Option<crate::guard::Place>>>,
     /// Why that task ended before a text went in a private app (`guard::misplaced`). Nothing of it goes out after that.
     pub needs: Mutex<Option<&'static str>>,
-    /// Whether a step of that task that sends a text went out after the owner's yes. False: they said no, or it was held back.
-    /// None: no such step came, or it is not known.
-    pub sent: Mutex<Option<bool>>,
+    /// What became of the text that a step of that task sends. None: no such step came.
+    pub sent: Mutex<Option<Sent>>,
     /// The source file that asked for the last stop: `src/bridge.rs` is another app, `src/watch.rs` Esc or the mouse.
     pub stopped_by: Mutex<&'static str>,
     /// When Gnomon last said that its card is on the screen, and the question that stands on it (`face` on the bridge).
@@ -302,6 +301,18 @@ pub struct Shared {
     /// The task came from the owner: typed or said here, or through Gnomon. For any other program's task the finger window
     /// does not open by itself: their finger can be on its way to something else.
     pub owners: AtomicBool,
+}
+
+/// What became of a text that waited for the owner's yes, for the app that gave the task. A wrong “no” makes the owner send it
+/// twice, so a later one never takes the place of an earlier one in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Sent {
+    /// The owner said no, or it was held back.
+    No,
+    /// The owner said yes to a step, and nothing says if it sent the text.
+    Maybe,
+    /// The press went out, and the box of the text is empty.
+    Yes,
 }
 
 /// Gnomon says this often enough that its card is there; after so long a silence our own window is back.
@@ -385,6 +396,14 @@ impl Shared {
     /// The waiting notes, oldest first, each with when it came (a live session tags a note by it); none wait after this.
     pub fn take_notes(&self) -> Vec<(std::time::Instant, String)> {
         self.notes.lock().drain(..).collect()
+    }
+
+    /// For a task of another app: what became of its text now.
+    pub fn went(&self, now: Sent) {
+        if self.place.lock().is_some() {
+            let mut sent = self.sent.lock();
+            *sent = (*sent).max(Some(now));
+        }
     }
 
     pub fn repaint(&self) {

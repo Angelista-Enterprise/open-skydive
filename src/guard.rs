@@ -364,7 +364,7 @@ const SEARCH_NAME_WORDS: &[&str] = &[
 
 /// Whether a text box of that name only looks something up. `page`: it is in a web page. `chat`: its kind of box, in a chat
 /// app. A message box there can have the name of its chat: “Message #search-team” sends.
-fn looks_up(name: &str, page: bool, chat: Option<&str>) -> bool {
+pub fn looks_up(name: &str, page: bool, chat: Option<&str>) -> bool {
     let words = words(name);
     let is = |list: &[&str], w: &String| list.contains(&w.as_str());
     // “Berichten zoeken” looks for messages, “Bericht aan zoekteam” is one.
@@ -2112,6 +2112,16 @@ mod tests {
         // A named box keeps its name, whatever it holds: a message box still sends.
         let msg = boxed("AXTextArea", stated("Message", Some("hi Mira"), true));
         assert_eq!(field_name(&msg, Some("hi Mira")), "Message");
+        // What it holds has a colon in it, is long, or was read a moment later.
+        for (label, held) in [
+            ("Message to Mira: BOX-484: ready", "BOX-484: ready"),
+            ("Message to Mira: BOX-484: re", "BOX-484: ready"),
+            ("Message to Mira: \u{2026}he lid \u{23ce} BOX-484: ready", "BOX-483: the lid\nBOX-484: ready"),
+            ("Message to Mira", ""),
+        ] {
+            assert_eq!(field_name(&boxed("AXTextArea", label.into()), Some(held)), "Message to Mira", "{label}");
+        }
+        assert_eq!(field_name(&boxed("AXTextField", "Step 3: To: Mira".into()), Some("Mira")), "Step 3: To");
         assert!(send_key("return", "AXTextArea", field_name(&msg, Some("hi Mira")), Some("Google Chrome")).is_some());
         // Any box in a chat app, named or not.
         assert!(send_key("return", "AXTextArea", field_name(&boxed("AXTextArea", "hi".into()), Some("hi")), Some("Messages")).is_some());

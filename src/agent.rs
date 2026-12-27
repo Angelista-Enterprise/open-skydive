@@ -12,7 +12,7 @@ use crate::control::{button_from, pressed, Ask, Controller, Interrupted};
 use crate::guard::{self, Input, Verdict};
 use crate::llm::{self, ChatModel, Flow, Message, Part, Request, StreamEvent, ToolCall, ToolSpec, Turn};
 use crate::{ax, docklane, mcp, place, skills};
-use crate::shared::{Annotation, Caption, FeedKind, Mark, Review, Ripple, Shared, Status};
+use crate::shared::{Annotation, Caption, FeedKind, Mark, Review, Ripple, Sent, Shared, Status};
 use crate::tools::{self, Action, AnnotateKind};
 use crate::transcript::Transcript;
 use crate::usage::Usage;
@@ -2444,7 +2444,11 @@ impl Agent {
         // The owner reads what goes out, not only the tool's name.
         let what = what.unwrap_or_else(|| format!("{desc}, with {}", guard::shown(&plain.to_string())));
         match self.review(&what, &reason, true) {
-            ReviewOutcome::Approved | ReviewOutcome::Passed => None,
+            ReviewOutcome::Approved | ReviewOutcome::Passed => {
+                // It can send the text too, and no box here says so.
+                self.shared.went(Sent::Maybe);
+                None
+            }
             ReviewOutcome::Cancelled => {
                 self.note_cancelled(&reason);
                 Some((CANCELLED.into(), After::Continue))
@@ -2646,22 +2650,18 @@ impl Agent {
         }
         // It clicked “Send” before its text was in the box, and the owner was asked about nothing (Kapitsa 4-bit, 2026-12-25).
         let empty = ask.at.is_some() && form.is_empty() && guard::sends_text(&ask.to.name) && ask.to.held.as_deref().unwrap_or(&ask.to.wrote).trim().is_empty();
-        if empty && !self.repeats.said.is_empty() && !std::mem::replace(&mut self.kept.empty_told, true) {
+        // On a page with no box for a text it looked for one in 14 steps (2026-12-27).
+        let writes = |e: &ax::Element| guard::text_entry(&e.role) && !guard::looks_up(ax::own_name(&e.label), false, None);
+        let no_box = ask.to.page && !self.listed.is_empty() && !self.listed.iter().any(writes);
+        if empty && !no_box && !self.repeats.said.is_empty() && !std::mem::replace(&mut self.kept.empty_told, true) {
             return Err(NotDone(NO_TEXT.into()).into());
         }
         // A second task sent the same message once more, and its question did not say so (2026-12-25).
         let same = ask.to.held.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&ask.to.wrote).trim();
         let same = (!same.is_empty()).then(|| hash_of([ask.to.place(), same.to_string()].into_iter()));
-        let sending = ask.sends.is_some() || if guard::text_entry(&ask.to.role) { ask.to.sends_typed() } else { guard::sends_text(&ask.to.name) };
-        // What the other app is told: a text that went out stays so, whatever comes after it.
-        let shared = self.shared.clone();
-        let went = move |sent: Option<bool>| {
-            let mut now = shared.sent.lock();
-            if sending && *now != Some(true) {
-                *now = sent;
-            }
-        };
-        let held = ask.to.held.clone().filter(|_| sending);
+        // The text that this step sends, when it is sure to do that and nothing else: the other app is told what became of it.
+        let sending = ask.to.held.clone().filter(|_| ask.sends.is_some());
+        let before_it = *self.shared.sent.lock();
         let before = self.sent.iter().rev().find(|(h, _)| Some(*h) == same).map(|(_, at)| at.clone());
         // “Again” with no time stands only in the whole question.
         let sends = ask.sends.take().filter(|_| self.unseen().is_none() && (before.is_some() || !again));
@@ -2682,16 +2682,23 @@ impl Agent {
         }
         log::info!("guard: {}: waiting for an OK", ask.why);
         match self.review_here(&ask.what, &ask.why, true, ask.at) {
-            ReviewOutcome::Approved | ReviewOutcome::Passed => went(None),
+            ReviewOutcome::Approved | ReviewOutcome::Passed => {
+                // From here on a text can be out, also by a button of another name (“Forward”), whatever happens.
+                self.shared.went(Sent::Maybe);
+            }
             ReviewOutcome::Cancelled => {
-                went(Some(false));
+                if sending.is_some() {
+                    self.shared.went(Sent::No);
+                }
                 self.kept.refused.extend([key].into_iter().chain(text));
                 self.note_cancelled(&ask.why);
                 return Err(NotDone(CANCELLED.into()).into());
             }
             ReviewOutcome::Stopped => return Err(Interrupted.into()),
             ReviewOutcome::NoOwner(msg) => {
-                went(Some(false));
+                if sending.is_some() {
+                    self.shared.went(Sent::No);
+                }
                 self.kept.lost += u32::from(msg == MOVED);
                 return Err(NotDone(msg).into());
             }
@@ -2703,23 +2710,57 @@ impl Agent {
         }
         self.shared.set_status(Status::Acting(ask.what));
         self.ctl_mut()?.know.allow(ask.to);
+        // For a click on “Send”, the box with its text is another control.
+        let written = sending.is_some().then(|| ax::reached(None));
         let done = act(self);
         self.kept.lost = if done.as_ref().is_err_and(|e| e.is::<Ask>()) { self.kept.lost + 1 } else { 0 };
-        // Held back again: it did not go. With another error no one knows.
+        // Held back again: this one did not go.
         if done.as_ref().is_err_and(|e| e.is::<Ask>()) {
-            went(Some(false));
+            *self.shared.sent.lock() = before_it;
+            if sending.is_some() {
+                self.shared.went(Sent::No);
+            }
         }
         let done = done.map_err(|e| if e.is::<Ask>() { NotDone(MOVED.into()).into() } else { e })?;
-        went(Some(true));
-        // The text stood in the box before the task, and the owner read it on the card.
-        if let Some((text, held)) = self.kept.exact.as_ref().zip(held)
-            && let is = place::stands(Some(""), &held, text)
-            && is.ok()
-        {
-            *self.shared.placed.lock() = Some(is);
+        if let Some(held) = sending {
+            // The text stood in the box before the task, and the owner read it on the card.
+            if let Some(is) = self.kept.exact.as_ref().map(|text| place::stands(Some(""), &held, text)).filter(|p| p.ok()) {
+                *self.shared.placed.lock() = Some(is);
+            }
+            if self.shared.place.lock().is_some() && self.left(written.as_ref()) {
+                self.shared.went(Sent::Yes);
+            }
         }
         self.kept.gone_out.push(step);
         Ok(done)
+    }
+
+    /// Whether the text that was sent is gone from its box (`written`): the same box is there, and it is empty. A page can ignore a
+    /// press that went out well, and Return can also choose a name or begin a line. False too when that box is not there to read.
+    fn left(&self, written: Option<&guard::Target>) -> bool {
+        const GOES: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 1500 });
+        let Some(was) = written.filter(|w| guard::text_entry(&w.role)) else { return false };
+        let until = Instant::now() + GOES;
+        let boxed = |t: &guard::Target| ax::Element { role: t.role.clone(), label: String::new(), frame: t.frame };
+        let empty = |now: guard::Target| {
+            let there = (&now.app, now.window, &now.screen) == (&was.app, was.window, &was.screen) && place::same_box(&boxed(was), &boxed(&now));
+            let held = now.held.as_deref().map(str::trim);
+            // An empty one can read as the hint that stands in it, which is its name.
+            there && (now.name == was.name && held == Some("") || now.name.is_empty() && !was.name.is_empty() && held == Some(was.name.trim()))
+        };
+        // The box itself, wherever the keyboard is: a press gives it to the button (the owner's test of 2026-12-27). It can be
+        // smaller now, so at its middle and at both ends.
+        let (x, y, w, h) = was.frame;
+        let ends = [h / 2.0, h - 10.0, 10.0].map(|down| (x + w / 2.0, y + down));
+        loop {
+            if empty(ax::reached(None)) || ends.iter().any(|p| empty(ax::reached(Some(*p)))) {
+                return true;
+            }
+            if Instant::now() >= until || self.shared.stop_requested() || self.shared.takeover.load(Ordering::SeqCst) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn note_cancelled(&mut self, reason: &str) {
@@ -3129,11 +3170,9 @@ impl Agent {
                 }
                 // More of that name: what stands beside it says which one it is. The list moved, and the “Archive” of the next row
                 // was pressed.
-                let beside = |all: &[ax::Element]| {
-                    let e = asked?;
-                    crate::textmode::which(ax::own_name(&e.label), e.center(), all).map(|w| guard::untimed(&w))
-                };
-                if beside(&self.listed).is_some_and(|was| beside(&ax::window_list().0) != Some(was)) {
+                // Of the one that the click goes to: the right one can be out of view, and one of its name near its place.
+                let goes = if let ax::Check::Moved { to, .. } = &check { to.center() } else { (sx as f64, sy as f64) };
+                if asked.is_some_and(|e| !crate::textmode::same_row(e, &self.listed, goes, || self.read_list().0)) {
                     return Err(NotDone(LIST_MOVED.into()).into());
                 }
                 let check = self.caption_to_tile(check);

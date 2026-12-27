@@ -177,9 +177,14 @@ pub fn field_name<'a>(e: &'a Element, held: Option<&str>) -> &'a str {
     if !takes_text(&e.role) {
         return own_name(&e.label);
     }
-    let name = state_of(&e.label).0;
+    let label = e.label.strip_suffix(DISABLED).unwrap_or(&e.label);
     let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace() && !matches!(c, '\u{23ce}' | '\u{2026}')).collect::<String>();
     let held = held.map(squash).unwrap_or_default();
+    // “Message: BOX-484: ready” is the box “Message”: the name ends where what it holds begins, or the end of that. Read while it
+    // is typed the two can differ: then the longest rest that `stated` puts there.
+    let cuts = || label.match_indices(": ").map(|(at, _)| (&label[..at], &label[at + 2..]));
+    let holds = |rest: &str| squash(rest) == held || rest.starts_with('\u{2026}') && held.ends_with(&squash(rest));
+    let name = cuts().find(|(_, rest)| !held.is_empty() && holds(rest)).or_else(|| cuts().find(|(_, rest)| rest.chars().count() <= STATE_MAX)).map_or(label, |(name, _)| name);
     // All it holds, or its end after a cut (`…` first).
     let l = squash(&e.label);
     let by_what_it_holds = !l.is_empty() && (l == held || (e.label.starts_with('\u{2026}') && held.ends_with(&l)));
@@ -434,7 +439,11 @@ pub fn is_asked(asked: &Element, check: &Check) -> bool {
     let words = target_words(&asked.label);
     let whole = label_score(&there.role, &there.label, &words) > 1;
     let around = !moved && if pressable(&asked.role) { whole && !pressable(&there.role) } else { whole || words.is_empty() };
-    !is.is_empty() && (is == want || same || around)
+    // A cell of the row that was asked for.
+    let (a, t) = (asked.frame, there.frame);
+    let inside = t.0 >= a.0 - 2.0 && t.1 >= a.1 - 2.0 && t.0 + t.2 <= a.0 + a.2 + 2.0 && t.1 + t.3 <= a.1 + a.3 + 2.0;
+    let part = !moved && inside && !pressable(&asked.role) && !pressable(&there.role) && self::words(&is).iter().all(|w| self::words(&want).contains(w));
+    !is.is_empty() && (is == want || same || around || part)
 }
 
 /// Whether an element's centre is on the main display (`size` in points,
@@ -1067,17 +1076,20 @@ pub mod made_up {
 
         pub fn reached(self, at: Option<(f64, f64)>) -> Target {
             let s = if at.is_some() { self.at_point() } else { self };
-            let (e, held, _) = if at.is_some() { s.under.map(|e| (e, None, false)) } else { s.focus }.unwrap_or_default();
+            // A box is where it is, with the keyboard or without it.
+            let idle = s.idle.clone().map(|(e, held)| (e, Some(held), false));
+            let boxed = at.and_then(|p| [&s.focus, &idle].into_iter().flatten().find(|(e, ..)| super::takes_text(&e.role) && e.contains(p)).cloned());
+            let (e, held, _) = if at.is_some() { boxed.or(s.under.map(|e| (e, None, false))) } else { s.focus }.unwrap_or_default();
             Target {
                 app: guard::known_as(Some(s.app.into()), Some(s.bundle.into())).unwrap_or_default(),
                 screen: guard::screen(s.app, &s.title),
                 window: Some(s.window),
                 name: super::field_name(&e, held.as_deref()).into(),
+                page: (s.page.is_some() || s.unread) && !e.label.starts_with("Address and search bar"),
                 role: e.role,
                 frame: e.frame,
                 held,
                 site: s.page.and_then(|u| crate::links::sites(u).into_iter().next()),
-                page: s.page.is_some() || s.unread,
                 unread: s.unread,
                 default: s.default.into(),
                 picked: if at.is_none() { s.picked } else { String::new() },
@@ -2964,6 +2976,10 @@ mod tests {
             }
             assert!(is_asked(&asked, &Check::Hit(around)) && is_asked(&asked, &Check::Hit(asked.clone())), "{role}");
         }
+        let row = el("AXRow", "Mira Bakker BOX-484 is ready 10:32", 100.0, 100.0, 400.0, 30.0);
+        let cell = |text: &str, y: f64| Check::Hit(el("AXCell", text, 200.0, y, 200.0, 30.0));
+        assert!(is_asked(&row, &cell("BOX-484 is ready 10:32", 100.0)));
+        assert!(!is_asked(&row, &cell("BOX-485 is ready 10:32", 100.0)) && !is_asked(&row, &cell("BOX-484 is ready 10:32", 140.0)), "another row");
     }
 
     #[test]

@@ -524,6 +524,7 @@ pub fn by_id(
 
 /// What tells a control from others of its name: the texts on its line, else the nearest one above it.
 fn beside(e: &Element, elements: &[Element]) -> Option<String> {
+    // Not links: three of them in a row (“View”, “Edit”, “Details”) push the amount out of the owner's question.
     let texts = || elements.iter().filter(|t| t.role == "AXStaticText" && !t.label.is_empty());
     let (x, y) = e.center();
     let short = |t: &Element| t.label.chars().take(LABEL_MAX).collect::<String>();
@@ -540,6 +541,15 @@ pub fn which(name: &str, at: (f64, f64), elements: &[Element]) -> Option<String>
     let named = || elements.iter().filter(|e| crate::ax::actionable(&e.role) && names(e, name));
     let e = named().find(|e| e.contains(at))?;
     named().any(|o| !o.contains(e.center()) && !e.contains(o.center())).then(|| beside(e, elements))?
+}
+
+/// Whether a click that lands at `at` goes to the control `e` of the list, and not to another one of its name: what stands beside
+/// it is the same in the list as it is `now`. Only read when there are more of that name, or when the click was moved there.
+pub fn same_row(e: &Element, listed: &[Element], at: (f64, f64), now: impl FnOnce() -> Vec<Element>) -> bool {
+    let name = crate::ax::own_name(&e.label);
+    let row = |at, all: &[Element]| which(name, at, all).map(|w| crate::guard::untimed(&w));
+    let was = row(e.center(), listed);
+    was.is_none() && e.contains(at) || row(at, &now()) == was
 }
 
 /// Of controls with one name, why a click by id is held: its reason fits another row better, or names nothing of its row. The
@@ -655,6 +665,26 @@ fn reachable<'a>(e: &'a Element, elements: &'a [Element], on_top: impl Fn(&Eleme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_that_lands_on_the_button_of_another_row_is_not_the_one_that_was_asked_for() {
+        let at = |role: &str, label: &str, x: f64, y: f64| Element { role: role.into(), label: label.into(), frame: (x, y, 80.0, 30.0) };
+        let rows = |names: &[&str]| -> Vec<Element> {
+            names.iter().enumerate().flat_map(|(i, n)| [at("AXStaticText", n, 100.0, 100.0 * i as f64), at("AXButton", "Archive", 400.0, 100.0 * i as f64)]).collect()
+        };
+        let list = rows(&["Mira Bakker", "Sam de Wit"]);
+        let (mira, sam) = (&list[1], &list[3]);
+        let goes = |e: &Element, to: &Element, now: Vec<Element>| same_row(e, &list, to.center(), || now);
+        assert!(goes(sam, sam, list.clone()) && goes(mira, mira, list.clone()));
+        // The row of Sam is just out of view, and the click was moved to the button above it.
+        assert!(!goes(sam, mira, list.clone()) && !goes(sam, mira, rows(&["Mira Bakker"])));
+        assert!(!goes(sam, sam, rows(&["Mira Bakker", "Lena Vos"])), "the rows moved up");
+        // The only one of its name needs no look, unless the click was moved to another place.
+        let one = rows(&["Mira Bakker"]);
+        assert!(same_row(&one[1], &one, one[1].center(), || panic!("it is not read")));
+        assert!(!same_row(&one[1], &one, sam.center(), || list.clone()), "a second one came");
+        assert!(same_row(&one[1], &one, (440.0, 65.0), || vec![at("AXButton", "Archive", 400.0, 50.0)]), "it moved a little");
+    }
 
     #[test]
     fn one_click_on_a_file_or_a_row_only_selects_it() {

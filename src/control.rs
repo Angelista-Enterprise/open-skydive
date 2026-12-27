@@ -296,7 +296,8 @@ impl Controller {
         let mut to = self.reach(at);
         if at.is_some() {
             let keys = ax::reached(None);
-            to.held = keys.held.filter(|_| keys.window == to.window);
+            // Not what stands in the address bar: no button of a page sends that (2026-12-27).
+            to.held = keys.held.filter(|_| keys.window == to.window && (keys.page || !to.page));
         }
         if to.held.is_none() && to.typed {
             to.wrote = self.know.wrote.clone();
@@ -1238,6 +1239,26 @@ pub(crate) mod tests {
         *c.shared.place.lock() = Some(Some(guard::Place { app: "Slack".into(), name: "Mira Bakker".into() }));
         assert_eq!(c.type_text(&"b".repeat(500)).unwrap_err().to_string(), guard::NOWHERE);
         assert_eq!((sent(&c).len(), *c.shared.needs.lock()), (1, Some(guard::WHERE)), "{:?}", sent(&c));
+    }
+
+    /// Lines with a colon in a chat, and the box is read again before each one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_text_with_colons_goes_whole_to_the_chat_it_is_for() {
+        use ax::made_up::{show, Screen};
+        let on = |held: &str| {
+            let label = ax::stated("Message to Mira Bakker", Some(held), true);
+            let message = ax::Element { role: "AXTextArea".into(), label, frame: (0.0, 0.0, 10.0, 10.0) };
+            Screen { app: "Slack", bundle: "com.tinyspeck.slackmacgap", title: "general".into(), focus: Some((message, Some(held.into()), false)), ..Screen::default() }
+        };
+        show(on(""));
+        let mut c = fake_for(Shared::new(crate::config::Config::default()));
+        *c.shared.place.lock() = Some(Some(guard::Place { app: "Slack".into(), name: "Mira Bakker".into() }));
+        for (held, line) in [("", "BOX-484: ready"), ("BOX-484: ready", "BOX-485: late"), ("BOX-485: late", "all")] {
+            show(on(held));
+            c.type_text(line).unwrap_or_else(|e| panic!("{held:?}: {e}"));
+        }
+        assert!(c.shared.needs.lock().is_none());
     }
 
     #[test]

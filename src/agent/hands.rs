@@ -65,7 +65,23 @@ impl Agent {
     /// One tool call as a model's runs: the loop guard, the reflexes, the hands, then its answer. The turn loop and
     /// the probe (`agent/probe.rs`) both run a call through here, so the probe gets what a model gets.
     pub(super) fn act(&mut self, c: &ToolCall, chat_mode: bool) -> (String, After) {
-        let (result, a) = if let Some(r) = self.loop_refusal(c) {
+        let (result, a) = self.run_call(c, chat_mode);
+        // One answer for every acting call, run or refused, on a list turn.
+        (self.answered(c, result), a)
+    }
+
+    /// [`Self::act`] for a key that shows nothing (cmd+a in a box): with no answer, which would wait for a change.
+    pub(super) fn act_unseen(&mut self, c: &ToolCall) -> (String, After) {
+        let ran = self.run_call(c, false);
+        // The app takes the key before what comes next.
+        if let Some(t) = self.last_input_at {
+            self.feed.wait_settled(t, ANSWER_SETTLE);
+        }
+        ran
+    }
+
+    fn run_call(&mut self, c: &ToolCall, chat_mode: bool) -> (String, After) {
+        if let Some(r) = self.loop_refusal(c) {
             r
         } else if let Some(no) = self.private_in_front(c) {
             (no, After::Continue)
@@ -75,9 +91,7 @@ impl Agent {
             self.execute_extension(c).unwrap_or_else(|| (format!("error: {} is not available in chat mode", c.name), After::Continue))
         } else {
             self.execute(c)
-        };
-        // One answer for every acting call, run or refused, on a list turn.
-        (self.answered(c, result), a)
+        }
     }
 
     /// Why `call` does not run while a private window is in front: only the end of the task, a question to the owner, and an

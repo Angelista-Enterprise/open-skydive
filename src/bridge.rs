@@ -6,7 +6,7 @@
 //! is on in Settings; the socket is readable by this user only.
 
 use crate::agent::AgentCmd;
-use crate::shared::{Shared, Status};
+use crate::shared::{Sent, Shared, Status};
 use base64::Engine;
 use crossbeam_channel::Sender;
 use serde_json::{json, Value};
@@ -488,9 +488,11 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             if let Some(needs) = *shared.needs.lock() {
                 reply["needs"] = json!(needs);
             }
-            // Refused before a text went in: nothing was sent.
-            if let Some(sent) = shared.sent.lock().or(shared.needs.lock().map(|_| false)) {
-                reply["sent"] = json!(sent);
+            // Missing when nothing says it: then the other app must not say “not sent”. Refused before a text went in is a no.
+            match shared.sent.lock().or(shared.needs.lock().map(|_| Sent::No)) {
+                Some(Sent::Yes) => reply["sent"] = json!(true),
+                Some(Sent::No) => reply["sent"] = json!(false),
+                Some(Sent::Maybe) | None => {}
             }
             if let Some((id, bundle)) = shared.window.lock().as_ref() {
                 reply["window"] = json!({"id": id, "bundle": bundle, "private": shared.private.load(std::sync::atomic::Ordering::SeqCst)});
@@ -861,7 +863,9 @@ mod tests {
         let status = || handle(&shared, &tx, &json!({"op": "status"}));
         *shared.needs.lock() = Some(crate::guard::WHERE);
         assert!(status()["needs"] == "place" && status()["sent"] == false);
-        *shared.sent.lock() = Some(true);
+        *shared.sent.lock() = Some(Sent::Maybe);
+        assert!(status().get("sent").is_none(), "no one knows");
+        *shared.sent.lock() = Some(Sent::Yes);
         assert_eq!(status()["sent"], true);
         assert_eq!(run(json!({"app": "Slack", "name": "Mira Bakker"}))["ok"], true);
         assert!(status().get("needs").is_none() && status().get("sent").is_none(), "another task");
