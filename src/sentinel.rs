@@ -321,10 +321,12 @@ impl Front {
         // They typed in their own app until now, also after their last click, and did not go through the search: they type on.
         let typing = returned == Duration::MAX && keys < (WENT + came.elapsed()).min(clicked.0) && ago(self.held).min(ago(self.searched)) > Duration::from_secs(10);
         // From the search they go there themselves, as with Command+Tab and with a click elsewhere.
-        let went = ago(self.held).min(ago(self.searched)).min(if clicked.1 { Duration::MAX } else { clicked.0 });
+        // Not a click that was meant for their own text and met what came over it.
+        let missed = !clicked.1 && (too_soon(clicked.0, came.elapsed()) || opened == Some(true));
+        let went = ago(self.held).min(ago(self.searched)).min(if clicked.1 || missed { Duration::MAX } else { clicked.0 });
         match by_itself(went, typing, link, opened, stepped) {
             // After a click in their own text the first letters come later than an alert (mini, 2026-12-27).
-            None if came.elapsed() < if link { COMES_UP } else { SHOWS } => return false,
+            None if came.elapsed() < if link || missed { COMES_UP } else { SHOWS } => return false,
             Some(true) => {}
             _ => {
                 self.theirs = None;
@@ -339,6 +341,13 @@ impl Front {
         shared.came_up.store(true, Ordering::SeqCst);
         true
     }
+}
+
+/// Whether a click, `clicked` ago, came so soon after what came up `came` ago that nobody can have seen it: all 30 letters after it
+/// went to the page (mini, 2026-12-27).
+fn too_soon(clicked: Duration, came: Duration) -> bool {
+    const SEEN: Duration = Duration::from_millis(250);
+    came.checked_sub(clicked).is_some_and(|after| after < SEEN)
 }
 
 /// Whether a click or a Return in the owner's own app, that long ago, can be a link that opens in the app of the task: that takes
@@ -592,6 +601,13 @@ mod tests {
         ] {
             assert_eq!(by_itself(went, typing, a_link(clicked, stepped), opened, stepped), is, "{what}");
         }
+    }
+
+    #[test]
+    fn a_click_that_nobody_can_have_meant_for_the_page_is_no_sign() {
+        assert!(too_soon(MS(100), MS(150)) && too_soon(MS(500), MS(700)), "just after it came");
+        assert!(!too_soon(MS(100), MS(600)), "they saw it and clicked on it");
+        assert!(!too_soon(MS(160), MS(150)) && !too_soon(Duration::MAX, MS(150)), "before it came: in the Dock, or none");
     }
 
     #[test]
