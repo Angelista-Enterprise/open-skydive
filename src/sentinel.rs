@@ -232,6 +232,8 @@ const COMES_UP: Duration = Duration::from_secs(3);
 const COMES_LATE: Duration = Duration::from_secs(60);
 /// How long after its app has the front an alert can still come on the screen: 50 to 170 ms on the mini (2026-12-27).
 const SHOWS: Duration = Duration::from_millis(600);
+/// Between two looks, and between a key and what macOS says of it.
+const MOMENT: Duration = Duration::from_millis(150);
 /// A click or a key of the owner this short before says that they went there themselves.
 const WENT: Duration = Duration::from_millis(1000);
 
@@ -251,6 +253,8 @@ pub struct Front {
     searched: Option<Instant>,
     /// The owner's last click, and whether it was in the app that they have in front.
     clicked: Option<(Instant, bool)>,
+    /// Return was down last: a line in a terminal or a search can open a page there, as a link does.
+    returned: Option<Instant>,
     looked: Option<Instant>,
     /// The windows of the task's app on the screen, the oldest look first.
     windows: std::collections::VecDeque<(Instant, Vec<u32>)>,
@@ -279,6 +283,9 @@ impl Front {
         if held {
             self.held = Some(Instant::now());
         }
+        if io::return_held() {
+            self.returned = Some(Instant::now());
+        }
         if held || self.clicked.is_some_and(|(t, own)| !own && t.elapsed() < WENT) {
             *shared.owner_went.lock() = Some(Instant::now());
         }
@@ -298,14 +305,17 @@ impl Front {
         // Once: when the owner stays in it, it is theirs.
         let Some(theirs) = self.theirs else { return false };
         let clicked = self.clicked.map_or((Duration::MAX, true), |(t, own)| (t.elapsed(), own));
+        let keys = io::idle().keys;
+        // Return, and no key after it.
+        let returned = Some(ago(self.returned)).filter(|r| *r <= keys.saturating_add(MOMENT)).unwrap_or(Duration::MAX);
         // As it was then: a click ages while this looks on.
-        let (came, stepped, link) = *self.came.get_or_insert_with(|| (Instant::now(), stepped, clicked.1 && a_link(clicked.0, stepped)));
+        let own = returned.min(if clicked.1 { clicked.0 } else { Duration::MAX });
+        let (came, stepped, link) = *self.came.get_or_insert_with(|| (Instant::now(), stepped, a_link(own, stepped)));
         // An alert or a new window: not in the oldest look, for it can be there a moment before its app has the front.
         let new: Option<Vec<u32>> = self.windows.front().map(|(_, was)| ax::windows_of(pid).into_iter().filter(|w| !was.contains(w)).collect());
         let opened = new.filter(|new| !new.is_empty()).map(|new| new.into_iter().any(ax::is_low));
         // They typed in their own app until now, also after their last click, and did not go through the search: they type on.
-        let keys = io::idle().keys;
-        let typing = keys < (WENT + came.elapsed()).min(clicked.0) && ago(self.held).min(ago(self.searched)) > Duration::from_secs(10);
+        let typing = returned == Duration::MAX && keys < (WENT + came.elapsed()).min(clicked.0) && ago(self.held).min(ago(self.searched)) > Duration::from_secs(10);
         // From the search they go there themselves, as with Command+Tab and with a click elsewhere.
         let went = ago(self.held).min(ago(self.searched)).min(if clicked.1 { Duration::MAX } else { clicked.0 });
         match by_itself(went, typing, link, opened, stepped) {
@@ -327,8 +337,8 @@ impl Front {
     }
 }
 
-/// Whether a click in the owner's own app, that long ago, can be a link that opens in the app of the task: that takes some seconds
-/// at most. Not when the task made a step after it: then the step is the reason.
+/// Whether a click or a Return in the owner's own app, that long ago, can be a link that opens in the app of the task: that takes
+/// some seconds at most. Not when the task made a step after it: then the step is the reason.
 fn a_link(clicked: Duration, stepped: Duration) -> bool {
     clicked < COMES_UP && clicked < stepped
 }
@@ -337,13 +347,14 @@ fn a_link(clicked: Duration, stepped: Duration) -> bool {
 /// - `went`: how long ago they did what brings an app up: a click in the Dock or on its window, a key with Command or Control.
 /// - `typing`: they type on in their own app, also after their last click there.
 /// - `link`: [`a_link`]. It opens a tab or a browser window.
-/// - `opened`: a window came, and whether it is low: a question of the page, which no link opens.
-/// - `stepped`: late after a step only a window says it, for the owner can come by a way that gives no sign (a swipe).
+/// - `opened`: a window came, and whether it is low: a question of the page, which no link and no other program opens.
+/// - `stepped`: late after a step only that says it. The owner can come by a way that gives no sign (a swipe), and another program
+///   can open a browser window for them: it was pushed away from them 9 of 9 times (mini, 2026-12-27).
 fn by_itself(went: Duration, typing: bool, link: bool, opened: Option<bool>, stepped: Duration) -> Option<bool> {
     if went <= WENT {
         return Some(false);
     }
-    (typing || opened == Some(true) || !link && (opened.is_some() || stepped < COMES_UP)).then_some(true)
+    (typing || opened == Some(true) || !link && stepped < COMES_UP).then_some(true)
 }
 
 /// Waits until the owner makes a pause in their typing and clicking: what a press opens takes no letter then, and no click of
@@ -425,6 +436,7 @@ mod io {
     unsafe extern "C" {
         fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
         fn CGEventSourceFlagsState(state: i32) -> u64;
+        fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
         fn CGEventCreate(source: *const c_void) -> *mut c_void;
         fn CGEventGetLocation(event: *const c_void) -> CGPoint;
     }
@@ -461,6 +473,14 @@ mod io {
         unsafe { CGEventSourceFlagsState(HID_SYSTEM) & KEYS != 0 }
     }
 
+    /// Whether Return or Enter is down.
+    pub fn return_held() -> bool {
+        /// kVK_Return and kVK_ANSI_KeypadEnter
+        const KEYS: [u16; 2] = [36, 76];
+        // SAFETY: a plain CoreGraphics query with no pointers.
+        KEYS.iter().any(|k| unsafe { CGEventSourceKeyState(HID_SYSTEM, *k) })
+    }
+
     /// The pointer, in screen points.
     pub fn cursor() -> Option<(f64, f64)> {
         // SAFETY: a null source is allowed; the event is checked for null and released after reading its location.
@@ -486,6 +506,10 @@ mod io {
     }
 
     pub fn held() -> bool {
+        false
+    }
+
+    pub fn return_held() -> bool {
         false
     }
 
@@ -535,7 +559,8 @@ mod tests {
         for (went, typing, clicked, opened, stepped, is, what) in [
             (long, false, long, None, MS(1200), Some(true), "a new tab after a step"),
             (long, false, long, question, MS(17000), Some(true), "an alert that comes late"),
-            (long, false, long, window, MS(17000), Some(true), "a browser window that comes late"),
+            (long, false, long, window, MS(17000), None, "another program opens a browser window for the owner"),
+            (long, true, long, window, MS(17000), Some(true), "a browser window that comes late while they type"),
             (long, true, long, None, MS(17000), Some(true), "it comes late while they type, and its window is not seen yet"),
             (long, false, long, None, MS(4500), None, "a swipe, or an alert that is not seen yet"),
             (now, true, long, question, now, Some(false), "a click in the Dock, Command+Tab or the search of macOS"),
