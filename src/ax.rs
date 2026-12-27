@@ -179,6 +179,10 @@ pub fn field_name<'a>(e: &'a Element, held: Option<&str>) -> &'a str {
     }
     let label = e.label.strip_suffix(DISABLED).unwrap_or(&e.label);
     let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace() && !matches!(c, '\u{23ce}' | '\u{2026}')).collect::<String>();
+    // Empty: nothing of its label is a text in it. “Step 2: Security code: 3 digits” is no “Step 2”.
+    if held.is_some_and(|h| squash(h).is_empty()) {
+        return if label == "empty" { "" } else { own_name(label) };
+    }
     let held = held.map(squash).unwrap_or_default();
     // “Message: BOX-484: ready” is the box “Message”: the name ends where what it holds begins, or the end of that. Read while it
     // is typed the two can differ: then the longest rest that `stated` puts there.

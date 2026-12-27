@@ -70,12 +70,18 @@ impl Agent {
         (self.answered(c, result), a)
     }
 
-    /// [`Self::act`] for a key that shows nothing (cmd+a in a box): with no answer, which would wait for a change.
-    pub(super) fn act_unseen(&mut self, c: &ToolCall) -> (String, After) {
+    /// [`Self::act`] for cmd+a in a box: with no answer, which would wait for a change that never shows.
+    pub(super) fn select_all(&mut self, c: &ToolCall) -> (String, After) {
         let ran = self.run_call(c, false);
-        // The app takes the key before what comes next.
-        if let Some(t) = self.last_input_at {
-            self.feed.wait_settled(t, ANSWER_SETTLE);
+        // The text that comes next takes the place of what is selected. An app that does not say so gets as long as before.
+        let end = Instant::now() + Duration::from_secs(1);
+        let selected = || {
+            let to = ax::reached(None);
+            to.held.is_some_and(|h| h.trim() == to.picked.trim())
+        };
+        std::thread::sleep(Duration::from_millis(60));
+        while !selected() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(30));
         }
         ran
     }
