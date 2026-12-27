@@ -528,7 +528,15 @@ fn beside(e: &Element, elements: &[Element]) -> Option<String> {
     let texts = || elements.iter().filter(|t| t.role == "AXStaticText" && !t.label.is_empty());
     let (x, y) = e.center();
     let short = |t: &Element| t.label.chars().take(LABEL_MAX).collect::<String>();
-    let line: Vec<String> = texts().filter(|t| (t.center().1 - y).abs() <= e.frame.3 / 2.0).take(3).map(short).collect();
+    // In a large table Chrome gives cells and no texts: the question named the heading of the list and not the row (mini,
+    // 2026-12-27). The cell of the button itself has its name.
+    let own = crate::ax::state_of(&e.label).0;
+    let cell = |t: &&Element| matches!(t.role.as_str(), "AXRow" | "AXCell") && !t.label.is_empty() && crate::ax::state_of(&t.label).0 != own;
+    let on_line = |t: &&Element| (t.center().1 - y).abs() <= e.frame.3 / 2.0;
+    let mut line: Vec<String> = texts().filter(on_line).take(3).map(short).collect();
+    if line.is_empty() {
+        line = elements.iter().filter(cell).filter(on_line).take(3).map(short).collect();
+    }
     if !line.is_empty() {
         return Some(line.join(", "));
     }
@@ -818,6 +826,17 @@ mod tests {
         let got = by_id(&call(json!({"id": 2, "target": "Approve"})), &els, Element::center, |_| true, |e| e.frame.1 != 50.0).unwrap().unwrap();
         assert_eq!(got.args["y"], json!(55.0));
         assert_eq!(which("Approve", (205.0, 55.0), &els).unwrap(), "767 euro");
+        // A large table in Chrome: cells, no texts, and a heading above it.
+        let table = [
+            at("AXStaticText", "BOX-484 list", 0.0, 0.0),
+            at("AXRow", "Box number 37", 0.0, 30.0),
+            at("AXRow", "Archive", 200.0, 30.0),
+            at("AXButton", "Archive", 200.0, 30.0),
+            at("AXRow", "Box number 38", 0.0, 50.0),
+            at("AXRow", "Archive", 200.0, 50.0),
+            at("AXButton", "Archive", 200.0, 50.0),
+        ];
+        assert_eq!(which("Archive", (205.0, 55.0), &table).unwrap(), "Box number 38");
         assert!(which("Approve", (205.0, 55.0), &els[1..2]).is_none() && which("Send", (205.0, 55.0), &els).is_none());
     }
 
