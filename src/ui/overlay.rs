@@ -79,8 +79,11 @@ pub fn paint(p: &Painter, origin: Pos2, screen: Vec2, shared: &Shared, st: &mut 
     let running = shared.running.load(Ordering::SeqCst);
     let full = Rect::from_min_size(pos2(-origin.x, -origin.y), screen);
 
+    // Gnomon asks: nothing here looks like a second question.
+    let quiet = matches!(status, Status::Review(_)) && shared.faced();
+
     // 1. Edge glow while Open Skydive is in control.
-    if running && !matches!(status, Status::Paused) {
+    if running && !quiet && !matches!(status, Status::Paused) {
         let pulse = 0.75 + 0.25 * (t * 2.2).sin();
         let glow = if matches!(status, Status::Review(_)) {
             Color32::from_rgb(0xF5, 0x9E, 0x0B)
@@ -228,7 +231,9 @@ pub fn paint(p: &Painter, origin: Pos2, screen: Vec2, shared: &Shared, st: &mut 
             super::theme::NAVY,
             Some(Stroke::new(2.0, Color32::WHITE)),
         );
-        if let Status::Review(rv) = &status {
+        if let Status::Review(rv) = &status
+            && !quiet
+        {
             // Countdown ring.
             let n = 48;
             let left = 1.0 - rv.progress();
@@ -243,7 +248,7 @@ pub fn paint(p: &Painter, origin: Pos2, screen: Vec2, shared: &Shared, st: &mut 
         let label = match &status {
             Status::Acting(s) => Some(s.clone()),
             Status::Thinking => Some("Thinking…".to_string()),
-            Status::Review(r) => Some(format!("Review: {}", r.reason)),
+            Status::Review(r) if !quiet => Some(format!("Review: {}", r.reason)),
             _ => None,
         };
         if let Some(l) = label {

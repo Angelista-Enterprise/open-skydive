@@ -447,6 +447,9 @@ impl eframe::App for App {
         } else if !away {
             let size = self.compact_ui(ui, &pal);
             self.place_window(&ctx, size, orb::MARGIN);
+        } else {
+            // With nothing drawn it still lay over Gnomon's card, as large as before.
+            self.place_window(&ctx, vec2(1.0, 1.0), 0.0);
         }
         self.show_overlay(&ctx);
         self.show_chat(&ctx);

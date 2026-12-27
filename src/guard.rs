@@ -184,8 +184,11 @@ pub const NO_PASTE: &str = "refused: nothing is pasted into a terminal here, for
 /// What the model is told with a task in the background.
 pub const BEHIND: &str = "This task works in the background: the list is of its own window, and the user works in another one. Use only click on a button, link or text box of the list, fill, type_text, key cmd+a, and open_app to choose the app. There are no pictures, no scrolling and no other keys. To send, click the button that sends.";
 /// For a step that a task in the background cannot do: it never takes the pointer or the keys by itself.
-pub const NEEDS_DRIVE: &str = "not done: this task works in the background, while the user works in another window. There only these steps work: click a button, link or text box of the list, fill, type_text, key cmd+a, and open_app to choose the app. Do it with those. If that is not possible, call done and say: this needs Drive, because it needs your pointer or keys.";
-pub const THEIRS: &str = "not typed: this box holds a text that you did not write in this task, so it can be the user's. In the background it is not touched. Call done and say that the box is not empty.";
+pub const NEEDS_DRIVE: &str = "not done: this task works in the background, while the user works in another window. There only these steps work: click a button, link or text box of the list, fill, type_text, key cmd+a, and open_app to choose the app. Do it with those. If that is not possible, do this same step once more: then the user is asked to let you use the pointer and the keys.";
+/// The owner said no to that, or did not answer.
+pub const NO_DRIVE: &str = "not done: this step needs the user's pointer or keys, and they did not let you use them. Do not try it again. Do the rest without it, or call done and say: this needs Drive.";
+pub const DRIVES: &str = "not done yet, but the user lets you use the pointer and the keys now, for the rest of this task. Its window is in front. All tools work, scroll and all keys too. Look at the newest list and do this step again.";
+pub const THEIRS: &str = "not typed: this box holds a text that you did not write in this task, or it cannot be read, so it can hold a text of the user. In the background it is not touched. Call done and say so.";
 pub const STRAYS: &str = "not clicked: a window of another app is at that place, so the click would land there. Look at the newest list. If the control is in a part of a list that is not shown, scroll to it first.";
 
 /// Whether a button or a menu item of that name pastes.

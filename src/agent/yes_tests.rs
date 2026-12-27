@@ -645,6 +645,40 @@ fn a_task_in_the_background_presses_and_types_and_its_send_still_asks() {
 }
 
 #[test]
+fn a_task_in_the_background_gets_the_pointer_only_after_a_yes_to_that_and_each_send_still_asks() {
+    let send = || Screen { under: el("AXButton", "Send"), focus: boxed("AXTextArea", "Message to Mira Bakker", "BOX-484 is ready"), ..slack() };
+    let scroll = call("scroll", json!({"x": 500, "y": 500, "dy": 3}));
+    for yes in [Some(true), Some(false), None] {
+        let (mut a, tx) = behind(send());
+        assert_eq!(a.execute(&scroll).0, guard::NEEDS_DRIVE, "first it is told what works");
+        let (shared, to) = (a.shared.clone(), tx.clone());
+        let owner = std::thread::spawn(move || {
+            while !shared.needs_drive.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // A yes to something else is none to this.
+            to.send(AgentCmd::Resume).unwrap();
+            if let Some(yes) = yes {
+                to.send(AgentCmd::Drive(yes)).unwrap();
+            }
+        });
+        let said = a.execute(&scroll).0;
+        owner.join().unwrap();
+        let drives = yes == Some(true);
+        assert_eq!((said.as_str(), ax::background().is_none()), (if drives { guard::DRIVES } else { guard::NO_DRIVE }, drives), "{yes:?}");
+        assert!(hands(&a).is_empty() && !a.shared.needs_drive.load(Ordering::SeqCst), "the yes itself does nothing");
+        let said = a.execute(&scroll).0;
+        assert_eq!(hands(&a).is_empty(), !drives, "{yes:?}: {said}");
+        if drives {
+            let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.execute(&click()));
+            assert!(asked.len() == 1 && asked[0].waits && did(&a).is_empty(), "{asked:?} {:?}", hands(&a));
+        } else {
+            assert_eq!(said, guard::NO_DRIVE, "it is asked once");
+        }
+    }
+}
+
+#[test]
 fn a_task_in_the_background_with_no_box_to_type_in_asks_nothing() {
     let (mut a, tx) = behind(page(SHOP, "AXWebArea", "BOX-484 note"));
     let ((said, _), asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&typed("Late")));
@@ -660,6 +694,14 @@ fn a_task_in_the_background_leaves_the_owner_s_text_alone() {
     }
     a.kept.exact = Some("BOX-484 is ready".into());
     assert_eq!(a.execute_inner(&typed("EXACT_TEXT")).0, guard::THEIRS);
+    // One that cannot be read.
+    let hidden = Screen { focus: boxed("AXTextArea", "Message to Mira Bakker", "").map(|(e, _, s)| (e, None, s)), ..slack() };
+    for exact in [None, Some("BOX-484 is ready".to_string())] {
+        let (mut a, _tx) = behind(hidden.clone());
+        let step = typed(if exact.is_some() { "EXACT_TEXT" } else { "BOX-484 is ready" });
+        a.kept.exact = exact;
+        assert_eq!(a.execute_inner(&step).0, guard::THEIRS);
+    }
     // Its own text of this task is no reason to stop.
     let (mut a, _tx) = behind(on(""));
     assert!(a.execute_inner(&typed("BOX-484 is ready")).0.starts_with("ok; "));

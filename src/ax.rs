@@ -686,7 +686,7 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near, put, real_pid_at, select_all, window_for,
+    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near, put, raise, real_pid_at, select_all, window_for,
     named_on_screen, on_top, press, reached, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list, window_title,
 };
 #[cfg(not(target_os = "macos"))]
@@ -912,6 +912,8 @@ pub fn put(_: &str) -> bool {
 pub fn select_all() -> bool {
     false
 }
+#[cfg(not(target_os = "macos"))]
+pub fn raise(_: i32, _: u32) {}
 #[cfg(not(target_os = "macos"))]
 pub fn real_pid_at(_: f64, _: f64) -> Option<i32> {
     None
@@ -1575,7 +1577,7 @@ mod mac {
         }
         let Some(f) = focused_element().filter(|f| !kept_out(f) && super::takes_text(&role_of(f.0))) else { return false };
         let read = |n: &str| attr(f.0, n).and_then(|v| string_of(v.0)).unwrap_or_default();
-        let all = read("AXValue");
+        let Some(all) = attr(f.0, "AXValue").and_then(|v| string_of(v.0)) else { return false };
         let range = [0isize, all.encode_utf16().count() as isize];
         let key = cfstr("AXSelectedTextRange");
         // SAFETY: a CFRange is two of these numbers; the value is owned here, and `f` and `key` are live.
@@ -2301,6 +2303,20 @@ mod mac {
         unsafe { AXUIElementSetMessagingTimeout(app.0, 0.25) };
         let win = children(app.0).into_iter().find(|w| window_id(w.0) == Some(id))?;
         attr_string(win.0, "AXTitle")
+    }
+
+    /// Brings window `id` of process `pid` before the other windows of its app.
+    pub fn raise(pid: i32, id: u32) {
+        #[cfg(test)]
+        if super::made_up::screen().is_some() {
+            return;
+        }
+        // SAFETY: creates an owned AXUIElement for a process id; released on drop.
+        let app = Owned(unsafe { AXUIElementCreateApplication(pid) });
+        if let Some(w) = children(app.0).into_iter().find(|w| window_id(w.0) == Some(id)) {
+            // SAFETY: both are live owned references; an element without the action returns an error.
+            unsafe { AXUIElementPerformAction(w.0, cfstr("AXRaise").0) };
+        }
     }
 
     /// The frame of the web page in the front window (its AXWebArea), in

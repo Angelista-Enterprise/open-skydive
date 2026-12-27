@@ -88,6 +88,10 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
     // The question on the card of this connection: since when it stands there, and when that was last said. `app`: the card
     // is Gnomon's own app, which may give a yes.
     let (mut shown, mut app) = (None::<(String, std::time::Instant, std::time::Instant)>, false);
+    // When that card last took the finger. For a moment something can lie over it: then our own finger window came up, theirs
+    // came back, and the two took the scanner from each other (2026-12-27).
+    let mut took = None::<std::time::Instant>;
+    let mut linked = false;
     while lines.read_line(&mut line).is_ok_and(|n| n > 0) {
         let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
         line.clear();
@@ -98,8 +102,12 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
             match word() {
                 Ok(w) if still() && last(&mut lines) && still() => {
                     hello = Some(w.clone());
+                    if !linked && may(true) {
+                        linked = true;
+                        shared.linked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                     // `finger`: a yes that Gnomon's own card took by finger or password counts here.
-                    json!({"ok": true, "v": 1, "word": w, "finger": true, "background": cfg!(target_os = "macos")})
+                    json!({"ok": true, "v": 1, "word": w, "finger": true, "background": cfg!(target_os = "macos"), "drive": cfg!(target_os = "macos")})
                 }
                 Ok(_) => json!({"error": "wait for the answer to hello"}),
                 Err(e) => json!({"error": format!("no word: {e}")}),
@@ -130,19 +138,25 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
                 shown = Some((id.into(), since, now));
                 // The service says it too: that takes nothing from the card of the app.
                 if app || !shared.takes_finger() {
-                    shared.face_takes_finger.store(app && req["finger"] == true, std::sync::atomic::Ordering::SeqCst);
+                    took = if req["finger"] == true { Some(now) } else { took };
+                    let takes = app && took.is_some_and(|t| t.elapsed() < crate::shared::FACE_LASTS);
+                    shared.face_takes_finger.store(takes, std::sync::atomic::Ordering::SeqCst);
                     *shared.face.lock() = Some((now, id.into()));
                 }
                 json!({"ok": true})
             } else {
                 json!({"error": NOT_GNOMON})
             }
-        } else if req["op"] == "resume" {
+        } else if req["op"] == "resume" || req["op"] == "drive" {
             if may(true) && greeted && last(&mut lines) && still() { resume(shared, agent, &req) } else { json!({"error": NOT_GNOMON}) }
         } else {
             let answer = handle(shared, agent, &req);
             if req["op"] == "run_task" && answer["ok"] == true {
-                shared.owners.store(may(false) && still(), std::sync::atomic::Ordering::SeqCst);
+                let gnomon = may(false) && still();
+                shared.owners.store(gnomon, std::sync::atomic::Ordering::SeqCst);
+                if gnomon {
+                    shared.gnomon_shows();
+                }
             }
             answer
         };
@@ -150,25 +164,26 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
             break;
         }
     }
-    // Its own card is gone, and not the one that another connection told of since.
-    if let Some((.., said)) = shown {
-        let mut now = shared.face.lock();
-        if now.as_ref().is_some_and(|(at, _)| *at == said) {
-            *now = None;
-            shared.face_takes_finger.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
-        drop(now);
-        shared.repaint();
+    // What it said lasts on (`FACE_LASTS`): a connection that is made again is no card that is gone.
+    if linked {
+        shared.linked.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
+    shared.repaint();
 }
 
-/// The owner lets the hands go on: only the task that they saw paused.
+/// The owner lets the hands go on, or says whether they may use the pointer and the keys (`drive`): only the task that they
+/// saw paused, and only what it waits for.
 #[cfg(unix)]
 fn resume(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
     if shared.status() != Status::Paused || req["task"].as_str() != Some(&*task_id(shared)) {
         return json!({"error": "that task is not paused"});
     }
-    let _ = agent.send(AgentCmd::Resume);
+    let cmd = match (shared.needs_drive.load(std::sync::atomic::Ordering::SeqCst), req["op"] == "drive", req["allow"].as_bool()) {
+        (true, true, Some(allow)) => AgentCmd::Drive(allow),
+        (false, false, _) => AgentCmd::Resume,
+        _ => return json!({"error": "that is not what the task waits for"}),
+    };
+    let _ = agent.send(cmd);
     json!({"ok": true})
 }
 
@@ -404,6 +419,8 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             };
             let mut review = review;
             if let Status::Review(r) = &status {
+                // Who asks it: once it is `osd`, Gnomon draws nothing for it.
+                review["asker"] = json!(if shared.asks_itself(r) { "osd" } else { "gnomon" });
                 let card = shared.card.lock();
                 if card.0 == r.id && !card.1.is_null() {
                     review["card"] = card.1.clone();
@@ -424,7 +441,14 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             }
             if reply["paused"] == true {
                 // `app`: the owner works in the app of a task in the background.
-                let hands = if reply["mode"] == "background" { "app" } else { "mouse" };
+                // `drive`: it needs the owner's pointer and keys, and waits for their yes or no.
+                let hands = if shared.needs_drive.load(std::sync::atomic::Ordering::SeqCst) {
+                    "drive"
+                } else if reply["mode"] == "background" {
+                    "app"
+                } else {
+                    "mouse"
+                };
                 reply["paused_why"] = json!(if shared.voice_paused.load(std::sync::atomic::Ordering::SeqCst) { "voice" } else { hands });
             }
             if let Some(placed) = *shared.placed.lock() {
@@ -833,7 +857,7 @@ mod tests {
         };
         assert!(answer("Click Send", true)["error"].is_string(), "nothing waits");
         ask(7, "Click Send", read);
-        assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"id": "7", "short": "Click Send", "what": "Click Send", "why": "sends a message", "waits": true, "cut": false}));
+        assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"id": "7", "short": "Click Send", "what": "Click Send", "why": "sends a message", "waits": true, "cut": false, "asker": "osd"}));
         // Its parts go with their own question only.
         for (id, there) in [(6, false), (7, true)] {
             *shared.card.lock() = (id, json!({"act": "send"}));
@@ -893,7 +917,7 @@ mod tests {
             id: 7,
             description: "Click Send".into(),
             reason: "sends a message".into(),
-            started: std::time::Instant::now() - std::time::Duration::from_secs(2),
+            started: std::time::Instant::now() - std::time::Duration::from_secs(4),
             duration: std::time::Duration::ZERO,
             waits: true,
         }));
@@ -975,7 +999,13 @@ mod tests {
             says(json!({"op": "face", "word": word}));
             assert!(!shared.faced(), "a question that is not on its card");
             says(json!({"op": "face", "word": word, "review": "7"}));
-            assert!(shared.faced());
+            assert!(!shared.faced(), "ours asks it now, to its end");
+            assert_eq!(says(json!({"op": "status"}))["review"]["asker"], "osd");
+            if let Status::Review(r) = shared.status() {
+                shared.set_status(Status::Review(crate::shared::Review { id: 8, started: std::time::Instant::now(), ..r }));
+            }
+            assert!(shared.faced(), "a new one can still come on it");
+            assert_eq!(says(json!({"op": "status"}))["review"]["asker"], "gnomon");
             shared.set_status(Status::Paused);
             assert!(says(json!({"op": "resume", "word": word, "task": "0"}))["error"].is_string() && rx.try_recv().is_err());
             shared.face.lock().as_mut().unwrap().0 -= std::time::Duration::from_secs(4);
@@ -985,7 +1015,65 @@ mod tests {
             here.shutdown(std::net::Shutdown::Both).unwrap();
             serves.join().unwrap();
         });
-        assert!(!shared.faced(), "it is gone");
+        assert!(shared.faced(), "the connection is made again");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn our_finger_window_stays_away_until_gnomons_card_does_not_listen_for_some_seconds() {
+        let shared = asking();
+        let Status::Review(review) = shared.status() else { panic!() };
+        let ask = |id, age: std::time::Duration| {
+            let r = crate::shared::Review { id, started: std::time::Instant::now() - age, ..review.clone() };
+            shared.set_status(Status::Review(r.clone()));
+            r
+        };
+        let (new, old) = (std::time::Duration::ZERO, crate::shared::FACE_LASTS);
+        // No Gnomon: ours asks at once.
+        let r = ask(10, new);
+        assert!(!shared.faced() && !shared.finger_there(&r));
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let (mut here, there) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::scope(|s| {
+            let serves = s.spawn(|| serve(there, &shared, &tx, |_, _| true));
+            let mut answers = BufReader::new(here.try_clone().unwrap()).lines().map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap());
+            let mut says = |line: Value| {
+                writeln!(here, "{line}").unwrap();
+                answers.next().unwrap()
+            };
+            let word = says(json!({"op": "hello"}))["word"].clone();
+            // Gnomon runs and says nothing of its card yet: ours waits, and comes when that lasts.
+            let r = ask(11, new);
+            assert!(shared.faced() && shared.finger_there(&r));
+            let r = ask(11, old);
+            assert!(!shared.faced() && !shared.finger_there(&r));
+            let mut card = |r: &crate::shared::Review, finger: bool| {
+                assert_eq!(says(json!({"op": "face", "word": word, "review": r.id.to_string(), "finger": finger}))["ok"], true);
+                (shared.faced(), shared.finger_there(r))
+            };
+            assert_eq!(card(&r, true), (false, false), "it comes too late: the question does not change hands twice");
+            let r = ask(12, old);
+            // Something lies over it for a moment, or the slip opens and the card moves into it.
+            assert_eq!([true, false, false, true, false].map(|f| card(&r, f)), [(true, true); 5]);
+            std::thread::sleep(crate::shared::FACE_LASTS);
+            card(&ask(13, new), false);
+            let r = ask(13, old);
+            assert_eq!(card(&r, false), (true, false), "it shows it and can not take the finger");
+            assert_eq!(card(&r, true), (false, false), "then ours has it");
+            card(&ask(14, old), true);
+            here.shutdown(std::net::Shutdown::Both).unwrap();
+            serves.join().unwrap();
+        });
+        let r = ask(14, old);
+        assert!(shared.finger_there(&r) && shared.faced(), "the connection is made again");
+        shared.face.lock().as_mut().unwrap().0 -= crate::shared::FACE_LASTS;
+        assert!(!shared.finger_there(&r) && !shared.faced(), "it is gone");
+        // Gnomon gives a task: ours stays away from the first moment, with no word of its card yet.
+        shared.gnomon_shows();
+        let r = ask(15, new);
+        assert!(shared.finger_there(&r) && shared.faced());
+        shared.face.lock().as_mut().unwrap().0 -= crate::shared::FACE_LASTS;
+        assert!(!shared.finger_there(&r) && !shared.faced(), "it never came");
     }
 
     #[cfg(target_os = "macos")]
@@ -1050,6 +1138,15 @@ mod tests {
         assert_eq!(status()["paused_why"], "mouse");
         assert!(!go(&json!("0")) && !go(&Value::Null) && rx.try_recv().is_err());
         assert!(go(&id) && matches!(rx.try_recv(), Ok(AgentCmd::Resume)));
+        // “Go on” is no yes to the pointer and the keys, and that yes lets no paused task go on.
+        let drive = |task: &Value, allow: Value| resume(&shared, &tx, &json!({"op": "drive", "task": task, "allow": allow}))["ok"] == true;
+        assert!(!drive(&id, json!(true)) && rx.try_recv().is_err());
+        shared.needs_drive.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(status()["paused_why"], "drive");
+        assert!(!go(&id) && !drive(&json!("0"), json!(true)) && !drive(&id, Value::Null) && rx.try_recv().is_err());
+        assert!(drive(&id, json!(true)) && matches!(rx.try_recv(), Ok(AgentCmd::Drive(true))));
+        assert!(drive(&id, json!(false)) && matches!(rx.try_recv(), Ok(AgentCmd::Drive(false))));
+        shared.needs_drive.store(false, std::sync::atomic::Ordering::SeqCst);
         shared.run_begins();
         assert!(!go(&id), "another task");
 

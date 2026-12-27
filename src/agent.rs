@@ -44,6 +44,8 @@ pub enum AgentCmd {
     Stop,
     /// Continue after a takeover.
     Resume,
+    /// Whether a task in the background may use the owner's pointer and keys from here on: only `bridge` sends this, for Gnomon.
+    Drive(bool),
     /// The user's yes and no, with the number of the question they answer (`Review::id`).
     ApproveReview(u64),
     /// The same, and Gnomon's own card took the owner's finger or password for it: only `bridge` sends this.
@@ -326,6 +328,8 @@ struct Kept {
     lost: u32,
     /// How often it tried something else with a private window in front.
     private_tries: u32,
+    /// How often a step in the background needed the pointer or a key. From the second on the owner is asked, once.
+    needed_drive: u32,
 }
 
 impl Kept {
@@ -334,7 +338,7 @@ impl Kept {
     fn before(&mut self, cmd: &AgentCmd, asked: bool) -> bool {
         let same = match cmd {
             AgentCmd::Message(_) => asked,
-            AgentCmd::Resume | AgentCmd::ApproveReview(_) | AgentCmd::FingerReview(_) | AgentCmd::CancelReview(_) => true,
+            AgentCmd::Resume | AgentCmd::Drive(_) | AgentCmd::ApproveReview(_) | AgentCmd::FingerReview(_) | AgentCmd::CancelReview(_) => true,
             _ => false,
         };
         if !same {
@@ -2406,7 +2410,15 @@ impl Agent {
         if let Some(r) = self.live_before(call) {
             return r;
         }
-        let r = self.execute_inner(call);
+        let mut r = self.execute_inner(call);
+        if ax::background().is_some() && r.0.contains(guard::NEEDS_DRIVE) {
+            self.kept.needed_drive += 1;
+            match self.kept.needed_drive {
+                1 => {}
+                2 => r = self.ask_drive(),
+                _ => r.0 = guard::NO_DRIVE.into(),
+            }
+        }
         self.live_after(call, &r.0);
         let entry = crate::timings::Entry {
             at: crate::timings::now(),
@@ -2888,8 +2900,8 @@ impl Agent {
         if at.as_ref().is_some_and(|(f, ..)| !ax::takes_text(&f.role)) {
             return Ok((place::NO_BOX.into(), After::Continue));
         }
-        let held = at.as_ref().and_then(|(_, held, _)| held.clone()).unwrap_or_default();
-        if ax::background().is_some() && !self.ctl_mut()?.know.all_mine(&held) {
+        let mine = at.as_ref().and_then(|(_, held, _)| held.as_deref()).is_some_and(|held| self.ctl.as_ref().is_some_and(|c| c.know.all_mine(held)));
+        if ax::background().is_some() && !mine {
             return Err(NotDone(guard::THEIRS.into()).into());
         }
         let first = self.kept.placed_in.clone().filter(|(b, _)| at.as_ref().is_some_and(|(now, ..)| place::same_box(b, now)));
@@ -3212,8 +3224,9 @@ impl Agent {
                     if !ax::takes_text(&to.role) {
                         return Err(NotDone(NO_BOX.into()).into());
                     }
-                    let held = to.held.clone().unwrap_or_default();
-                    if !self.ctl_mut()?.know.all_mine(&held) {
+                    // One that cannot be read can hold a text of the owner.
+                    let mine = to.held.as_deref().is_some_and(|held| self.ctl.as_ref().is_some_and(|c| c.know.all_mine(held)));
+                    if !mine {
                         return Err(NotDone(guard::THEIRS.into()).into());
                     }
                     let (draft, end) = place::draft(text);
@@ -3665,11 +3678,58 @@ impl Agent {
                     self.shared.request_stop()
                 }
                 AgentCmd::Resume => self.shared.takeover.store(false, Ordering::SeqCst),
-                AgentCmd::ApproveReview(_) | AgentCmd::FingerReview(_) | AgentCmd::CancelReview(_) | AgentCmd::Live(_) => {}
+                AgentCmd::ApproveReview(_) | AgentCmd::FingerReview(_) | AgentCmd::CancelReview(_) | AgentCmd::Drive(_) | AgentCmd::Live(_) => {}
                 // Another app's task never joins the user's (the bridge refuses while one runs; this covers a race).
                 other @ (AgentCmd::FromApp(..) | AgentCmd::Probe(..)) => self.defer(other),
             }
         }
+    }
+
+    /// Asks the owner for the pointer and the keys, for the rest of this task only. A yes brings its window to the front. It is no
+    /// yes to a step: each one that sends still asks.
+    fn ask_drive(&mut self) -> (String, After) {
+        let limit = Duration::from_secs_f32(self.shared.config.read().behavior.owner_wait_secs.max(1.0));
+        self.shared.needs_drive.store(true, Ordering::SeqCst);
+        self.shared.set_status(Status::Paused);
+        self.shared.push_feed(FeedKind::System, "This task needs your pointer and keys to go on.");
+        let asked = Instant::now();
+        let yes = loop {
+            if self.shared.stop_requested() || asked.elapsed() >= limit {
+                break false;
+            }
+            match self.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(AgentCmd::Drive(yes)) => break yes,
+                Ok(AgentCmd::Message(t) | AgentCmd::Chat(t)) => {
+                    self.pending.push(t);
+                    break false;
+                }
+                Ok(AgentCmd::Stop | AgentCmd::NewSession) => self.shared.request_stop(),
+                Ok(other) => self.defer(other),
+                Err(_) => {}
+            }
+        };
+        self.shared.needs_drive.store(false, Ordering::SeqCst);
+        self.shared.set_status(Status::Thinking);
+        if self.shared.stop_requested() {
+            return ("stopped by the user".into(), After::Interrupt);
+        }
+        if !yes {
+            return (guard::NO_DRIVE.into(), After::Continue);
+        }
+        let (task, app) = (ax::background().flatten(), crate::apps::front());
+        ax::work_in_background(None);
+        if let (Some((pid, window)), Some(app)) = (task, app) {
+            crate::apps::activate(&app);
+            ax::raise(pid, window);
+            crate::apps::wait_front(&app, Duration::from_millis(1500));
+        }
+        if let Some(c) = &self.ctl {
+            let (x, y) = c.cursor();
+            self.shared.set_agent_pos(x, y);
+        }
+        self.shared.agent_cursor_visible.store(true, Ordering::SeqCst);
+        self.log("system", "the user lets it drive");
+        (guard::DRIVES.into(), After::Continue)
     }
 
     /// The user took the mouse. Wait for Resume, a new message, or Stop.

@@ -4,7 +4,7 @@
 use crate::config::Config;
 use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -263,8 +263,14 @@ pub struct Shared {
     pub face: Mutex<Option<(Instant, String)>>,
     /// Whether that card takes the owner's finger itself: then no window of macOS opens for it.
     pub face_takes_finger: AtomicBool,
+    /// How many connections of Gnomon's own app are open, after their `hello`.
+    pub linked: AtomicUsize,
+    /// The question that our own card asks, for Gnomon's did not. It stays ours to its end.
+    pub asks: AtomicU64,
     /// The next task of another app works in the background: in this window, or in the one of the app that it opens.
     pub background: Mutex<Option<Option<u32>>>,
+    /// That task waits for the owner: it needs their pointer and keys to go on.
+    pub needs_drive: AtomicBool,
     /// The question that waits, by its number, in one short sentence for the card.
     pub short: Mutex<(u64, String)>,
     /// The same question in its parts, for a card that shows the text to send and little else. Null: only the whole question
@@ -322,7 +328,10 @@ impl Shared {
             stopped_by: Mutex::new(""),
             face: Mutex::new(None),
             face_takes_finger: AtomicBool::new(false),
+            linked: AtomicUsize::new(0),
+            asks: AtomicU64::new(0),
             background: Mutex::new(None),
+            needs_drive: AtomicBool::new(false),
             short: Mutex::new((0, String::new())),
             card: Mutex::default(),
             runs: AtomicU64::new(0),
@@ -435,11 +444,39 @@ impl Shared {
         self.running.store(true, Ordering::SeqCst);
     }
 
-    /// Whether Gnomon shows all that our own card would: then ours is not drawn. A question that is not on its card is.
+    /// Whether Gnomon shows all that our own card would: then ours is not drawn.
     pub fn faced(&self) -> bool {
-        self.face.lock().as_ref().is_some_and(|(at, review)| {
-            at.elapsed() < FACE_LASTS && !matches!(&*self.status.lock(), Status::Review(r) if r.id.to_string() != *review)
-        })
+        let status = self.status();
+        if let Status::Review(r) = &status { !self.asks_itself(r) } else { self.card().is_some() }
+    }
+
+    /// The question that Gnomon's card shows (“” for none), while it says that it is there.
+    fn card(&self) -> Option<String> {
+        self.face.lock().as_ref().filter(|(at, _)| at.elapsed() < FACE_LASTS).map(|(_, id)| id.clone())
+    }
+
+    /// Whether our own card asks this question. While Gnomon runs it is Gnomon's to ask, from its first moment: ours came up
+    /// before it, and then the two took the scanner from each other (2026-12-27). Ours comes when it does not stand on
+    /// Gnomon's card within [`FACE_LASTS`], or no more for so long, and then keeps the question.
+    pub fn asks_itself(&self, r: &Review) -> bool {
+        let card = self.card();
+        let there = card.is_some() || self.linked.load(Ordering::SeqCst) > 0;
+        let gnomons = card.is_some_and(|id| id == r.id.to_string()) || there && r.started.elapsed() < FACE_LASTS;
+        self.keeps(r, gnomons)
+    }
+
+    fn keeps(&self, r: &Review, gnomons: bool) -> bool {
+        if !gnomons {
+            self.asks.store(r.id, Ordering::SeqCst);
+        }
+        self.asks.load(Ordering::SeqCst) == r.id
+    }
+
+    /// Gnomon gave the task, so its card comes: from the first moment ours is not drawn, and our finger window stays away. When
+    /// it says nothing for [`FACE_LASTS`], ours comes.
+    pub fn gnomon_shows(&self) {
+        *self.face.lock() = Some((Instant::now(), String::new()));
+        self.face_takes_finger.store(true, Ordering::SeqCst);
     }
 
     /// Whether a card of Gnomon's app that takes the finger is on the screen.
@@ -447,11 +484,10 @@ impl Shared {
         self.face_takes_finger.load(Ordering::SeqCst) && self.face.lock().as_ref().is_some_and(|(at, _)| at.elapsed() < FACE_LASTS)
     }
 
-    /// Whether our own finger window stays away: Gnomon's card shows this very question and takes the finger for it, or it is
-    /// on the screen and this question is so new that it can still come on it.
+    /// Whether our own finger window stays away: Gnomon's card asks this question and takes the finger for it, or it is so new
+    /// that it can still do so.
     pub fn finger_there(&self, review: &Review) -> bool {
-        let card = self.face.lock().as_ref().filter(|(at, _)| at.elapsed() < FACE_LASTS).map(|(_, id)| *id == review.id.to_string());
-        self.face_takes_finger.load(Ordering::SeqCst) && card.is_some_and(|shows| shows || review.started.elapsed() < FACE_LASTS)
+        !self.asks_itself(review) && !self.keeps(review, self.takes_finger() || review.started.elapsed() < FACE_LASTS)
     }
 
     /// The task works in `window` now. Gnomon's sheet or Docklane's panel can have the keyboard for a moment (a task
