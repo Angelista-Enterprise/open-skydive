@@ -347,14 +347,31 @@ const LOOKUP_FIELD_WORDS: &[&str] = &["search", "find", "filter", "jump", "looku
 /// The same outside a web page: in one, a field with such a name is part of a form.
 const PLACE_FIELD_WORDS: &[&str] = &["address", "url", "location", "adres", "locatie"];
 
-/// Whether a text box of that name only looks something up. `page`: it is in a web page. `chat`: in a chat app, where the box
-/// has the name of the chat: “Message #search-team” sends, so there only a name that begins so is a search.
+/// All that a search box of a chat app says. Any other word there can be the name of a chat, as in “Search team”.
+const SEARCH_NAME_WORDS: &[&str] = &[
+    "messages", "berichten", "chat", "chats", "people", "channels", "conversation", "conversations", "contacts", "files", "dms", "names", "everything",
+    "everywhere", "anything", "personen", "mensen", "kanalen", "gesprek", "gesprekken", "contacten", "bestanden", "alles", "quick", "global", "new", "start",
+    "a", "an", "all", "and", "for", "here", "in", "more", "of", "or", "the", "to", "een", "en", "het", "je", "naar", "nieuw", "cmd", "ctrl", "e", "f", "g", "k",
+    "microsoft", "facebook", "google",
+];
+
+/// Whether a text box of that name only looks something up. `page`: it is in a web page. `chat`: in a chat app, where a
+/// message box can have the name of its chat: “Message #search-team” sends.
 fn looks_up(name: &str, page: bool, chat: bool) -> bool {
     let words = words(name);
-    let looks = |w: &String| LOOKUP_FIELD_WORDS.contains(&w.as_str()) || w.starts_with("zoek") || !page && PLACE_FIELD_WORDS.contains(&w.as_str());
-    let first = words.iter().position(looks);
-    let sends = words.iter().position(|w| COMPOSER_WORDS.contains(&w.as_str()));
-    !name.trim_start().starts_with(['#', '@']) && first.is_some_and(|at| at < sends.unwrap_or(usize::MAX) && (at == 0 || !chat))
+    let is = |list: &[&str], w: &String| list.contains(&w.as_str());
+    // “Berichten zoeken” looks for messages, “Bericht aan zoekteam” is one.
+    let sends = |w: &String| is(COMPOSER_WORDS, w) && !is(&["messages", "berichten", "chat"], w);
+    if name.trim_start().starts_with(['#', '@']) {
+        return false;
+    }
+    if chat {
+        let looks = |w: &String| is(LOOKUP_FIELD_WORDS, w);
+        let known = |w: &String| looks(w) || is(SEARCH_NAME_WORDS, w) || is(CHAT_APPS, w);
+        return words.iter().any(looks) && words.iter().all(known);
+    }
+    let looks = |w: &String| is(LOOKUP_FIELD_WORDS, w) || w.starts_with("zoek") || !page && is(PLACE_FIELD_WORDS, w);
+    words.iter().position(looks).is_some_and(|at| !words[..at].iter().any(sends))
 }
 
 /// Labels of fields where Return sends what is in them.
@@ -709,7 +726,10 @@ impl Target {
     /// The app the rules go by. The web page of a chat app counts as that app.
     fn kind(&self) -> Option<&str> {
         let site = words(self.site.as_deref().unwrap_or_default());
-        CHAT_APPS.iter().copied().find(|a| self.page && site.iter().any(|w| w == a)).or(Some(self.app.as_str()).filter(|a| !a.is_empty()))
+        let chat = CHAT_APPS.iter().copied().find(|a| self.page && site.iter().any(|w| w == a));
+        // Return sends there too, in a box that can be named “Aa”.
+        let other = self.page && (site.starts_with(&["chat".into(), "google".into()]) || site.contains(&"facebook".to_string()));
+        chat.or(other.then_some("messenger")).or(Some(self.app.as_str()).filter(|a| !a.is_empty()))
     }
 
     /// A terminal, also the one of an editor.
@@ -743,46 +763,49 @@ impl Target {
     }
 
     fn looks_up(&self, page: bool) -> bool {
-        looks_up(&self.name, page, chat_app(self.kind())) && !self.named_as_its_chat()
+        looks_up(&self.name, page, chat_app(self.kind()))
     }
 
-    /// A box of a chat app with the name of the chat that is open: “Search team”.
-    fn named_as_its_chat(&self) -> bool {
-        let (name, title) = (words(&self.name), words(self.title()));
-        chat_app(self.kind()) && text_entry(&self.role) && self.role != "AXSearchField" && name.len() > 1 && name.iter().all(|w| title.contains(w))
-    }
-
-    /// The title of its window. Slack writes the chat first, then the workspace and its own name.
-    fn title(&self) -> &str {
+    /// The chat in the title of its window: its first part that is not the app or “Chat”. The parts after it can name a
+    /// workspace, or the profile of the browser.
+    fn chat_of_title(&self) -> String {
         let title = self.screen.split_once(" | ").map_or("", |(_, t)| t);
-        let slack = [&*self.app, self.site.as_deref().unwrap_or_default()].iter().any(|s| s.to_lowercase().contains("slack"));
-        if slack { title.split(" - ").next().unwrap_or(title) } else { title }
+        let app = |part: &str| matches!(part, "" | "chat" | "chats" | "telegram web" | "telegram desktop") || CHAT_APPS.contains(&part);
+        let title = [" | ", " \u{2013} ", " \u{2014} ", " \u{2022} ", " \u{b7} "].iter().fold(title.to_string(), |t, cut| t.replace(cut, " - "));
+        title.split(" - ").find(|part| !app(&words(part).join(" "))).unwrap_or_default().into()
     }
 
-    /// The chat that the box itself names: “Message to Mira Bakker”, “Reply to #box”.
-    fn chat_of_box(&self) -> Option<Vec<String>> {
-        // What stands there when it names no one.
-        const NO_ONE: &[&str] = &["thread", "draad", "body", "text", "input", "box", "field", "composer", "editor", "here", "area"];
-        let marked = self.name.find(['#', '@']).map(|at| words(&self.name[at..]));
-        let rest = marked.or_else(|| {
-            let words = words(&self.name);
-            let at = words.iter().position(|w| COMPOSER_WORDS.contains(&w.as_str()))?;
-            let to = words[at + 1..].iter().position(|w| matches!(w.as_str(), "to" | "aan" | "naar" | "in"));
-            to.map(|to| words[at + to + 2..].to_vec()).or_else(|| (at == 0).then(|| words[1..].to_vec()))
-        })?;
-        rest.first().is_some_and(|w| !NO_ONE.contains(&w.as_str())).then_some(rest)
+    /// The chat that the box itself names: “Message to Mira Bakker”, “#box”. None: it names no one.
+    fn chat_of_box(&self) -> Option<String> {
+        const NO_ONE: &[&str] = &[
+            "", "aa", "message", "messages", "imessage", "sms", "text message", "text message sms", "new message", "type a message", "type a new message",
+            "type a message here", "write a message", "enter a message", "send a message", "message input", "message body", "reply", "reply to thread",
+            "reply in thread", "write a reply", "bericht", "nieuw bericht", "typ een bericht", "typ een nieuw bericht", "schrijf een bericht",
+            "stuur een bericht", "sms bericht", "antwoord", "antwoorden", "antwoord in thread",
+        ];
+        const HEADS: &[&str] = &[
+            "message to ", "message ", "send a message to ", "type a message to ", "write a message to ", "write to ", "reply to ", "reply to thread in ",
+            "bericht aan ", "bericht naar ", "stuur een bericht aan ", "stuur een bericht naar ", "antwoord aan ", "nachricht an ",
+        ];
+        let name = folded(&self.name);
+        if NO_ONE.contains(&&*words(&name).join(" ")) {
+            return None;
+        }
+        let head = HEADS.iter().filter(|h| name.starts_with(**h)).map(|h| h.len()).max().unwrap_or(0);
+        Some(name[head..].into())
     }
 
-    /// Whether this is the chat that the owner named: the box says so, or when it names none, the title of its window.
-    fn is_chat(&self, place: &Place, apps: &[&str]) -> bool {
+    fn is_app(&self, place: &Place, apps: &[&str]) -> bool {
         let flat = |s: &str| format!(" {}", words(s).join(" "));
         // The app of Apple has another name in each language, and one id.
         let messages = matches!(&*place.app.trim().to_lowercase(), "messages" | "imessage" | "berichten" | "sms");
-        let app = flat(if messages { "MobileSMS" } else { &place.app });
-        let own: Vec<String> = apps.iter().flat_map(|a| words(a)).collect();
-        let name: Vec<String> = words(&place.name).into_iter().filter(|w| !own.contains(w)).collect();
-        let there = self.chat_of_box().unwrap_or_else(|| words(self.title()));
-        !words(&place.app).is_empty() && apps.iter().any(|a| flat(a).contains(&app)) && !name.is_empty() && name.iter().all(|w| there.contains(w))
+        let there = |app: &str| apps.iter().any(|a| flat(a).contains(&flat(app)));
+        !words(&place.app).is_empty() && there(&place.app) || messages && there("MobileSMS")
+    }
+
+    /// Whether this is the chat that the owner named: the box says so, or when it names none, the title of its window.
+    fn is_chat(&self, place: &Place) -> bool {
+        same_chat(&place.name, &self.chat_of_box().unwrap_or_else(|| self.chat_of_title()))
     }
 
     /// Whether a drop here is still the one that was judged before the drag. Not by its place: the Dock makes an icon larger
@@ -885,7 +908,7 @@ impl Target {
 
     /// Whether Return sends what is typed here. In a browser it can when nothing says what has the keyboard.
     pub fn sends_typed(&self) -> bool {
-        self.role.is_empty() && crate::apps::is_browser(&self.app) || message_box(Some((&self.role, &self.name)), self.kind()) || self.named_as_its_chat()
+        self.role.is_empty() && crate::apps::is_browser(&self.app) || message_box(Some((&self.role, &self.name)), self.kind())
     }
 
     /// Why `combo` sends, posts or deletes something here. None for an ordinary key.
@@ -1134,9 +1157,9 @@ pub fn unseen(window: &str, to: &Target, never: &[String]) -> Option<String> {
 }
 
 /// Apps, and the sites that begin so, where a task leaves no text on disk: the owner's messages, mail and notes.
-const UNWRITTEN: [&str; 16] = [
+const UNWRITTEN: [&str; 17] = [
     "WhatsApp", "Slack", "Messages", "MobileSMS", "Mail", "Outlook", "Notes", "wa.me", "Telegram", "Gmail", "Fastmail", "iCloud", "Teams", "Discord", "Signal",
-    "Messenger",
+    "Messenger", "chat.google",
 ];
 
 /// Whether nothing of a task is written down once it is there: `what` is an app, its bundle id, a site, or the task.
@@ -1151,6 +1174,30 @@ pub struct Place {
     pub name: String,
 }
 
+/// A name to compare: one way to write an accent and an apostrophe.
+fn folded(name: &str) -> String {
+    #[cfg(target_os = "macos")]
+    let name = objc2_foundation::NSString::from_str(name).precomposedStringWithCanonicalMapping().to_string();
+    name.to_lowercase().replace(['\u{2018}', '\u{2019}', '\u{2bc}', '`'], "'").trim().into()
+}
+
+/// Whether `chat` is the one that the owner calls `named`: the same words, or the first name of one person. Not a group with
+/// more names, and not “box-484-clients” for “box-484”. The card shows the whole name before anything is sent.
+fn same_chat(named: &str, chat: &str) -> bool {
+    let (named, mut chat) = (folded(named), folded(chat));
+    for mark in ["(dm)", "(channel)", "(private channel)", "(kanaal)", "(chat)"] {
+        chat = chat.trim_end_matches(mark).trim_end().into();
+    }
+    let name = words(&named);
+    if name.is_empty() || name == words(&chat) {
+        return !name.is_empty();
+    }
+    let group = chat.contains([',', '&', '+', ';', '/', '#']) || chat.split_whitespace().any(|w| matches!(w, "and" | "en" | "und"));
+    let person = !named.contains(|c: char| c.is_ascii_digit() || matches!(c, '#' | '_'));
+    let parts: Vec<&str> = chat.split_whitespace().collect();
+    person && !group && (1..parts.len()).any(|n| words(&parts[..n].join(" ")) == name)
+}
+
 /// What a task of another app misses, as `needs` in its status: the owner has to say where, or it cannot be done yet.
 pub const WHERE: &str = "place";
 pub const NOT_HERE: &str = "not_here";
@@ -1162,18 +1209,25 @@ const NOT_YET: [&str; 6] = ["Mail", "Outlook", "Notes", "Gmail", "Fastmail", "iC
 /// The last word on a text of another app's task in a private app, whatever the model says: it goes in a search box, or in
 /// the chat that the owner named. Else why not. `apps`: the ids of the app there.
 pub fn misplaced(input: Input, to: &Target, apps: &[String], place: Option<&Place>) -> Option<&'static str> {
+    let key = |combo: &str| matches!(input, Input::Key(k) if pressed(k) == pressed(combo));
+    let returns = matches!(input, Input::Key(k) if pressed(k).is_some_and(|(_, k)| k == Key::Return));
     let text = match input {
         Input::Press(_) => pastes(&to.name),
         Input::Drop => true,
         Input::Over => false,
-        _ => crate::control::types(input),
+        // It puts back what Ctrl+K cut.
+        _ => crate::control::types(input) || key("ctrl+y"),
     };
-    if let Input::Text(t) = input
-        && !to.page
-        && crate::apps::is_browser(&to.app)
-        && let Some(why) = written_in(t)
-    {
-        return Some(why);
+    // The bar of a browser: an address that brings its own text, whole now or when Return opens it.
+    if !to.page && crate::apps::is_browser(&to.app) {
+        let address = if let Input::Text(t) = input { Some(t) } else { to.held.as_deref().filter(|_| returns) };
+        if let Some(why) = address.and_then(written_in) {
+            return Some(why);
+        }
+    }
+    // A page that cannot say where it is can be a private one.
+    if to.unread && (text || returns) && !to.searches() {
+        return Some(WHERE);
     }
     if !text || to.searches() && !matches!(input, Input::Drop) {
         return None;
@@ -1187,18 +1241,22 @@ pub fn misplaced(input: Input, to: &Target, apps: &[String], place: Option<&Plac
     if listed_in(&NOT_YET) {
         return Some(NOT_HERE);
     }
-    (!place.is_some_and(|p| to.is_chat(p, &all))).then_some(WHERE)
+    // The name itself goes in the box where the person is chosen.
+    let name = |p: &Place| matches!(input, Input::Text(t) if words(&folded(t)) == words(&folded(&p.name)));
+    (!place.is_some_and(|p| to.is_app(p, &all) && (to.is_chat(p) || name(p)))).then_some(WHERE)
 }
 
 /// Why an address is not opened for another app's task: it puts a text in a private place by itself.
 pub fn written_in(url: &str) -> Option<&'static str> {
-    let url = url.trim().to_lowercase();
+    let decoded = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned();
+    let (url, whole) = (url.trim().to_lowercase(), decoded(&decoded(url)).trim().to_lowercase());
     if url.starts_with("mailto:") {
         return Some(NOT_HERE);
     }
     let sites = crate::links::sites(&url);
     let on = |names: &[&str]| sites.iter().any(|s| listed(s, &names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).is_some());
-    let writes = ["compose", "view=cm", "body=", "text=", "subject=", "su=", "message="].iter().any(|w| url.contains(w));
+    let field = |p: &str| p.split_once('=').is_some_and(|(k, v)| !v.is_empty() && matches!(k, "body" | "text" | "subject" | "su" | "message"));
+    let writes = ["compose", "view=cm", "mailto", "t.me/share"].iter().any(|w| whole.contains(w)) || whole.split(['?', '&', '#']).any(field);
     let chat = on(&UNWRITTEN) || sites.iter().any(|s| s == "t.me" || s == "m.me");
     (writes && chat).then(|| if on(&NOT_YET) { NOT_HERE } else { WHERE })
 }

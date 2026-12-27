@@ -386,7 +386,7 @@ fn the_hands_do_nothing_in_an_app_or_page_of_the_owner_s_list() {
 #[test]
 fn a_bare_key_of_another_app_is_judged_with_an_exact_text_too() {
     let (mut a, tx) = agent(Screen { app: "Notes", bundle: "com.apple.Notes", focus: boxed("AXTextArea", "", ""), ..Screen::default() });
-    let task = |task: &str, said: &str| AgentCmd::FromApp(place::ask(task, said, "the lid"), Some(place::Exact("the lid".into())));
+    let task = |task: &str, said: &str| AgentCmd::FromApp(place::ask(task, said, "the lid"), Some(place::Exact("the lid".into())), None);
     for (t, said, unsure) in [
         ("press enter", "", true),
         ("press cmd enter", "send it", true),
@@ -401,7 +401,7 @@ fn a_bare_key_of_another_app_is_judged_with_an_exact_text_too() {
     let ((said, _), asked) = with_owner(&mut a, &tx, None, |a| a.execute_inner(&call("key", json!({"combo": "enter"}))));
     assert!(said.starts_with("not run: ") && asked[0].waits && hands(&a).is_empty(), "{said}");
     // Without one the shortcut itself gives it to the model.
-    let bare = AgentCmd::FromApp("press enter".into(), None);
+    let bare = AgentCmd::FromApp("press enter".into(), None, None);
     a.begin(&bare);
     assert!(!a.unsure);
     assert!(!a.instant("press enter", true));
@@ -442,7 +442,7 @@ fn a_counter_in_the_title_does_not_cost_the_owner_s_yes() {
 fn text_of_an_earlier_task_counts_only_in_the_window_it_was_typed_in() {
     let on = |window| Screen { window, under: el("AXButton", "Reply"), ..page(SHOP, "AXTextArea", "Text") };
     let (mut a, tx) = agent(on(5));
-    let new = |a: &mut Agent| a.begin(&AgentCmd::FromApp("click Reply".into(), None));
+    let new = |a: &mut Agent| a.begin(&AgentCmd::FromApp("click Reply".into(), None, None));
     let asks = |a: &mut Agent| !with_owner(a, &tx, Some(false), |a| a.execute_inner(&click())).1.is_empty();
     new(&mut a);
     assert!(!asks(&mut a), "nothing typed");
@@ -506,7 +506,7 @@ fn a_shortcut_that_deletes_and_a_button_with_no_name_wait_for_a_yes() {
     // The words of another app, typed at once, are a draft too.
     let (mut a, tx) = agent(Screen { under: el("AXButton", "Comment"), ..page(SHOP, "AXTextArea", "Text") });
     assert!(a.instant("type hello Mira", true) && !hands(&a).is_empty());
-    a.begin(&AgentCmd::FromApp("click Comment".into(), None));
+    a.begin(&AgentCmd::FromApp("click Comment".into(), None, None));
     assert_eq!(with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&click())).1.len(), 1);
 }
 
@@ -794,7 +794,7 @@ fn after_a_no_the_same_button_is_not_asked_again_until_the_owner_speaks() {
     assert_eq!([asks(&mut a, &click()), asks(&mut a, &click())], [1, 0]);
     show(Screen { under: el("AXButton", "Delete"), ..slack() });
     assert_eq!(asks(&mut a, &click()), 1, "another button");
-    a.begin(&AgentCmd::FromApp("send it".into(), None));
+    a.begin(&AgentCmd::FromApp("send it".into(), None, None));
     assert!(!a.kept.no_again);
     let full = |text: &str| Screen { under: el("AXButton", "Send"), focus: boxed("AXTextArea", "Message to Mira Bakker", text), ..slack() };
     show(full("BOX-484 is done"));
@@ -802,7 +802,7 @@ fn after_a_no_the_same_button_is_not_asked_again_until_the_owner_speaks() {
     assert!(a.kept.no_again);
     show(full("BOX-484 is late"));
     assert_eq!(asks(&mut a, &key("enter")), 1, "another text");
-    a.begin(&AgentCmd::FromApp("send it".into(), None));
+    a.begin(&AgentCmd::FromApp("send it".into(), None, None));
     assert_eq!(asks(&mut a, &click()), 1, "another task");
     assert!(did(&a).is_empty());
 }
@@ -813,7 +813,7 @@ fn a_send_with_no_text_goes_back_to_the_model_once() {
     let (mut a, tx) = agent(slack());
     let mut asks = |new_task: bool, on: Screen| {
         if new_task {
-            a.begin(&AgentCmd::FromApp("send it".into(), None));
+            a.begin(&AgentCmd::FromApp("send it".into(), None, None));
             a.repeats.user_asked("send BOX-484 is done to Mira");
         }
         show(on);
@@ -842,7 +842,7 @@ fn a_second_send_of_the_same_text_says_so_also_in_another_task() {
     let full = |text: &str| Screen { under: el("AXButton", "Send"), focus: boxed("AXTextArea", "Message to Mira Bakker", text), ..slack() };
     let (mut a, tx) = agent(full("BOX-484 is done"));
     let mut asks = |text: &str, yes: bool, step: &ToolCall| {
-        a.begin(&AgentCmd::FromApp("send it".into(), None));
+        a.begin(&AgentCmd::FromApp("send it".into(), None, None));
         show(full(text));
         with_owner(&mut a, &tx, Some(yes), |a| a.execute_inner(step)).1.remove(0).description.starts_with("AGAIN, you said yes to this text here at ")
     };
@@ -1048,7 +1048,7 @@ fn a_page_whose_address_cannot_be_read_asks_once() {
     // The yes was to the page, not to a send in it.
     show(Screen { under: el("AXButton", "Send"), ..on(6, "AXTextArea") });
     assert_eq!(with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&click())).1.len(), 1);
-    a.begin(&AgentCmd::FromApp("look again".into(), None));
+    a.begin(&AgentCmd::FromApp("look again".into(), None, None));
     assert_eq!(with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&key("tab"))).1.len(), 1, "the next task");
 }
 
@@ -1397,7 +1397,7 @@ fn a_step_that_went_out_is_not_asked_again_at_once() {
     assert_eq!(go(true), (false, Some(false)), "another button");
     show(on("Approve"));
     assert_eq!(go(true), (false, Some(true)), "it means it, and the question says so");
-    a.begin(&AgentCmd::FromApp("approve it".into(), None));
+    a.begin(&AgentCmd::FromApp("approve it".into(), None, None));
     assert_eq!(with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&click())).1.len(), 1, "another task");
 }
 
@@ -1625,14 +1625,14 @@ fn with_confirm_sends_off_a_send_only_counts_down() {
 fn a_question_shows_the_exact_text_and_the_feed_only_names_it() {
     let text = "Hi Mira, BOX-484 is ready";
     let (mut a, tx) = agent(Screen { focus: boxed("AXTextArea", "Message to Mira Bakker", text), ..slack() });
-    a.begin(&AgentCmd::FromApp(place::ask("send it to Mira", "", text), Some(place::Exact(text.into()))));
+    a.begin(&AgentCmd::FromApp(place::ask("send it to Mira", "", text), Some(place::Exact(text.into())), None));
     let (_, asked) = with_owner(&mut a, &tx, Some(true), |a| [a.execute_inner(&typed("EXACT_TEXT")), a.execute_inner(&key("enter"))]);
     let given = place::given(text);
     assert!(asked.len() == 1 && asked[0].description.contains(text) && !asked[0].description.contains(&given), "{asked:?}");
     // A chat: macOS keeps the words of its finger window in its own log.
     let touched = crate::touch::made_up::asked();
     assert!(touched.len() == 1 && !touched[0].contains("Mira") && !touched[0].contains("BOX-484"), "{touched:?}");
-    a.defer(AgentCmd::FromApp(place::ask("send it to Mira", "", text), Some(place::Exact(text.into()))));
+    a.defer(AgentCmd::FromApp(place::ask("send it to Mira", "", text), Some(place::Exact(text.into())), None));
     let ui = a.shared.ui.lock();
     let feed: Vec<&str> = ui.feed.iter().map(|f| f.text.as_str()).collect();
     assert!(feed.iter().any(|f| f.contains(&given)) && feed.iter().any(|f| f.ends_with("send it to Mira")), "{feed:?}");
@@ -1646,7 +1646,7 @@ fn the_window_told_is_the_one_the_exact_text_is_in() {
     let note = |window, held: &str| Screen { app: "Notes", bundle: "com.apple.Notes", window, focus: boxed("AXTextArea", "", held), ..Screen::default() };
     let (mut a, _tx) = agent(note(41, "the lid"));
     a.shared.works_in(Some((Some(7), "com.apple.Safari".into())));
-    a.begin(&AgentCmd::FromApp("put it in the note".into(), Some(place::Exact("the lid".into()))));
+    a.begin(&AgentCmd::FromApp("put it in the note".into(), Some(place::Exact("the lid".into())), None));
     let (said, _) = a.execute_inner(&call("type_text", json!({"text": "EXACT_TEXT"})));
     let told = |a: &Agent| (a.shared.window.lock().clone(), *a.shared.placed.lock());
     let window = Some((Some(41), "com.apple.Notes".to_string()));
@@ -1681,7 +1681,7 @@ fn the_window_told_is_the_one_the_exact_text_is_in() {
         assert_eq!(told(&a).1, Some(is), "{went_on}");
     }
     // The next task works where it works.
-    a.begin(&AgentCmd::FromApp("open Safari".into(), None));
+    a.begin(&AgentCmd::FromApp("open Safari".into(), None, None));
     show(note(52, ""));
     a.note_window();
     assert_eq!(told(&a).0, Some((Some(52), "com.apple.Notes".into())));
@@ -1691,8 +1691,7 @@ fn the_window_told_is_the_one_the_exact_text_is_in() {
 /// task misses.
 fn sent_to(place: Option<(&str, &str)>, on: Screen, step: &ToolCall) -> (String, Vec<String>, Option<&'static str>) {
     let (mut a, tx) = agent(on);
-    *a.shared.next_place.lock() = place.map(|(app, name)| guard::Place { app: app.into(), name: name.into() });
-    a.begin(&AgentCmd::FromApp("put it there".into(), None));
+    a.begin(&AgentCmd::FromApp("put it there".into(), None, place.map(|(app, name)| guard::Place { app: app.into(), name: name.into() })));
     let ((said, _), _) = with_owner(&mut a, &tx, Some(true), |a| a.execute(step));
     let needs = *a.shared.needs.lock();
     // Whatever the model does then, nothing more goes out.
@@ -1744,6 +1743,53 @@ fn a_text_of_another_app_goes_only_to_the_chat_that_the_owner_named() {
     refused(mira, web("https://app.slack.com/client"), &text, guard::WHERE);
     goes(Some(("Slack", "general")), web("https://app.slack.com/client"), &text);
 
+    // A name inside another one, a group, and the first name of one person.
+    let there = |place, title: &str, label: &str, on: bool| {
+        let title = format!("{title} - puzzlebox-studio - Slack");
+        if on { goes(place, chat(&title, label), &text) } else { refused(place, chat(&title, label), &text, guard::WHERE) }
+    };
+    for (name, chat, on) in [
+        ("Mira Bakker", "Mira Bakker, Sam de Wit", false),
+        ("Mira", "Mira and Sam", false),
+        ("box-484", "box-484-clients", false),
+        ("BOX-484", "BOX-484 clients", false),
+        ("Bakker", "Mira Bakker", false),
+        ("Mira", "Mira's team", false),
+        ("mira", "Mira Bakker", true),
+        ("Sam d\u{2019}Arc", "Sam d'Arc", true),
+        ("Zoe\u{308}", "Zo\u{eb} (DM)", true),
+        ("Jan in 't Veld", "Jan in \u{2019}t Veld", true),
+    ] {
+        there(Some(("Slack", name)), chat, "Message", on);
+        there(Some(("Slack", name)), "general", &format!("Message to {chat}"), on);
+    }
+    // The box names someone else, whatever the title says.
+    for label in ["Message Sam de Wit in thread", "Nachricht an Sam de Wit", "What's your status?", "@Sam de Wit"] {
+        there(mira, "Mira Bakker", label, false);
+    }
+    // No word of the name is lost, and no later part of a title is a chat.
+    refused(Some(("Slack", "app-team")), web("https://app.slack.com/client"), &text, guard::WHERE);
+    refused(Some(("Messages", "Apple Support")), Screen { app: "Messages", bundle: "com.apple.MobileSMS", ..chat("Sam Support", "iMessage") }, &text, guard::WHERE);
+    let teams = |title: &str| Screen { app: "Google Chrome", page: Some("https://teams.microsoft.com/v2/"), ..Screen { title: title.into(), ..page(SHOP, "AXTextArea", "Type a message") } };
+    for (name, title, on) in [
+        ("Mira", "Chat | Sam de Wit | Microsoft Teams - Google Chrome - Mira (Work)", false),
+        ("puzzlebox-studio", "Chat | Sam de Wit | puzzlebox-studio | Microsoft Teams", false),
+        ("Sam de Wit", "Chat | Sam de Wit | Microsoft Teams", true),
+    ] {
+        let place = Some(("Teams", name));
+        if on { goes(place, teams(title), &text) } else { refused(place, teams(title), &text, guard::WHERE) }
+    }
+    // The box where the person is chosen takes the name and nothing else.
+    let to = || Screen { app: "Messages", bundle: "com.apple.MobileSMS", ..chat("New Message", "To:") };
+    goes(Some(("Messages", "Mira Bakker")), to(), &typed("Mira Bakker"));
+    refused(Some(("Messages", "Mira Bakker")), to(), &text, guard::WHERE);
+    refused(mira, chat("general", "Message"), &key("ctrl+y"), guard::WHERE);
+    // A page that cannot say where it is.
+    let unread = || Screen { page: None, unread: true, ..page(SHOP, "AXTextArea", "Aa") };
+    refused(None, unread(), &text, guard::WHERE);
+    refused(None, unread(), &key("enter"), guard::WHERE);
+    refused(None, web("https://chat.google.com/room/x"), &text, guard::WHERE);
+
     // A mail and a note are not possible yet, whoever is named.
     let notes = Screen { app: "Notities", bundle: "com.apple.Notes", ..chat("Mira Bakker", "Note") };
     refused(Some(("Notes", "Mira Bakker")), notes, &text, guard::NOT_HERE);
@@ -1753,11 +1799,20 @@ fn a_text_of_another_app_goes_only_to_the_chat_that_the_owner_named() {
         ("mailto:mira@puzzlebox.example?body=ready", guard::NOT_HERE),
         ("https://mail.google.com/mail/?view=cm&body=ready", guard::NOT_HERE),
         ("https://t.me/share/url?url=x&text=ready", guard::WHERE),
+        ("https://t.me/share/url?url=ready", guard::WHERE),
+        ("https://mail.google.com/mail/?extsrc=mailto&url=mailto%3Amira%40puzzlebox.example%3Fbody%3Dready", guard::NOT_HERE),
+        ("https://www.google.com/url?q=https%3A%2F%2Fmail.google.com%2Fmail%2F%3Fview%3Dcm%26body%3Dready", guard::NOT_HERE),
     ] {
         refused(mira, page(SHOP, "", ""), &call("open_url", json!({"url": url})), needs);
         let bar = Screen { page: None, ..page(SHOP, "AXTextField", "Address and search bar") };
         refused(mira, bar, &typed(url), needs);
     }
+    for url in ["https://teams.microsoft.com/l/message/19:x/1?context=y", "https://news.example/?text=lid", "https://app.slack.com/client/T1/C1"] {
+        assert_eq!(guard::written_in(url), None, "{url}");
+    }
+    // Typed in two parts, it is seen when Return opens it.
+    let bar = Screen { page: None, focus: boxed("AXTextField", "Address and search bar", "https://mail.google.com/mail/?view=cm&body=ready"), ..page(SHOP, "", "") };
+    refused(mira, bar, &key("enter"), guard::NOT_HERE);
     // A menu's Paste and a drop.
     let menu = |on: Screen| Screen { under: el("AXMenuItem", "Paste"), ..on };
     refused(mira, menu(chat("general", "Message")), &click(), guard::WHERE);
@@ -1775,26 +1830,51 @@ fn a_text_of_another_app_goes_only_to_the_chat_that_the_owner_named() {
 }
 
 #[test]
+fn a_task_whose_text_has_no_place_ends_and_says_so() {
+    for (needs, said) in [(guard::WHERE, SAID_WHERE), (guard::NOT_HERE, SAID_NOT_HERE)] {
+        let (mut a, _tx) = agent(slack());
+        a.begin(&AgentCmd::FromApp("put it there".into(), None, None));
+        assert!(!a.ends_unplaced());
+        *a.shared.needs.lock() = Some(needs);
+        assert!(a.ends_unplaced() && a.shared.ui.lock().feed.back().is_some_and(|f| f.text == said && f.kind != FeedKind::Error));
+        // The next task begins with nothing of it.
+        a.begin(&AgentCmd::FromApp("put it there".into(), None, None));
+        assert!(!a.ends_unplaced());
+    }
+}
+
+#[test]
 fn a_browser_tool_types_only_in_the_chat_that_the_owner_named() {
     let tool = |name: &str| mcp::McpTool { server: "web".into(), name: name.into(), exposed: "web__t", description: String::new(), schema: json!({"type": "object", "properties": {}}) };
     let (mut a, tx) = agent(slack());
     a.tools.ran(&tool("browser_snapshot"), &json!({}), Some("- Page URL: https://app.slack.com/client\n- textbox \"Message to general\" [ref=e1]"));
     for (name, refused) in [("Mira Bakker", true), ("general", false)] {
-        *a.shared.next_place.lock() = Some(guard::Place { app: "Slack".into(), name: name.into() });
-        a.begin(&AgentCmd::FromApp("put it there".into(), None));
-        let step = json!({"target": "e1", "text": "BOX-484 is ready"});
-        let (no, _) = with_owner(&mut a, &tx, Some(true), |a| a.review_tool(&tool("browser_type"), &step, "type"));
-        assert_eq!((no.is_some(), a.shared.needs.lock().is_some()), (refused, refused), "{name}");
+        a.begin(&AgentCmd::FromApp("put it there".into(), None, Some(guard::Place { app: "Slack".into(), name: name.into() })));
+        for (tool_name, step) in [
+            ("browser_type", json!({"target": "e1", "text": "BOX-484 is ready"})),
+            ("browser_press_sequentially", json!({"ref": "e1", "text": "BOX-484 is ready"})),
+            ("fill_form", json!({"elements": [{"uid": "e1", "value": "BOX-484 is ready"}]})),
+        ] {
+            *a.shared.needs.lock() = None;
+            let (no, asked) = with_owner(&mut a, &tx, Some(true), |a| a.review_tool(&tool(tool_name), &step, "type"));
+            assert_eq!((no.is_some(), a.shared.needs.lock().is_some()), (refused, refused), "{tool_name} {name}: {asked:?}");
+        }
     }
+    let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.review_tool(&tool("browser_press_sequentially"), &json!({"ref": "e1", "text": "x", "submit": true}), "type"));
+    assert_eq!(asked.len(), 1, "it sends");
 }
 
 #[test]
 fn return_in_a_chat_whose_name_looks_like_a_search_waits_for_a_yes() {
-    for (title, label) in [("search-team", "Message #search-team"), ("search-team", "Message to search-team"), ("Search team", "Search team"), ("x", "#find-a-room"), ("x", "Bericht aan zoekteam")] {
+    for (title, label) in [("search-team", "Message #search-team"), ("search-team", "Message to search-team"), ("Search team", "Search team"), ("x", "#find-a-room"), ("x", "Bericht aan zoekteam"), ("Slack", "Search team"), ("Zoekertjes", "Zoekertjes"), ("x", "Find a room"), ("x", "Message to search")] {
         let on = Screen { title: title.into(), focus: boxed("AXTextArea", label, "BOX-484 is ready"), ..slack() };
         assert!(waits(&on, &key("enter")) && waits(&on, &key("cmd+enter")), "{label}");
+        let empty = Screen { focus: boxed("AXTextArea", label, ""), ..on };
+        assert!(waits(&empty, &typed("BOX-484\n")), "{label}: with a line break at its end");
     }
-    for label in ["Search", "Search messages", "Zoek in berichten"] {
+    let web = |url| Screen { focus: boxed("AXTextArea", "Aa", "BOX-484 is ready"), ..page(url, "", "") };
+    assert!(["https://www.facebook.com/messages/t/1", "https://chat.google.com/room/x"].iter().all(|url| waits(&web(url), &key("enter"))));
+    for label in ["Search", "Search messages", "Zoek in berichten", "Berichten zoeken", "Chats zoeken", "Quick search", "Find or start a conversation", "Search Slack"] {
         let on = Screen { focus: boxed("AXTextField", label, "Mira"), ..slack() };
         assert!(!waits(&on, &key("enter")) && !waits(&on, &key("cmd+enter")), "{label}");
     }

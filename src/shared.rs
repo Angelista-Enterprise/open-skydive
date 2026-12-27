@@ -260,9 +260,8 @@ pub struct Shared {
     /// Whether a step of that task went out, or it is not sure that none did: a press, a text, an address, a tool that changes
     /// something. Set just before it goes. Without one the same task can run again with no harm.
     pub acted: AtomicBool,
-    /// Where the text of the next task of another app goes, when the owner said it.
-    pub next_place: Mutex<Option<crate::guard::Place>>,
-    /// The same for the task that runs. None outside: the owner gave it here, so their own words rule it.
+    /// Where the text of the task that runs goes, when another app gave it: None inside, the owner did not say where. None
+    /// outside: the owner gave it here, so their own words rule it.
     pub place: Mutex<Option<Option<crate::guard::Place>>>,
     /// Why that task ended before a text went in a private app (`guard::misplaced`). Nothing of it goes out after that.
     pub needs: Mutex<Option<&'static str>>,
@@ -334,7 +333,6 @@ impl Shared {
             window: Mutex::new(None),
             private: AtomicBool::new(false),
             ended: Mutex::new(None),
-            next_place: Mutex::new(None),
             place: Mutex::new(None),
             needs: Mutex::new(None),
             stopped_by: Mutex::new(""),

@@ -367,10 +367,15 @@ impl Controller {
         // “Paste” of a menu goes to the box with the keyboard.
         let paste = matches!(input, Input::Press(_)) && guard::pastes(&to.name);
         let (input, at, to) = if paste { (Input::Key("cmd+v"), None, &self.reach(None)) } else { (input, at, to) };
+        let mut to = to.clone();
+        // The owner's yes to a page that cannot be read says not where a text goes.
+        if self.know.cleared.is_some() {
+            to.unread = ax::reached(at.map(|(x, y)| (x as f64, y as f64))).unread;
+        }
         let apps = at.map_or_else(self.apps_with_keys, |(x, y)| (self.app_at)(x, y).into_iter().collect());
         let mut needs = self.shared.needs.lock();
         if needs.is_none() {
-            *needs = guard::misplaced(input, to, &apps, place.as_ref());
+            *needs = guard::misplaced(input, &to, &apps, place.as_ref());
         }
         if needs.is_some() { Err(anyhow!(guard::NOWHERE)) } else { Ok(()) }
     }
@@ -837,6 +842,10 @@ impl Controller {
                 for part in chars.chunks(chunk) {
                     self.check()?;
                     self.free((self.apps_with_keys)())?;
+                    // Another chat can come in front between two parts of a long text.
+                    if self.shared.place.lock().is_some() {
+                        self.placed(Input::Text(piece), None, &self.reach(None))?;
+                    }
                     let _busy = BusyGuard::new(&self.shared);
                     if per_key {
                         for c in part {
@@ -1200,6 +1209,30 @@ pub(crate) mod tests {
     fn no_test_gets_the_real_hands() {
         assert!(Controller::new(Shared::new(crate::config::Config::default())).is_err());
         assert!(!crate::apps::activate("Finder"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_long_text_stops_when_another_chat_comes_in_front() {
+        use ax::made_up::{show, Screen};
+        thread_local!(static LOOKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        fn chat(title: &str) -> Screen {
+            let message = ax::Element { role: "AXTextArea".into(), label: "Message".into(), frame: (0.0, 0.0, 10.0, 10.0) };
+            Screen { app: "Slack", bundle: "com.tinyspeck.slackmacgap", title: title.into(), focus: Some((message, None, false)), ..Screen::default() }
+        }
+        // Four looks before the first part of the text, then the other chat.
+        fn keys() -> Vec<String> {
+            LOOKS.set(LOOKS.get() + 1);
+            if LOOKS.get() == 5 {
+                show(chat("Sam de Wit"));
+            }
+            vec!["com.tinyspeck.slackmacgap".into()]
+        }
+        show(chat("Mira Bakker"));
+        let mut c = fake(ax::app_at, keys);
+        *c.shared.place.lock() = Some(Some(guard::Place { app: "Slack".into(), name: "Mira Bakker".into() }));
+        assert_eq!(c.type_text(&"b".repeat(500)).unwrap_err().to_string(), guard::NOWHERE);
+        assert_eq!((sent(&c).len(), *c.shared.needs.lock()), (1, Some(guard::WHERE)), "{:?}", sent(&c));
     }
 
     #[test]

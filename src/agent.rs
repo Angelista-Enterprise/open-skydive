@@ -39,8 +39,9 @@ pub enum AgentCmd {
     /// Text from the user (typed, or a transcribed voice phrase).
     Message(String),
     /// A task from another app (MCP): always goes to the model, whose steps
-    /// pass the guard; never run as an instant command. With a text to put in a box as it is (`crate::place`).
-    FromApp(String, Option<place::Exact>),
+    /// pass the guard; never run as an instant command. With a text to put in a box as it is (`crate::place`), and the chat
+    /// that the owner named for it.
+    FromApp(String, Option<place::Exact>, Option<guard::Place>),
     Stop,
     /// Continue after a takeover.
     Resume,
@@ -349,7 +350,7 @@ impl Kept {
         if !same {
             *self = Self::default();
         }
-        if let AgentCmd::FromApp(_, exact) = cmd {
+        if let AgentCmd::FromApp(_, exact, _) = cmd {
             self.exact = exact.clone().map(|e| e.0);
         }
         same
@@ -680,8 +681,8 @@ impl Agent {
             match cmd {
                 AgentCmd::Message(t) if self.instant(&t, false) => {}
                 // A task from another app gets the same shortcut, and its result in the feed.
-                AgentCmd::FromApp(t, None) if self.instant(&t, true) => {}
-                AgentCmd::Message(t) | AgentCmd::FromApp(t, _) => {
+                AgentCmd::FromApp(t, None, _) if self.instant(&t, true) => {}
+                AgentCmd::Message(t) | AgentCmd::FromApp(t, ..) => {
                     self.repeats.user_asked(&t);
                     self.pending.push(t);
                     // Let quick follow-up phrases arrive in the same turn.
@@ -716,7 +717,7 @@ impl Agent {
             self.shared.owners.store(true, Ordering::SeqCst);
         }
         if matches!(cmd, AgentCmd::FromApp(..) | AgentCmd::Message(_) | AgentCmd::Chat(_) | AgentCmd::Live(_)) {
-            *self.shared.place.lock() = self.for_app.then(|| self.shared.next_place.lock().take());
+            *self.shared.place.lock() = if let AgentCmd::FromApp(.., place) = cmd { Some(place.clone()) } else { None };
             *self.shared.needs.lock() = None;
         }
         let same = self.kept.before(cmd, self.asked);
@@ -729,7 +730,7 @@ impl Agent {
             Some(crate::instant::Cmd::Press(k)) => !guard::harmless_key(&k),
             c => matches!(c, Some(crate::instant::Cmd::Click { .. } | crate::instant::Cmd::Type(_))),
         };
-        self.unsure = matches!(cmd, AgentCmd::FromApp(t, Some(_)) if t.split(place::READY).next().is_some_and(|w| w.lines().any(presses)));
+        self.unsure = matches!(cmd, AgentCmd::FromApp(t, Some(_), _) if t.split(place::READY).next().is_some_and(|w| w.lines().any(presses)));
     }
 
     /// Keys and text go to the app the user is working in, never into Open
@@ -907,6 +908,17 @@ impl Agent {
             };
             self.misplaced(needs)
         })
+    }
+
+    /// Whether the task is over because its text had no place to go; then the owner reads that.
+    fn ends_unplaced(&mut self) -> bool {
+        let needs = *self.shared.needs.lock();
+        let Some(needs) = needs else { return false };
+        let said = if needs == guard::NOT_HERE { SAID_NOT_HERE } else { SAID_WHERE };
+        self.log("assistant", said);
+        self.show_reply(said, false);
+        self.asked = true;
+        true
     }
 
     /// Ends a task of another app that would put a text in a private place in that way: what it is told.
@@ -1515,12 +1527,7 @@ impl Agent {
                 self.asked = true;
                 return Ok(());
             }
-            let needs = *self.shared.needs.lock();
-            if let Some(needs) = needs {
-                let said = if needs == guard::NOT_HERE { SAID_NOT_HERE } else { SAID_WHERE };
-                self.log("assistant", said);
-                self.show_reply(said, false);
-                self.asked = true;
+            if self.ends_unplaced() {
                 return Ok(());
             }
             if after == After::Continue && self.kept.guesses > 1 {
@@ -3748,7 +3755,7 @@ impl Agent {
 
     /// A command this point does not handle runs after the task (a task from another app gets its own run then).
     fn defer(&mut self, cmd: AgentCmd) {
-        if let AgentCmd::FromApp(t, _) = &cmd {
+        if let AgentCmd::FromApp(t, ..) = &cmd {
             self.shared.push_feed(FeedKind::System, format!("Another app's task waits until this one ends: {}", place::told(t)));
         } else {
             log::info!("agent: {cmd:?} deferred until the task ends");
@@ -4646,10 +4653,10 @@ mod stuck_tests {
         assert_eq!(after(&answer, true), all());
         assert_eq!(after(&answer, false), (None, false), "a new ask after `done`");
         assert_eq!(after(&AgentCmd::CancelReview(1), false), all(), "a late answer to a review starts nothing");
-        for new in [AgentCmd::NewSession, AgentCmd::Stop, AgentCmd::FromApp("open Notes".into(), None)] {
+        for new in [AgentCmd::NewSession, AgentCmd::Stop, AgentCmd::FromApp("open Notes".into(), None, None)] {
             assert_eq!(after(&new, true), (None, false), "{new:?}");
         }
-        let next = AgentCmd::FromApp("put it in".into(), Some(place::Exact("the lid".into())));
+        let next = AgentCmd::FromApp("put it in".into(), Some(place::Exact("the lid".into())), None);
         assert_eq!(after(&next, true), (Some("the lid".into()), false));
     }
 
@@ -4666,7 +4673,7 @@ mod stuck_tests {
 
     #[test]
     fn a_log_never_holds_an_exact_text() {
-        let cmd = AgentCmd::FromApp("put the draft in".into(), Some(place::Exact("BOX-484 costs 12".into())));
+        let cmd = AgentCmd::FromApp("put the draft in".into(), Some(place::Exact("BOX-484 costs 12".into())), None);
         let log = format!("{cmd:?}");
         assert!(!log.contains("BOX-484") && log.contains("16 letters"), "{log}");
     }
@@ -4674,12 +4681,12 @@ mod stuck_tests {
     #[test]
     fn a_command_after_follow_ups_is_kept_in_order() {
         let (tx, rx) = crossbeam_channel::unbounded();
-        for c in [AgentCmd::Message("and fast".into()), AgentCmd::FromApp("open notes".into(), None), AgentCmd::Message("later".into()), AgentCmd::Stop] {
+        for c in [AgentCmd::Message("and fast".into()), AgentCmd::FromApp("open notes".into(), None, None), AgentCmd::Message("later".into()), AgentCmd::Stop] {
             tx.send(c).unwrap();
         }
         let mut later = std::collections::VecDeque::new();
         assert_eq!(follow_ups(&rx, &mut later, false), vec!["and fast".to_string()]);
-        assert!(matches!(later.pop_front(), Some(AgentCmd::FromApp(t, None)) if t == "open notes"));
+        assert!(matches!(later.pop_front(), Some(AgentCmd::FromApp(t, None, None)) if t == "open notes"));
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::Message(t)) if t == "later"), "the rest stays in the channel");
         assert!(follow_ups(&rx, &mut later, true).is_empty());
         assert!(matches!(later.pop_front(), Some(AgentCmd::Stop)), "a message is not a chat follow-up");

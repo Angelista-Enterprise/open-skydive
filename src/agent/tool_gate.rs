@@ -133,26 +133,29 @@ impl Seen {
         let any = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
         let said = |v: &'a Value, keys: &[&str]| keys.iter().find_map(|k| v.get(k)?.as_str()).unwrap_or_default();
         let on = |v, keys: &[&str], role| self.controls(&tool.server, said(v, keys), role);
-        const AT: &[&str] = &["target", "ref", "selector"];
+        const AT: &[&str] = &["target", "ref", "selector", "uid"];
+        const FORMS: &[&str] = &["fields", "elements", "inputs"];
+        // `press_sequentially` types.
+        let types = !any(&["click", "tap", "dblclick"]) && (FORMS.iter().any(|k| args[*k].is_array()) || ["text", "value", "submit"].iter().any(|k| !args[*k].is_null()));
         let key = said(args, &["key", "keys", "combo"]);
         if any(&["drag"]) {
             on(args, &["endTarget", "endRef"], "AXButton").into_iter().map(|to| (Input::Drop, to)).collect()
         } else if !key.is_empty() && any(&["key", "keys", "press", "hotkey", "keyboard"]) {
             let focus = self.focus.as_ref().filter(|(server, at, _)| *server == tool.server && at.as_deref() == self.url(server));
             vec![(Input::Key(key), self.in_page(&tool.server, focus.map(|(.., to)| to.clone()).unwrap_or_default()))]
-        } else if any(&["click", "tap", "dblclick", "press"]) {
+        } else if any(&["click", "tap", "dblclick", "press"]) && !types {
             // The control itself comes last: it has the keyboard after it.
             on(args, AT, "AXButton").into_iter().rev().map(|to| (Input::Press(said(args, &["element", "name", "label"])), to)).collect()
-        } else if any(&["type", "fill", "input", "select", "check", "uncheck"]) {
+        } else if any(&["type", "fill", "input", "select", "check", "uncheck", "press"]) {
             let mut out = Vec::new();
-            for f in args.get("fields").and_then(Value::as_array).map_or(vec![args], |f| f.iter().collect()) {
+            for f in FORMS.iter().find_map(|k| args[*k].as_array()).map_or(vec![args], |f| f.iter().collect()) {
                 let mut to = on(f, AT, "AXTextField").swap_remove(0);
                 if to.role != "AXSearchField" {
                     to.role = "AXTextField".into();
                 }
                 let text = said(f, &["text", "value"]);
                 out.push((Input::Text(text), to.clone()));
-                if text.contains('\n') || f.get("submit") == Some(&Value::Bool(true)) {
+                if text.contains('\n') || [f, args].iter().any(|v| v["submit"] == true) {
                     out.push((Input::Key("enter"), Target { typed: true, wrote: text.into(), ..to }));
                 }
             }

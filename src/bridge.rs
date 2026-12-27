@@ -395,10 +395,9 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             *shared.window.lock() = None;
             *shared.ended.lock() = None;
             *shared.background.lock() = background;
-            *shared.next_place.lock() = place;
             *shared.needs.lock() = None;
             shared.acted.store(false, std::sync::atomic::Ordering::SeqCst);
-            let _ = agent.send(AgentCmd::FromApp(text, exact.map(|e| crate::place::Exact(e.into()))));
+            let _ = agent.send(AgentCmd::FromApp(text, exact.map(|e| crate::place::Exact(e.into())), place));
             let mut reply = json!({"ok": true, "note": "started; poll skydive_status", "done": done});
             if exact.is_some() {
                 reply["exact"] = json!(true);
@@ -728,7 +727,7 @@ mod tests {
 
         shared.running.store(false, SeqCst);
         assert_eq!(handle(&shared, &tx, &task)["ok"], true);
-        assert!(matches!(rx.try_recv(), Ok(AgentCmd::FromApp(t, None)) if t == "open LinkedIn"));
+        assert!(matches!(rx.try_recv(), Ok(AgentCmd::FromApp(t, None, None)) if t == "open LinkedIn"));
         // Handed over but not picked up yet: a second one waits.
         assert!(handle(&shared, &tx, &task)["error"].is_string());
         // Stop always goes through.
@@ -754,7 +753,7 @@ mod tests {
         // Said like an instant command: with a text to put in it is still a task.
         let r = run(json!({"op": "run_task", "text": "draft it for Mira Bakker", "said": "open Slack", "exact": text}));
         assert_eq!((&r["ok"], &r["exact"]), (&json!(true), &json!(true)), "{r}");
-        let Ok(AgentCmd::FromApp(task, Some(exact))) = rx.try_recv() else { panic!("no task with its text") };
+        let Ok(AgentCmd::FromApp(task, Some(exact), None)) = rx.try_recv() else { panic!("no task with its text") };
         assert_eq!(exact.0, text);
         assert!(task.starts_with("open Slack\n(draft it for Mira Bakker)\n") && !task.contains("hinge"), "{task}");
         assert!(shared.ui.lock().feed.iter().all(|f| !f.text.contains("Hi Mira")), "{:?}", shared.ui.lock().feed);
@@ -823,9 +822,9 @@ mod tests {
         *shared.needs.lock() = Some(crate::guard::WHERE);
         assert_eq!(status()["needs"], "place");
         assert_eq!(run(json!({"app": "Slack", "name": "Mira Bakker"}))["ok"], true);
-        assert!(status().get("needs").is_none() && rx.try_recv().is_ok(), "another task");
-        assert_eq!(shared.next_place.lock().take(), Some(crate::guard::Place { app: "Slack".into(), name: "Mira Bakker".into() }));
-        assert!(run(Value::Null)["ok"] == true && shared.next_place.lock().is_none() && rx.try_recv().is_ok());
+        assert!(status().get("needs").is_none(), "another task");
+        assert!(matches!(rx.try_recv(), Ok(AgentCmd::FromApp(_, None, Some(p))) if (&*p.app, &*p.name) == ("Slack", "Mira Bakker")));
+        assert!(run(Value::Null)["ok"] == true && matches!(rx.try_recv(), Ok(AgentCmd::FromApp(_, None, None))));
         for bad in [json!("Slack"), json!({"app": "Slack"}), json!({"app": "Slack", "name": " - "}), json!({"app": 1, "name": "Mira"}), json!({"app": "Slack", "name": "x".repeat(201)})] {
             assert!(run(bad.clone())["error"].is_string() && rx.try_recv().is_err(), "{bad}");
         }
