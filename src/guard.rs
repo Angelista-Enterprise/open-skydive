@@ -485,7 +485,8 @@ pub fn some_code(label: &str) -> bool {
 /// Whether a text on the screen asks for a password or a code: “Enter the 6 digits” too.
 pub fn asks_code(text: &str) -> bool {
     let words = words(text);
-    let digits = words.windows(2).any(|w| matches!(&*w[1], "digit" | "digits" | "cijfers" | "cijferige") && w[0].parse::<u8>().is_ok_and(|n| (3..=10).contains(&n)));
+    let many = |w: &str| w.parse::<u8>().is_ok_and(|n| (3..=10).contains(&n)) || matches!(w, "four" | "five" | "six" | "eight" | "vier" | "vijf" | "zes" | "acht");
+    let digits = words.windows(2).any(|w| matches!(&*w[1], "digit" | "digits" | "cijfers" | "cijferig" | "cijferige") && many(&w[0]));
     digits || secret_box(text) || some_code(text)
 }
 
@@ -1532,7 +1533,7 @@ mod tests {
             assert!(!some_code(label), "{label}");
         }
         assert!(secret_box("Client secret") && secret_box("Recovery codes") && !secret_box("Secretary"));
-        assert!(asks_code("Vul de 6 cijfers in") && asks_code("Enter the 6-digit number") && !asks_code("Box 6 of 12"));
+        assert!(asks_code("Vul de 6 cijfers in") && asks_code("6-cijferig nummer") && asks_code("Enter the six digits") && !asks_code("Box 6 of 12"));
     }
 
     #[test]

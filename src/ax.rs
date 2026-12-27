@@ -205,7 +205,7 @@ pub const FILLED: &str = "filled in";
 /// `secure`: macOS hides its text. A box with no name is `name`d by what it holds (`mac::name`). `asked`: whether the window
 /// speaks of a password or a code; None when it is too big to know.
 pub fn secret_name(name: &str, held: &str, secure: bool, asked: impl FnOnce() -> Option<bool>) -> Option<String> {
-    use crate::guard::{secret_box, some_code};
+    use crate::guard::{asks_code, secret_box, some_code};
     let by_what_it_holds = name == "empty" || !held.is_empty() && (name == held || name.strip_prefix('\u{2026}').is_some_and(|end| held.ends_with(end)));
     let n = held.chars().count();
     // “482 913”, “abcd-efgh-ijkl”. “Code” can also be a line of a program.
@@ -215,7 +215,7 @@ pub fn secret_name(name: &str, held: &str, secure: bool, asked: impl FnOnce() ->
         let one = (1..=64).contains(&n) && (!held.contains(' ') || code && held.chars().all(|c| !c.is_alphabetic()));
         return if secure { Some("Password".into()) } else { (one && asked() != Some(false)).then(|| "Password or code".into()) };
     }
-    if secret_box(name) || code && some_code(name) {
+    if secret_box(name) || code && (some_code(name) || asks_code(name)) {
         return Some(name.into());
     }
     if secure {
@@ -1406,7 +1406,7 @@ mod mac {
                 said = Some(true);
                 break;
             }
-            if !super::takes_text(&role) && !matches!(&*role, "AXLink" | "AXButton" | "AXRadioButton" | "AXTabGroup" | "AXToolbar" | "AXPopUpButton") {
+            if !super::takes_text(&role) && !matches!(&*role, "AXLink" | "AXButton" | "AXRadioButton" | "AXToolbar" | "AXPopUpButton") {
                 queue.extend(children(e.0));
             }
         }
@@ -2967,6 +2967,7 @@ mod tests {
             ("482913", "482913", false, "Password or code"),
             ("BoxLid7", "BoxLid7", false, "Password or code"),
             ("Digit 1 of 6", "4", false, "Digit 1 of 6"),
+            ("Enter the 6 digits", "482913", false, "Enter the 6 digits"),
             ("Your key", dots, true, "Your key (password)"),
             (dots, dots, true, "Password"),
             ("empty", "", true, "Password"),
