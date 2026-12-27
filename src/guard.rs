@@ -675,6 +675,8 @@ pub struct Target {
     pub frame: (f64, f64, f64, f64),
     /// What stands beside it, when more controls of its window have its name.
     pub beside: Option<String>,
+    /// That does not say which one of them it is. For the words of the question only: a yes does not hang on it.
+    pub no_row: bool,
     /// The boxes of its window that hold something, each “<name>: <text>”.
     pub form: Vec<String>,
     /// What the text box with the keyboard holds, and what the agent typed last when that cannot be read.
@@ -706,7 +708,7 @@ impl PartialEq for Target {
 impl Target {
     /// What is another thing in `o`, by its kind and with none of its words: a yes that is lost says why.
     pub fn changed(&self, o: &Self) -> Vec<&'static str> {
-        let Target { app, screen, window, role, name, frame, beside, form, held, wrote, picked, site, page, unread, default, bookmark, typed } = self;
+        let Target { app, screen, window, role, name, frame, beside, no_row: _, form, held, wrote, picked, site, page, unread, default, bookmark, typed } = self;
         let near = [(frame.0, o.frame.0), (frame.1, o.frame.1), (frame.2, o.frame.2), (frame.3, o.frame.3)].iter().all(|(a, b)| (a - b).abs() <= 2.0);
         [
             ("app", app == &o.app),
