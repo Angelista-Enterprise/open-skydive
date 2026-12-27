@@ -828,6 +828,25 @@ fn a_send_with_no_text_goes_back_to_the_model_once() {
 }
 
 #[test]
+fn the_address_bar_holds_no_text_that_a_button_of_the_page_sends() {
+    let bar = boxed("AXTextField", "Address and search bar", "127.0.0.1:8798/?1798373644754");
+    let on = Screen { under: el("AXButton", "Send later"), focus: bar.clone(), ..page(SHOP, "", "") };
+    let (mut a, tx) = agent(on);
+    let mut press = |listed: Vec<ax::Element>| {
+        a.begin(&AgentCmd::FromApp("press Send later".into(), None, None));
+        a.repeats.user_asked("press Send later");
+        a.listed = listed;
+        with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&call("click", json!({"id": 1}))))
+    };
+    let listed = || vec![el("AXButton", "Send later").unwrap(), bar.clone().unwrap().0];
+    let ((said, _), asked) = press(listed());
+    assert!(asked.len() == 1 && !asked[0].description.contains("127.0"), "{said} {asked:?}");
+    // With a box for the text, that is empty.
+    let ((said, _), asked) = press([listed(), vec![boxed("AXTextArea", "Message", "").unwrap().0]].concat());
+    assert!(said == NO_TEXT && asked.is_empty(), "{said} {asked:?}");
+}
+
+#[test]
 fn a_flag_on_a_line_in_a_message_box_asks_nothing_and_its_return_does() {
     let (mut a, tx) = agent(slack());
     for (text, asks) in [("BOX-484 is klaar", 0), ("BOX-484 is klaar\n", 1)] {

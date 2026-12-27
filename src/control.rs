@@ -296,7 +296,8 @@ impl Controller {
         let mut to = self.reach(at);
         if at.is_some() {
             let keys = ax::reached(None);
-            to.held = keys.held.filter(|_| keys.window == to.window);
+            // Not what stands in the address bar: no button of a page sends that (2026-12-27).
+            to.held = keys.held.filter(|_| keys.window == to.window && (keys.page || !to.page));
         }
         if to.held.is_none() && to.typed {
             to.wrote = self.know.wrote.clone();

@@ -204,7 +204,8 @@ impl Agent {
                 if i > 0 && !has_keyboard(&field) {
                     return (ends(said, format!("not filled: the click did not put the keyboard in {name}. Something can lie over it, or the page took the keyboard back."), left), After::Continue);
                 }
-                let (r, after) = self.act(&c, false);
+                // The answer to cmd+a took 1 s in each field, for nothing (mini, 2026-12-27).
+                let (r, after) = if c.name == "key" { self.act_unseen(&c) } else { self.act(&c, false) };
                 let refused = crate::answer::refused(crate::answer::detail(&r)) || r.starts_with(crate::answer::NOT_RUN);
                 if refused || self.confirmed || after != After::Continue {
                     // The last one, and it ran: the owner was asked about it.

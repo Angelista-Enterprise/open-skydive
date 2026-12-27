@@ -2642,7 +2642,10 @@ impl Agent {
         }
         // It clicked “Send” before its text was in the box, and the owner was asked about nothing (Kapitsa 4-bit, 2026-12-25).
         let empty = ask.at.is_some() && form.is_empty() && guard::sends_text(&ask.to.name) && ask.to.held.as_deref().unwrap_or(&ask.to.wrote).trim().is_empty();
-        if empty && !self.repeats.said.is_empty() && !std::mem::replace(&mut self.kept.empty_told, true) {
+        // On a page with no box for a text it looked for one in 14 steps (2026-12-27).
+        let writes = |e: &ax::Element| guard::text_entry(&e.role) && !guard::looks_up(ax::own_name(&e.label), false, None);
+        let no_box = ask.to.page && !self.listed.is_empty() && !self.listed.iter().any(writes);
+        if empty && !no_box && !self.repeats.said.is_empty() && !std::mem::replace(&mut self.kept.empty_told, true) {
             return Err(NotDone(NO_TEXT.into()).into());
         }
         // A second task sent the same message once more, and its question did not say so (2026-12-25).
@@ -3155,11 +3158,9 @@ impl Agent {
                 }
                 // More of that name: what stands beside it says which one it is. The list moved, and the “Archive” of the next row
                 // was pressed.
-                let beside = |all: &[ax::Element]| {
-                    let e = asked?;
-                    crate::textmode::which(ax::own_name(&e.label), e.center(), all).map(|w| guard::untimed(&w))
-                };
-                if beside(&self.listed).is_some_and(|was| beside(&self.read_list().0) != Some(was)) {
+                // Of the one that the click goes to: the right one can be out of view, and one of its name near its place.
+                let goes = if let ax::Check::Moved { to, .. } = &check { to.center() } else { (sx as f64, sy as f64) };
+                if asked.is_some_and(|e| !crate::textmode::same_row(e, &self.listed, goes, || self.read_list().0)) {
                     return Err(NotDone(LIST_MOVED.into()).into());
                 }
                 let check = self.caption_to_tile(check);
