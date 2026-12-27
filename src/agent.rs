@@ -2648,9 +2648,9 @@ impl Agent {
         // A second task sent the same message once more, and its question did not say so (2026-12-25).
         let same = ask.to.held.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&ask.to.wrote).trim();
         let same = (!same.is_empty()).then(|| hash_of([ask.to.place(), same.to_string()].into_iter()));
-        // The text that this step sends, when it is sure to do that and nothing else, and where: the other app is told what became
-        // of it.
-        let sending = ask.to.held.clone().filter(|_| ask.sends.is_some()).map(|text| (text, ask.at, *self.shared.sent.lock()));
+        // The text that this step sends, when it is sure to do that and nothing else: the other app is told what became of it.
+        let sending = ask.to.held.clone().filter(|_| ask.sends.is_some());
+        let before_it = *self.shared.sent.lock();
         let before = self.sent.iter().rev().find(|(h, _)| Some(*h) == same).map(|(_, at)| at.clone());
         // “Again” with no time stands only in the whole question.
         let sends = ask.sends.take().filter(|_| self.unseen().is_none() && (before.is_some() || !again));
@@ -2672,10 +2672,8 @@ impl Agent {
         log::info!("guard: {}: waiting for an OK", ask.why);
         match self.review_here(&ask.what, &ask.why, true, ask.at) {
             ReviewOutcome::Approved | ReviewOutcome::Passed => {
-                // From here on it can be out, whatever happens.
-                if sending.is_some() {
-                    self.shared.went(Sent::Maybe);
-                }
+                // From here on a text can be out, also by a button of another name (“Forward”), whatever happens.
+                self.shared.went(Sent::Maybe);
             }
             ReviewOutcome::Cancelled => {
                 if sending.is_some() {
@@ -2701,20 +2699,24 @@ impl Agent {
         }
         self.shared.set_status(Status::Acting(ask.what));
         self.ctl_mut()?.know.allow(ask.to);
+        // For a click on “Send”, the box with its text is another control.
+        let written = self.ctl.as_ref().map(|c| c.look(None)).filter(|_| sending.is_some());
         let done = act(self);
         self.kept.lost = if done.as_ref().is_err_and(|e| e.is::<Ask>()) { self.kept.lost + 1 } else { 0 };
         // Held back again: this one did not go.
-        if let Some((.., before)) = sending.as_ref().filter(|_| done.as_ref().is_err_and(|e| e.is::<Ask>())) {
-            *self.shared.sent.lock() = *before;
-            self.shared.went(Sent::No);
+        if done.as_ref().is_err_and(|e| e.is::<Ask>()) {
+            *self.shared.sent.lock() = before_it;
+            if sending.is_some() {
+                self.shared.went(Sent::No);
+            }
         }
         let done = done.map_err(|e| if e.is::<Ask>() { NotDone(MOVED.into()).into() } else { e })?;
-        if let Some((held, at, _)) = sending {
+        if let Some(held) = sending {
             // The text stood in the box before the task, and the owner read it on the card.
             if let Some(is) = self.kept.exact.as_ref().map(|text| place::stands(Some(""), &held, text)).filter(|p| p.ok()) {
                 *self.shared.placed.lock() = Some(is);
             }
-            if self.left_its_box(&held, at) {
+            if self.shared.place.lock().is_some() && self.left(written.as_ref()) {
                 self.shared.went(Sent::Yes);
             }
         }
@@ -2722,17 +2724,22 @@ impl Agent {
         Ok(done)
     }
 
-    /// Whether the text that was sent is gone from its box, for a page can ignore a press that went out well. False too when the
-    /// box cannot be read any more.
-    fn left_its_box(&self, text: &str, at: Option<(i32, i32)>) -> bool {
+    /// Whether the text that was sent is gone from its box (`written`): the same box is there, and it is empty. A page can ignore a
+    /// press that went out well, and Return can also choose a name or begin a line. False too when that box is not there to read.
+    fn left(&self, written: Option<&guard::Target>) -> bool {
         const GOES: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 1500 });
+        let (Some(was), Some(c)) = (written, &self.ctl) else { return false };
         let until = Instant::now() + GOES;
+        let boxed = |t: &guard::Target| ax::Element { role: t.role.clone(), label: String::new(), frame: t.frame };
         loop {
-            let held = self.ctl.as_ref().and_then(|c| c.look(at).held);
-            if held.is_some_and(|now| !now.contains(text.trim())) {
+            let now = c.look(None);
+            let there = (&now.app, now.window) == (&was.app, was.window) && place::same_box(&boxed(was), &boxed(&now));
+            let held = now.held.as_deref().map(str::trim);
+            // An empty one can read as the hint that stands in it, which is its name.
+            if there && (now.name == was.name && held == Some("") || now.name.is_empty() && !was.name.is_empty() && held == Some(was.name.trim())) {
                 return true;
             }
-            if Instant::now() >= until || self.shared.stop_requested() {
+            if Instant::now() >= until || self.shared.stop_requested() || self.shared.takeover.load(Ordering::SeqCst) {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(20));

@@ -299,9 +299,9 @@ pub struct Shared {
 pub enum Sent {
     /// The owner said no, or it was held back.
     No,
-    /// The press went out, and nothing says what it did.
+    /// The owner said yes to a step, and nothing says if it sent the text.
     Maybe,
-    /// The press went out, and the text is gone from its box.
+    /// The press went out, and the box of the text is empty.
     Yes,
 }
 

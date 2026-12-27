@@ -1735,6 +1735,19 @@ fn a_button_with_the_name_of_another_one_is_known_by_its_row() {
         let (said, _) = a.execute_inner(&call("click", json!({"id": id})));
         assert!(said.starts_with("ok; clicked"), "{said}");
     }
+    // The order is a link, and the price beside it is the same.
+    let linked = |rows: [&str; 2]| {
+        let s = on(rows);
+        let link = |e: &ax::Element| if e.role == "AXStaticText" { ax::Element { role: "AXLink".into(), ..e.clone() } } else { e.clone() };
+        Screen { others: s.others.iter().map(link).chain([at("AXStaticText", "12 euro", 300.0, 480.0), at("AXStaticText", "12 euro", 300.0, 580.0)]).collect(), ..s }
+    };
+    {
+        let (mut a, _tx) = agent(linked(["order 100", "order 200"]));
+        a.listed = a.read_list().0;
+        let id = a.listed.iter().position(|e| e.label == "Archive").unwrap() + 1;
+        show(linked(["order 200", "order 300"]));
+        assert_eq!(a.execute_inner(&call("click", json!({"id": id}))).0, LIST_MOVED);
+    }
     show(on(["order 100", "order 200"]));
     // The first order is gone, and the rows moved up.
     show(on(["order 200", "order 300"]));
@@ -1775,15 +1788,42 @@ fn the_other_app_is_told_whether_the_text_went_out() {
         assert_eq!(run(on, &[(click(), Some(true)), (key("cmd+enter"), Some(false))]).0, Some(Sent::Maybe), "{presses:?}");
     }
     // What went out stays so.
-    let twice = Screen { then: Some(Box::new(stays("Another text"))), ..stays(text) };
-    assert_eq!(run(twice, &[(click(), Some(true)), (key("enter"), Some(false))]).0, Some(Sent::Yes));
+    let (mut a, tx) = agent(send(text));
+    a.begin(&AgentCmd::FromApp("send it".into(), None, None));
+    with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&click()));
+    show(stays("Another text"));
+    with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&key("enter")));
+    assert_eq!(*a.shared.sent.lock(), Some(Sent::Yes));
+    // Only that very box, and empty: not a search box, another chat or another app that has the keyboard then, and not a text that
+    // Return changed.
+    let boxes = |label: &str, held: &str| Screen { focus: boxed("AXTextArea", label, held), ..stays("") };
+    for after in [
+        boxes("Search", ""),
+        boxes("Message to Sam de Wit", ""),
+        Screen { window: 13, ..stays("") },
+        Screen { app: "TextEdit", bundle: "com.apple.TextEdit", ..stays("") },
+        Screen { focus: None, ..stays("") },
+        stays("BOX-484 is ready @Mira Bakker"),
+        stays("BOX-484\nis ready"),
+    ] {
+        let what = format!("{} {:?}", after.app, after.focus);
+        assert_eq!(run(Screen { then: Some(Box::new(after)), ..stays(text) }, &[(click(), Some(true))]).0, Some(Sent::Maybe), "{what}");
+    }
+    // An empty box that reads as its own hint.
+    assert_eq!(run(Screen { then: Some(Box::new(boxes("Message to Mira Bakker", "Message to Mira Bakker"))), ..stays(text) }, &[(click(), Some(true))]).0, Some(Sent::Yes));
+    // A yes to a button that can send too, and a no after it.
+    let flagged = |step: ToolCall| ToolCall { args: { let mut v = step.args.clone(); v["sensitive"] = json!(true); v }, ..step };
+    for name in ["Submit", "Forward", "Publish", "Reply all"] {
+        let on = Screen { under: el("AXButton", name), ..stays(text) };
+        assert_eq!(run(on, &[(flagged(click()), Some(true)), (key("enter"), Some(false))]).0, Some(Sent::Maybe), "{name}");
+    }
     // A yes to something else says nothing of the text.
     for name in ["Delete", "Delete comment", "Send later", "Don't send", "Send feedback", "Post settings"] {
         let on = Screen { under: el("AXButton", name), ..send(text) };
-        assert_eq!(run(on, &[(click(), Some(true)), (key("tab"), None)]), (None, Some(Placed::No)), "{name}");
+        assert_eq!(run(on, &[(click(), Some(true)), (key("tab"), None)]), (Some(Sent::Maybe), Some(Placed::No)), "{name}");
     }
-    let flagged = |step: ToolCall| ToolCall { args: { let mut v = step.args.clone(); v["sensitive"] = json!(true); v }, ..step };
-    assert_eq!(run(send(text), &[(flagged(key("backspace")), Some(true))]).0, None);
+    assert_eq!(run(send(text), &[(flagged(key("backspace")), Some(true))]).0, Some(Sent::Maybe));
+    assert_eq!(run(send(text), &[(key("tab"), None)]).0, None, "nothing was asked");
     // The press gave an error that says nothing of what it did.
     let (mut a, tx) = agent(send(text));
     a.begin(&AgentCmd::FromApp("send it".into(), None, None));
