@@ -2603,7 +2603,8 @@ impl Agent {
             self.kept.moved += 1;
             return Err(NotDone(LIST_MOVED.into()).into());
         }
-        let which = which.map(|w| format!(" at “{}”", guard::shown(&w))).unwrap_or_default();
+        let no_row = crate::textmode::NO_ROW;
+        let which = which.map(|w| if w == no_row { format!(" ({no_row})") } else { format!(" at “{}”", guard::shown(&w)) }).unwrap_or_default();
         let key = format!("{:?} {} {}{which}", ask.to.window, ask.to.app, if ask.to.name.is_empty() { &ask.what } else { &ask.to.name });
         // “Click “Send” in Slack: “BOX-484 is ready””, for the card: what, where, which one, and the text.
         let line = ask.to.held.as_deref().unwrap_or(&ask.to.wrote);
