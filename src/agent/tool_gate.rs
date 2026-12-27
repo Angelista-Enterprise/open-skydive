@@ -99,7 +99,8 @@ impl Seen {
     /// [`guard::misplaced`] for a call of another app's task: a text in a page, or an address that brings its own.
     pub fn misplaced(&self, tool: &McpTool, args: &Value, place: Option<&guard::Place>) -> Option<&'static str> {
         let address = strings("", args).into_iter().filter(|(key, _)| *key == "url").find_map(|(_, s)| guard::written_in(s));
-        address.or_else(|| self.acts(tool, args).into_iter().find_map(|(input, to)| guard::misplaced(input, &to, &[], place)))
+        // A page with no address waits for the owner's yes at each step here (`judge`).
+        address.or_else(|| self.acts(tool, args).into_iter().find_map(|(input, to)| guard::misplaced(input, &Target { unread: false, ..to }, &[], place)))
     }
 
     /// After a call: what it answered, and what it left in the page. None: it failed or was stopped, maybe halfway, so
@@ -135,8 +136,8 @@ impl Seen {
         let on = |v, keys: &[&str], role| self.controls(&tool.server, said(v, keys), role);
         const AT: &[&str] = &["target", "ref", "selector", "uid"];
         const FORMS: &[&str] = &["fields", "elements", "inputs"];
-        // `press_sequentially` types.
-        let types = !any(&["click", "tap", "dblclick"]) && (FORMS.iter().any(|k| args[*k].is_array()) || ["text", "value", "submit"].iter().any(|k| !args[*k].is_null()));
+        // `press_sequentially` and `click_and_type` type; a text of another press is the name of what it presses.
+        let types = any(&["sequentially", "type", "fill"]);
         let key = said(args, &["key", "keys", "combo"]);
         if any(&["drag"]) {
             on(args, &["endTarget", "endRef"], "AXButton").into_iter().map(|to| (Input::Drop, to)).collect()
@@ -146,16 +147,16 @@ impl Seen {
         } else if any(&["click", "tap", "dblclick", "press"]) && !types {
             // The control itself comes last: it has the keyboard after it.
             on(args, AT, "AXButton").into_iter().rev().map(|to| (Input::Press(said(args, &["element", "name", "label"])), to)).collect()
-        } else if any(&["type", "fill", "input", "select", "check", "uncheck", "press"]) {
+        } else if any(&["type", "fill", "input", "select", "check", "uncheck", "sequentially"]) {
             let mut out = Vec::new();
             for f in FORMS.iter().find_map(|k| args[*k].as_array()).map_or(vec![args], |f| f.iter().collect()) {
                 let mut to = on(f, AT, "AXTextField").swap_remove(0);
                 if to.role != "AXSearchField" {
                     to.role = "AXTextField".into();
                 }
-                let text = said(f, &["text", "value"]);
+                let text = said(f, &["text", "value", "content"]);
                 out.push((Input::Text(text), to.clone()));
-                if text.contains('\n') || [f, args].iter().any(|v| v["submit"] == true) {
+                if text.contains('\n') || [f, args].iter().any(|v| ["submit", "submitKey", "submit_key", "press_enter", "pressEnter"].iter().any(|k| v[*k] == true || v[*k].as_str().is_some_and(|k| !k.is_empty()))) {
                     out.push((Input::Key("enter"), Target { typed: true, wrote: text.into(), ..to }));
                 }
             }

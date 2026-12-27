@@ -372,6 +372,11 @@ impl Controller {
         if self.know.cleared.is_some() {
             to.unread = ax::reached(at.map(|(x, y)| (x as f64, y as f64))).unread;
         }
+        // A box with no name goes by what it holds, and that changes while it is typed.
+        let name = to.name.trim_matches(['\u{2026}', ' ']);
+        if !name.is_empty() && self.know.wrote.contains(name) {
+            to.name.clear();
+        }
         let apps = at.map_or_else(self.apps_with_keys, |(x, y)| (self.app_at)(x, y).into_iter().collect());
         let mut needs = self.shared.needs.lock();
         if needs.is_none() {

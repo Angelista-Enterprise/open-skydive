@@ -1755,6 +1755,9 @@ fn a_text_of_another_app_goes_only_to_the_chat_that_the_owner_named() {
         ("BOX-484", "BOX-484 clients", false),
         ("Bakker", "Mira Bakker", false),
         ("Mira", "Mira's team", false),
+        ("Mira", "Mira 2 anderen", false),
+        ("Mira", "Mira klanten van de studio", false),
+        ("Mira Bakker", "Mira Bakker (she/her)", true),
         ("mira", "Mira Bakker", true),
         ("Sam d\u{2019}Arc", "Sam d'Arc", true),
         ("Zoe\u{308}", "Zo\u{eb} (DM)", true),
@@ -1764,7 +1767,7 @@ fn a_text_of_another_app_goes_only_to_the_chat_that_the_owner_named() {
         there(Some(("Slack", name)), "general", &format!("Message to {chat}"), on);
     }
     // The box names someone else, whatever the title says.
-    for label in ["Message Sam de Wit in thread", "Nachricht an Sam de Wit", "What's your status?", "@Sam de Wit"] {
+    for label in ["Message Sam de Wit in thread", "Nachricht an Sam de Wit", "What's your status?", "@Sam de Wit", "Reply to Mira Bakker"] {
         there(mira, "Mira Bakker", label, false);
     }
     // No word of the name is lost, and no later part of a title is a chat.
@@ -1775,13 +1778,22 @@ fn a_text_of_another_app_goes_only_to_the_chat_that_the_owner_named() {
         ("Mira", "Chat | Sam de Wit | Microsoft Teams - Google Chrome - Mira (Work)", false),
         ("puzzlebox-studio", "Chat | Sam de Wit | puzzlebox-studio | Microsoft Teams", false),
         ("Sam de Wit", "Chat | Sam de Wit | Microsoft Teams", true),
+        ("box-484", "Chat | box-484 - klanten | Microsoft Teams", false),
+        ("Mira", "Chat | Mira - Sam overleg | Microsoft Teams", false),
+        ("box-484 - klanten", "Chat | box-484 - klanten | Microsoft Teams", true),
     ] {
         let place = Some(("Teams", name));
         if on { goes(place, teams(title), &text) } else { refused(place, teams(title), &text, guard::WHERE) }
     }
+    goes(Some(("Microsoft Teams", "Sam de Wit")), teams("Chat | Sam de Wit | Microsoft Teams"), &text);
+    // A chat of Messages is its whole title, and a channel can be called as another app.
+    refused(Some(("Messages", "Mira Bakker")), Screen { app: "Messages", bundle: "com.apple.MobileSMS", ..chat("Mira Bakker - klanten", "iMessage") }, &text, guard::WHERE);
+    refused(Some(("Slack", "puzzlebox-studio")), chat("teams - puzzlebox-studio - Slack", "Message"), &text, guard::WHERE);
+    goes(None, chat("general - puzzlebox-studio - Slack", "Search puzzlebox-studio"), &text);
     // The box where the person is chosen takes the name and nothing else.
     let to = || Screen { app: "Messages", bundle: "com.apple.MobileSMS", ..chat("New Message", "To:") };
     goes(Some(("Messages", "Mira Bakker")), to(), &typed("Mira Bakker"));
+    goes(Some(("Messages", "Mira Bakker")), to(), &typed("mira"));
     refused(Some(("Messages", "Mira Bakker")), to(), &text, guard::WHERE);
     refused(mira, chat("general", "Message"), &key("ctrl+y"), guard::WHERE);
     // A page that cannot say where it is.
@@ -1811,8 +1823,10 @@ fn a_text_of_another_app_goes_only_to_the_chat_that_the_owner_named() {
         assert_eq!(guard::written_in(url), None, "{url}");
     }
     // Typed in two parts, it is seen when Return opens it.
-    let bar = Screen { page: None, focus: boxed("AXTextField", "Address and search bar", "https://mail.google.com/mail/?view=cm&body=ready"), ..page(SHOP, "", "") };
-    refused(mira, bar, &key("enter"), guard::NOT_HERE);
+    for (held, needs) in [("https://mail.google.com/mail/?view=cm&body=ready", guard::NOT_HERE), ("sms:+31600000000&body=ready", guard::WHERE), ("tg://msg?text=ready", guard::WHERE)] {
+        let bar = Screen { page: None, focus: boxed("AXTextField", "Address and search bar", held), ..page(SHOP, "", "") };
+        refused(mira, bar, &key("enter"), needs);
+    }
     // A menu's Paste and a drop.
     let menu = |on: Screen| Screen { under: el("AXMenuItem", "Paste"), ..on };
     refused(mira, menu(chat("general", "Message")), &click(), guard::WHERE);
@@ -1862,6 +1876,22 @@ fn a_browser_tool_types_only_in_the_chat_that_the_owner_named() {
     }
     let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.review_tool(&tool("browser_press_sequentially"), &json!({"ref": "e1", "text": "x", "submit": true}), "type"));
     assert_eq!(asked.len(), 1, "it sends");
+    // On a normal page, for the owner's own task too: a text of a press names what it presses, and more words submit.
+    a.begin(&AgentCmd::Message("send it".into()));
+    a.tools.ran(&tool("browser_snapshot"), &json!({}), Some("- Page URL: https://puzzlebox-studio.example/box\n- textbox \"Text\" [ref=e1]\n- button \"Send\" [ref=e4]"));
+    for (tool_name, step) in [
+        ("press", json!({"ref": "e4", "text": "Send"})),
+        ("press_button", json!({"ref": "e4", "submit": false})),
+        ("press_button", json!({"text": "Send"})),
+        ("press_key", json!({"text": "Enter"})),
+        ("click_and_type", json!({"ref": "e1", "text": "x", "submit": true})),
+        ("type_text", json!({"ref": "e1", "text": "x", "submitKey": "Enter"})),
+    ] {
+        let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.review_tool(&tool(tool_name), &step, tool_name));
+        assert_eq!(asked.len(), 1, "{tool_name} {step}");
+    }
+    let (no, asked) = with_owner(&mut a, &tx, Some(false), |a| a.review_tool(&tool("browser_click"), &json!({"ref": "e1", "text": "Text"}), "click"));
+    assert!(no.is_none() && asked.is_empty(), "{asked:?}");
 }
 
 #[test]
@@ -1877,6 +1907,17 @@ fn return_in_a_chat_whose_name_looks_like_a_search_waits_for_a_yes() {
     for label in ["Search", "Search messages", "Zoek in berichten", "Berichten zoeken", "Chats zoeken", "Quick search", "Find or start a conversation", "Search Slack"] {
         let on = Screen { focus: boxed("AXTextField", label, "Mira"), ..slack() };
         assert!(!waits(&on, &key("enter")) && !waits(&on, &key("cmd+enter")), "{label}");
+    }
+    for (url, label) in [
+        ("https://www.facebook.com/", "Search Marketplace"),
+        ("https://www.facebook.com/", "Zoeken op Facebook"),
+        ("https://app.slack.com/client", "Filter by status"),
+        ("https://www.linkedin.com/messaging/", "Berichten zoeken"),
+        (SHOP, "Post code search"),
+        (SHOP, "Comment filter"),
+    ] {
+        let on = Screen { focus: boxed("AXTextField", label, "Mira"), ..page(url, "", "") };
+        assert!(!waits(&on, &key("enter")), "{label}");
     }
 }
 
