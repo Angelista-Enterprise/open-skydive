@@ -96,6 +96,12 @@ impl Seen {
         (Verdict::Allow, None)
     }
 
+    /// [`guard::misplaced`] for a call of another app's task: a text in a page, or an address that brings its own.
+    pub fn misplaced(&self, tool: &McpTool, args: &Value, place: Option<&guard::Place>) -> Option<&'static str> {
+        let address = strings("", args).into_iter().filter(|(key, _)| *key == "url").find_map(|(_, s)| guard::written_in(s));
+        address.or_else(|| self.acts(tool, args).into_iter().find_map(|(input, to)| guard::misplaced(input, &to, &[], place)))
+    }
+
     /// After a call: what it answered, and what it left in the page. None: it failed or was stopped, maybe halfway, so
     /// the text can be there and the page can be another one.
     pub fn ran(&mut self, tool: &McpTool, args: &Value, answer: Option<&str>) {

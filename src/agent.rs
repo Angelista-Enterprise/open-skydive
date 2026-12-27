@@ -119,6 +119,8 @@ const NO_BOX: &str = "not typed: no text box has the keyboard. Click the box fir
 /// How a task ends that tries again what the owner said no to.
 const SAID_NO: &str = "Not done: you said no.";
 const SAID_PRIVATE: &str = "Not done: a private window is in front, and I cannot see it.";
+const SAID_WHERE: &str = "Not done: I do not know in which chat this text goes. Nothing was typed there.";
+const SAID_NOT_HERE: &str = "Not done: I cannot write a new mail or a note yet. Nothing was typed there.";
 const CANCELLED: &str = "The user cancelled this action during review. They said no: never do it again, and not in another way. If nothing else of the task is left, call done now and say that they said no.";
 /// How long a panel gets to close after a press that gave an error.
 const CLOSES: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 500 });
@@ -713,6 +715,10 @@ impl Agent {
         if matches!(cmd, AgentCmd::Message(_) | AgentCmd::Chat(_)) {
             self.shared.owners.store(true, Ordering::SeqCst);
         }
+        if matches!(cmd, AgentCmd::FromApp(..) | AgentCmd::Message(_) | AgentCmd::Chat(_) | AgentCmd::Live(_)) {
+            *self.shared.place.lock() = self.for_app.then(|| self.shared.next_place.lock().take());
+            *self.shared.needs.lock() = None;
+        }
         let same = self.kept.before(cmd, self.asked);
         if let Some(c) = self.ctl.as_mut().filter(|_| !same) {
             c.know.new_task();
@@ -893,7 +899,22 @@ impl Agent {
             _ => None,
         };
         let never = self.shared.config.read().behavior.never_apps.clone();
-        guard::keep_out(open.as_ref().unwrap_or(action), &never, at, keys)
+        guard::keep_out(open.as_ref().unwrap_or(action), &never, at, keys).or_else(|| {
+            let needs = match action {
+                Action::OpenUrl { url, .. } => guard::written_in(url),
+                Action::ComposeEmail { .. } => Some(guard::NOT_HERE),
+                _ => None,
+            };
+            self.misplaced(needs)
+        })
+    }
+
+    /// Ends a task of another app that would put a text in a private place in that way: what it is told.
+    fn misplaced(&self, needs: Option<&'static str>) -> Option<String> {
+        needs.filter(|_| self.shared.place.lock().is_some()).map(|needs| {
+            self.shared.needs.lock().get_or_insert(needs);
+            guard::NOWHERE.into()
+        })
     }
 
     fn reset(&mut self) {
@@ -1491,6 +1512,14 @@ impl Agent {
             if after == After::Continue && (self.kept.no_again || talked && !self.kept.refused.is_empty()) {
                 self.log("assistant", SAID_NO);
                 self.show_reply(SAID_NO, false);
+                self.asked = true;
+                return Ok(());
+            }
+            let needs = *self.shared.needs.lock();
+            if let Some(needs) = needs {
+                let said = if needs == guard::NOT_HERE { SAID_NOT_HERE } else { SAID_WHERE };
+                self.log("assistant", said);
+                self.show_reply(said, false);
                 self.asked = true;
                 return Ok(());
             }
@@ -2381,6 +2410,10 @@ impl Agent {
             return Some((guard::NEEDS_DRIVE.into(), After::Continue));
         }
         let plain = mcp_args(tool, args).unwrap_or_default();
+        let needs = self.tools.misplaced(tool, &plain, self.shared.place.lock().clone().flatten().as_ref());
+        if let Some(no) = self.misplaced(needs) {
+            return Some((no, After::Continue));
+        }
         let (verdict, what) = {
             let b = &self.shared.config.read().behavior;
             self.tools.judge(tool, &plain, &b.never_apps, b.confirm_sends)
@@ -2413,6 +2446,9 @@ impl Agent {
     fn execute(&mut self, call: &ToolCall) -> (String, After) {
         let t = Instant::now();
         self.last_via = None;
+        if self.shared.needs.lock().is_some() {
+            return (guard::NOWHERE.into(), After::Continue);
+        }
         if let Some(r) = self.live_before(call) {
             return r;
         }
@@ -2922,6 +2958,7 @@ impl Agent {
                 )
             }
             Err(e) if e.is::<NotDone>() || e.is::<Ask>() => (e.to_string(), After::Continue),
+            Err(_) if self.shared.needs.lock().is_some() => (guard::NOWHERE.into(), After::Continue),
             Err(e) => {
                 self.shared.push_feed(FeedKind::Error, format!("{desc} failed: {e:#}"));
                 (format!("error: {e:#}"), After::Continue)

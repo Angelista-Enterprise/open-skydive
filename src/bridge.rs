@@ -107,7 +107,7 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
                         shared.linked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     // `finger`: a yes that Gnomon's own card took by finger or password counts here.
-                    json!({"ok": true, "v": 1, "word": w, "finger": true, "background": cfg!(target_os = "macos"), "drive": cfg!(target_os = "macos")})
+                    json!({"ok": true, "v": 1, "word": w, "finger": true, "place": true, "background": cfg!(target_os = "macos"), "drive": cfg!(target_os = "macos")})
                 }
                 Ok(_) => json!({"error": "wait for the answer to hello"}),
                 Err(e) => json!({"error": format!("no word: {e}")}),
@@ -372,6 +372,14 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 (Some(Some("background")), Some(Some(id))) if cfg!(target_os = "macos") && id <= u32::MAX.into() => Some(Some(id as u32)),
                 _ => return json!({"error": "mode is drive or background, and window is the number of a window"}),
             };
+            // Gnomon takes both from the owner's own words, never from a model.
+            let place = match given("place").map(|p| (p["app"].as_str(), p["name"].as_str())) {
+                None => None,
+                Some((Some(app), Some(name))) if [app, name].iter().all(|s| s.chars().count() <= 200 && s.chars().any(char::is_alphanumeric)) => {
+                    Some(crate::guard::Place { app: app.into(), name: name.into() })
+                }
+                _ => return json!({"error": "place is the app and the name of the person or the channel, each a text"}),
+            };
             // Checked and claimed under one lock: two connections at once
             // can't both get through.
             let mut last = LAST_TASK.lock();
@@ -387,6 +395,8 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             *shared.window.lock() = None;
             *shared.ended.lock() = None;
             *shared.background.lock() = background;
+            *shared.next_place.lock() = place;
+            *shared.needs.lock() = None;
             shared.acted.store(false, std::sync::atomic::Ordering::SeqCst);
             let _ = agent.send(AgentCmd::FromApp(text, exact.map(|e| crate::place::Exact(e.into()))));
             let mut reply = json!({"ok": true, "note": "started; poll skydive_status", "done": done});
@@ -461,6 +471,9 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             reply["acted"] = json!(shared.acted.load(std::sync::atomic::Ordering::SeqCst));
             if let Some(ended) = *shared.ended.lock() {
                 reply["ended"] = json!(ended);
+            }
+            if let Some(needs) = *shared.needs.lock() {
+                reply["needs"] = json!(needs);
             }
             if let Some((id, bundle)) = shared.window.lock().as_ref() {
                 reply["window"] = json!({"id": id, "bundle": bundle, "private": shared.private.load(std::sync::atomic::Ordering::SeqCst)});
@@ -796,6 +809,31 @@ mod tests {
     }
 
     #[test]
+    fn the_place_of_a_text_is_taken_and_what_a_task_misses_is_told() {
+        let mut cfg = crate::config::Config::default();
+        cfg.behavior.allow_other_apps = true;
+        let shared = crate::shared::Shared::new(cfg);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let _one = TASKS.lock();
+        let run = |place: Value| {
+            ended();
+            handle(&shared, &tx, &json!({"op": "run_task", "text": "put it there", "place": place}))
+        };
+        let status = || handle(&shared, &tx, &json!({"op": "status"}));
+        *shared.needs.lock() = Some(crate::guard::WHERE);
+        assert_eq!(status()["needs"], "place");
+        assert_eq!(run(json!({"app": "Slack", "name": "Mira Bakker"}))["ok"], true);
+        assert!(status().get("needs").is_none() && rx.try_recv().is_ok(), "another task");
+        assert_eq!(shared.next_place.lock().take(), Some(crate::guard::Place { app: "Slack".into(), name: "Mira Bakker".into() }));
+        assert!(run(Value::Null)["ok"] == true && shared.next_place.lock().is_none() && rx.try_recv().is_ok());
+        for bad in [json!("Slack"), json!({"app": "Slack"}), json!({"app": "Slack", "name": " - "}), json!({"app": 1, "name": "Mira"}), json!({"app": "Slack", "name": "x".repeat(201)})] {
+            assert!(run(bad.clone())["error"].is_string() && rx.try_recv().is_err(), "{bad}");
+        }
+        // No model of another program fills it.
+        assert!(request_for("skydive_run_task", &json!({"text": "x", "place": {"app": "Slack", "name": "Mira"}})).unwrap().get("place").is_none());
+    }
+
+    #[test]
     fn the_window_a_task_works_in_is_told_while_it_runs_and_when_it_has_ended() {
         let mut cfg = crate::config::Config::default();
         cfg.behavior.allow_other_apps = true;
@@ -1095,6 +1133,7 @@ mod tests {
                 };
                 let hello = says(json!({"op": "hello"}));
                 assert_eq!(hello["finger"], true, "Gnomon asks this before it shows such a card");
+                assert_eq!(hello["place"], true, "and this before it sends a text for a chat");
                 let word = hello["word"].clone();
                 let finger = |id: &str| json!({"op": "review", "id": id, "what": "Click Send", "allow": true, "word": word, "by": "finger"});
                 let face = |id: &str| json!({"op": "face", "review": id, "word": word, "finger": true});

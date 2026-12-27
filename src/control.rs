@@ -344,6 +344,7 @@ impl Controller {
             None => self.free((self.apps_with_keys)()).map_err(|e| if e.to_string() == guard::KEPT_OUT { anyhow!(guard::KEYS_OUT) } else { e })?,
         }
         let to = self.reach(at);
+        self.placed(input, at, &to)?;
         // The menu of an editor pastes into its terminal.
         if matches!(input, Input::Press(_)) && guard::pastes(&to.name) && (to.terminal() || ax::reached(None).terminal()) {
             bail!(guard::NO_PASTE);
@@ -357,6 +358,21 @@ impl Controller {
                 Ok((to, why))
             }
         }
+    }
+
+    /// Err when a text of another app's task would go in a private app where the owner did not send it, and for all that
+    /// comes after it in that task.
+    fn placed(&self, input: Input, at: Option<(i32, i32)>, to: &Target) -> Result<()> {
+        let Some(place) = self.shared.place.lock().clone() else { return Ok(()) };
+        // “Paste” of a menu goes to the box with the keyboard.
+        let paste = matches!(input, Input::Press(_)) && guard::pastes(&to.name);
+        let (input, at, to) = if paste { (Input::Key("cmd+v"), None, &self.reach(None)) } else { (input, at, to) };
+        let apps = at.map_or_else(self.apps_with_keys, |(x, y)| (self.app_at)(x, y).into_iter().collect());
+        let mut needs = self.shared.needs.lock();
+        if needs.is_none() {
+            *needs = guard::misplaced(input, to, &apps, place.as_ref());
+        }
+        if needs.is_some() { Err(anyhow!(guard::NOWHERE)) } else { Ok(()) }
     }
 
     /// Why a “Yes” waits: the words above it say that it deletes, sends or pays.
