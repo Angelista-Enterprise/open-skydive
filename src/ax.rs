@@ -413,6 +413,30 @@ pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Ele
     }
 }
 
+/// Whether a click on `asked`, a control of the list, would go to that one: its own name must be there, and no name that
+/// only looks like it. “Archive order 900” was pressed for “Archive order 100”, which had scrolled away (2026-12-27).
+pub fn is_asked(asked: &Element, check: &Check) -> bool {
+    // The label of a menu button ends with what is chosen in it.
+    let own = |e: &Element| if e.role == "AXPopUpButton" { state_of(&e.label).0.to_string() } else { own_name(&e.label).to_string() };
+    let name = |e: &Element| crate::guard::untimed(&own(e)).trim().to_lowercase();
+    let (there, moved) = match check {
+        Check::Hit(e) => (e, false),
+        Check::Moved { to, .. } => (to, true),
+        // A text can lie in a link with a name of its own.
+        Check::Wrong { .. } => return !pressable(&asked.role),
+        Check::Unknown => return true,
+    };
+    let (want, is) = (name(asked), name(there));
+    // The same button with a description after its name (“Archive, opens a window”; “Archive all” is another), or a text or a row
+    // around it with all its words.
+    let described = |long: &str, short: &str| !short.is_empty() && long.strip_prefix(short).is_some_and(|more| more.trim_start().starts_with([',', ';', '(']));
+    let same = there.role == asked.role && same_frame(there.frame, asked.frame) && (described(&is, &want) || described(&want, &is));
+    let words = target_words(&asked.label);
+    let whole = label_score(&there.role, &there.label, &words) > 1;
+    let around = !moved && if pressable(&asked.role) { whole && !pressable(&there.role) } else { whole || words.is_empty() };
+    !is.is_empty() && (is == want || same || around)
+}
+
 /// Whether an element's centre is on the main display (`size` in points,
 /// origin top-left). Only that display is captured and controlled, so an
 /// element named like the target but on another display is not the one
@@ -2859,6 +2883,50 @@ mod tests {
         let marks = pick_landmarks(&found, (447.0, 443.0), "Like", (1470.0, 956.0));
         let names: Vec<_> = marks.iter().map(|e| e.label.as_str()).collect();
         assert_eq!(names, ["Home", "Jobs"]);
+    }
+
+    #[test]
+    fn a_button_of_the_list_is_that_one_or_none() {
+        let button = |label: &str, y: f64| el("AXButton", label, 100.0, y, 200.0, 30.0);
+        for (asked, there) in [
+            ("Show two alerts", "Show very late alert"),
+            ("Approve 100", "Approve 900"),
+            ("Archive order 100", "Archive order 900"),
+            ("Send to Mira Bakker", "Send to Sam Bakker"),
+            ("Turn off alarm 1", "Turn off alarm 2"),
+            ("Step 3: Pay now", "Step 3: Pay later"),
+            ("Archive order 10", "Archive order 100"),
+            ("Archive order 100", "Archive order 10"),
+            ("Mute", "Mute everyone"),
+            ("+", "-"),
+        ] {
+            let (gone, other) = (button(asked, 100.0), button(there, 100.0));
+            // At its place, and beside it.
+            for (p, under) in [((200.0, 115.0), Some(other.clone())), ((200.0, 175.0), None)] {
+                let check = decide(p, asked, under, std::slice::from_ref(&other));
+                assert!(check == Check::Unknown || !is_asked(&gone, &check), "{asked}: {check:?}");
+            }
+            assert!(is_asked(&gone, &decide((200.0, 115.0), asked, Some(gone.clone()), &[])), "{asked}");
+            // A little off: still that one.
+            let near = decide((200.0, 155.0), asked, None, &[gone.clone(), button(there, 300.0)]);
+            assert!(near == Check::Unknown || is_asked(&gone, &near), "{asked}: {near:?}");
+        }
+        // Its state changed, its name runs on, or the hit is a text of the same words.
+        assert!(is_asked(&button("Gift wrap: off", 0.0), &Check::Hit(button("Gift wrap: on", 0.0))));
+        assert!(is_asked(&button("Pay, 4:59 left", 0.0), &Check::Hit(button("Pay, 4:58 left", 0.0))));
+        assert!(is_asked(&button("BOX-484", 0.0), &Check::Hit(button("BOX-484, opens a window", 0.0))));
+        assert!(is_asked(&button("Archive BOX-484", 0.0), &Check::Hit(el("AXStaticText", "Archive BOX-484", 110.0, 5.0, 90.0, 20.0))));
+        assert!(!is_asked(&button("Save", 0.0), &Check::Hit(button("Save as", 60.0))));
+        // A text, a row or a picture of the list: another button is not pressed for it, the link around it is.
+        for role in ["AXStaticText", "AXRow", "AXCell", "AXImage"] {
+            let asked = el(role, "Archive order 100", 100.0, 100.0, 200.0, 30.0);
+            let (other, around) = (button("Archive order 900", 100.0), el("AXLink", "Archive order 100, 3 boxes", 90.0, 90.0, 300.0, 50.0));
+            for (p, under) in [((200.0, 115.0), Some(other.clone())), ((200.0, 175.0), None)] {
+                let check = decide(p, &asked.label, under, std::slice::from_ref(&other));
+                assert!(!is_asked(&asked, &check), "{role}: {check:?}");
+            }
+            assert!(is_asked(&asked, &Check::Hit(around)) && is_asked(&asked, &Check::Hit(asked.clone())), "{role}");
+        }
     }
 
     #[test]

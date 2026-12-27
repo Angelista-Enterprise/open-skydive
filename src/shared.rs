@@ -262,6 +262,14 @@ pub struct Shared {
     /// Whether a step of that task went out, or it is not sure that none did: a press, a text, an address, a tool that changes
     /// something. Set just before it goes. Without one the same task can run again with no harm.
     pub acted: AtomicBool,
+    /// Where the text of the task that runs goes, when another app gave it: None inside, the owner did not say where. None
+    /// outside: the owner gave it here, so their own words rule it.
+    pub place: Mutex<Option<Option<crate::guard::Place>>>,
+    /// Why that task ended before a text went in a private app (`guard::misplaced`). Nothing of it goes out after that.
+    pub needs: Mutex<Option<&'static str>>,
+    /// Whether a step of that task that sends a text went out after the owner's yes. False: they said no, or it was held back.
+    /// None: no such step came, or it is not known.
+    pub sent: Mutex<Option<bool>>,
     /// The source file that asked for the last stop: `src/bridge.rs` is another app, `src/watch.rs` Esc or the mouse.
     pub stopped_by: Mutex<&'static str>,
     /// When Gnomon last said that its card is on the screen, and the question that stands on it (`face` on the bridge).
@@ -336,6 +344,9 @@ impl Shared {
             window: Mutex::new(None),
             private: AtomicBool::new(false),
             ended: Mutex::new(None),
+            place: Mutex::new(None),
+            needs: Mutex::new(None),
+            sent: Mutex::new(None),
             stopped_by: Mutex::new(""),
             face: Mutex::new(None),
             face_takes_finger: AtomicBool::new(false),

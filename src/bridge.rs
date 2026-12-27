@@ -107,7 +107,7 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
                         shared.linked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     // `finger`: a yes that Gnomon's own card took by finger or password counts here.
-                    json!({"ok": true, "v": 1, "word": w, "finger": true, "background": cfg!(target_os = "macos"), "drive": cfg!(target_os = "macos"), "private": true})
+                    json!({"ok": true, "v": 1, "word": w, "finger": true, "place": true, "sent": true, "background": cfg!(target_os = "macos"), "drive": cfg!(target_os = "macos"), "private": true})
                 }
                 Ok(_) => json!({"error": "wait for the answer to hello"}),
                 Err(e) => json!({"error": format!("no word: {e}")}),
@@ -381,6 +381,14 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             if private && !shared.config.read().all_local() {
                 return json!({"error": "a private task needs a model on this Mac, and the settings name another one"});
             }
+            // Gnomon takes both from the owner's own words, never from a model.
+            let place = match given("place").map(|p| (p["app"].as_str(), p["name"].as_str())) {
+                None => None,
+                Some((Some(app), Some(name))) if [app, name].iter().all(|s| s.chars().count() <= 200 && s.chars().any(char::is_alphanumeric)) => {
+                    Some(crate::guard::Place { app: app.into(), name: name.into() })
+                }
+                _ => return json!({"error": "place is the app and the name of the person or the channel, each a text"}),
+            };
             // Checked and claimed under one lock: two connections at once
             // can't both get through.
             let mut last = LAST_TASK.lock();
@@ -397,8 +405,10 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             *shared.ended.lock() = None;
             *shared.background.lock() = background;
             shared.private_task.store(private, std::sync::atomic::Ordering::SeqCst);
+            *shared.needs.lock() = None;
+            *shared.sent.lock() = None;
             shared.acted.store(false, std::sync::atomic::Ordering::SeqCst);
-            let _ = agent.send(AgentCmd::FromApp(text, exact.map(|e| crate::place::Exact(e.into()))));
+            let _ = agent.send(AgentCmd::FromApp(text, exact.map(|e| crate::place::Exact(e.into())), place));
             let mut reply = json!({"ok": true, "note": "started; poll skydive_status", "done": done});
             if exact.is_some() {
                 reply["exact"] = json!(true);
@@ -474,6 +484,13 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             reply["acted"] = json!(shared.acted.load(std::sync::atomic::Ordering::SeqCst));
             if let Some(ended) = *shared.ended.lock() {
                 reply["ended"] = json!(ended);
+            }
+            if let Some(needs) = *shared.needs.lock() {
+                reply["needs"] = json!(needs);
+            }
+            // Refused before a text went in: nothing was sent.
+            if let Some(sent) = shared.sent.lock().or(shared.needs.lock().map(|_| false)) {
+                reply["sent"] = json!(sent);
             }
             if let Some((id, bundle)) = shared.window.lock().as_ref() {
                 reply["window"] = json!({"id": id, "bundle": bundle, "private": shared.private.load(std::sync::atomic::Ordering::SeqCst)});
@@ -728,7 +745,7 @@ mod tests {
 
         shared.running.store(false, SeqCst);
         assert_eq!(handle(&shared, &tx, &task)["ok"], true);
-        assert!(matches!(rx.try_recv(), Ok(AgentCmd::FromApp(t, None)) if t == "open LinkedIn"));
+        assert!(matches!(rx.try_recv(), Ok(AgentCmd::FromApp(t, None, None)) if t == "open LinkedIn"));
         // Handed over but not picked up yet: a second one waits.
         assert!(handle(&shared, &tx, &task)["error"].is_string());
         // Stop always goes through.
@@ -754,7 +771,7 @@ mod tests {
         // Said like an instant command: with a text to put in it is still a task.
         let r = run(json!({"op": "run_task", "text": "draft it for Mira Bakker", "said": "open Slack", "exact": text}));
         assert_eq!((&r["ok"], &r["exact"]), (&json!(true), &json!(true)), "{r}");
-        let Ok(AgentCmd::FromApp(task, Some(exact))) = rx.try_recv() else { panic!("no task with its text") };
+        let Ok(AgentCmd::FromApp(task, Some(exact), None)) = rx.try_recv() else { panic!("no task with its text") };
         assert_eq!(exact.0, text);
         assert!(task.starts_with("open Slack\n(draft it for Mira Bakker)\n") && !task.contains("hinge"), "{task}");
         assert!(shared.ui.lock().feed.iter().all(|f| !f.text.contains("Hi Mira")), "{:?}", shared.ui.lock().feed);
@@ -828,6 +845,33 @@ mod tests {
         for bad in [json!({"mode": "Background"}), json!({"mode": 1}), json!({"mode": "background", "window": "412"}), json!({"mode": "background", "window": -1})] {
             assert!(run(bad.clone())["error"].is_string() && rx.try_recv().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_place_of_a_text_is_taken_and_what_a_task_misses_is_told() {
+        let mut cfg = crate::config::Config::default();
+        cfg.behavior.allow_other_apps = true;
+        let shared = crate::shared::Shared::new(cfg);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let _one = TASKS.lock();
+        let run = |place: Value| {
+            ended();
+            handle(&shared, &tx, &json!({"op": "run_task", "text": "put it there", "place": place}))
+        };
+        let status = || handle(&shared, &tx, &json!({"op": "status"}));
+        *shared.needs.lock() = Some(crate::guard::WHERE);
+        assert!(status()["needs"] == "place" && status()["sent"] == false);
+        *shared.sent.lock() = Some(true);
+        assert_eq!(status()["sent"], true);
+        assert_eq!(run(json!({"app": "Slack", "name": "Mira Bakker"}))["ok"], true);
+        assert!(status().get("needs").is_none() && status().get("sent").is_none(), "another task");
+        assert!(matches!(rx.try_recv(), Ok(AgentCmd::FromApp(_, None, Some(p))) if (&*p.app, &*p.name) == ("Slack", "Mira Bakker")));
+        assert!(run(Value::Null)["ok"] == true && matches!(rx.try_recv(), Ok(AgentCmd::FromApp(_, None, None))));
+        for bad in [json!("Slack"), json!({"app": "Slack"}), json!({"app": "Slack", "name": " - "}), json!({"app": 1, "name": "Mira"}), json!({"app": "Slack", "name": "x".repeat(201)})] {
+            assert!(run(bad.clone())["error"].is_string() && rx.try_recv().is_err(), "{bad}");
+        }
+        // No model of another program fills it.
+        assert!(request_for("skydive_run_task", &json!({"text": "x", "place": {"app": "Slack", "name": "Mira"}})).unwrap().get("place").is_none());
     }
 
     #[test]
@@ -1130,6 +1174,7 @@ mod tests {
                 };
                 let hello = says(json!({"op": "hello"}));
                 assert_eq!(hello["finger"], true, "Gnomon asks this before it shows such a card");
+                assert!(hello["place"] == true && hello["sent"] == true, "and these before it sends a text for a chat");
                 let word = hello["word"].clone();
                 let finger = |id: &str| json!({"op": "review", "id": id, "what": "Click Send", "allow": true, "word": word, "by": "finger"});
                 let face = |id: &str| json!({"op": "face", "review": id, "word": word, "finger": true});

@@ -39,8 +39,9 @@ pub enum AgentCmd {
     /// Text from the user (typed, or a transcribed voice phrase).
     Message(String),
     /// A task from another app (MCP): always goes to the model, whose steps
-    /// pass the guard; never run as an instant command. With a text to put in a box as it is (`crate::place`).
-    FromApp(String, Option<place::Exact>),
+    /// pass the guard; never run as an instant command. With a text to put in a box as it is (`crate::place`), and the chat
+    /// that the owner named for it.
+    FromApp(String, Option<place::Exact>, Option<guard::Place>),
     Stop,
     /// Continue after a takeover.
     Resume,
@@ -119,6 +120,8 @@ const NO_BOX: &str = "not typed: no text box has the keyboard. Click the box fir
 /// How a task ends that tries again what the owner said no to.
 const SAID_NO: &str = "Not done: you said no.";
 const SAID_PRIVATE: &str = "Not done: a private window is in front, and I cannot see it.";
+const SAID_WHERE: &str = "Not done: I do not know in which chat this text goes. Nothing was typed there.";
+const SAID_NOT_HERE: &str = "Not done: I cannot write a new mail or a note yet. Nothing was typed there.";
 const CANCELLED: &str = "The user cancelled this action during review. They said no: never do it again, and not in another way. If nothing else of the task is left, call done now and say that they said no.";
 /// How long a panel gets to close after a press that gave an error.
 const CLOSES: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 500 });
@@ -345,7 +348,7 @@ impl Kept {
         if !same {
             *self = Self::default();
         }
-        if let AgentCmd::FromApp(_, exact) = cmd {
+        if let AgentCmd::FromApp(_, exact, _) = cmd {
             self.exact = exact.clone().map(|e| e.0);
         }
         same
@@ -676,8 +679,8 @@ impl Agent {
             match cmd {
                 AgentCmd::Message(t) if self.instant(&t, false) => {}
                 // A task from another app gets the same shortcut, and its result in the feed.
-                AgentCmd::FromApp(t, None) if self.instant(&t, true) => {}
-                AgentCmd::Message(t) | AgentCmd::FromApp(t, _) => {
+                AgentCmd::FromApp(t, None, _) if self.instant(&t, true) => {}
+                AgentCmd::Message(t) | AgentCmd::FromApp(t, ..) => {
                     self.repeats.user_asked(&t);
                     self.pending.push(t);
                     // Let quick follow-up phrases arrive in the same turn.
@@ -711,6 +714,11 @@ impl Agent {
         if matches!(cmd, AgentCmd::Message(_) | AgentCmd::Chat(_)) {
             self.shared.owners.store(true, Ordering::SeqCst);
         }
+        if matches!(cmd, AgentCmd::FromApp(..) | AgentCmd::Message(_) | AgentCmd::Chat(_) | AgentCmd::Live(_)) {
+            *self.shared.place.lock() = if let AgentCmd::FromApp(.., place) = cmd { Some(place.clone()) } else { None };
+            *self.shared.needs.lock() = None;
+            *self.shared.sent.lock() = None;
+        }
         let same = self.kept.before(cmd, self.asked);
         if let Some(c) = self.ctl.as_mut().filter(|_| !same) {
             c.know.new_task();
@@ -721,7 +729,7 @@ impl Agent {
             Some(crate::instant::Cmd::Press(k)) => !guard::harmless_key(&k),
             c => matches!(c, Some(crate::instant::Cmd::Click { .. } | crate::instant::Cmd::Type(_))),
         };
-        self.unsure = matches!(cmd, AgentCmd::FromApp(t, Some(_)) if t.split(place::READY).next().is_some_and(|w| w.lines().any(presses)));
+        self.unsure = matches!(cmd, AgentCmd::FromApp(t, Some(_), _) if t.split(place::READY).next().is_some_and(|w| w.lines().any(presses)));
     }
 
     /// Keys and text go to the app the user is working in, never into Open
@@ -891,7 +899,33 @@ impl Agent {
             _ => None,
         };
         let never = self.shared.config.read().behavior.never_apps.clone();
-        guard::keep_out(open.as_ref().unwrap_or(action), &never, at, keys)
+        guard::keep_out(open.as_ref().unwrap_or(action), &never, at, keys).or_else(|| {
+            let needs = match action {
+                Action::OpenUrl { url, .. } => guard::written_in(url),
+                Action::ComposeEmail { .. } => Some(guard::NOT_HERE),
+                _ => None,
+            };
+            self.misplaced(needs)
+        })
+    }
+
+    /// Whether the task is over because its text had no place to go; then the owner reads that.
+    fn ends_unplaced(&mut self) -> bool {
+        let needs = *self.shared.needs.lock();
+        let Some(needs) = needs else { return false };
+        let said = if needs == guard::NOT_HERE { SAID_NOT_HERE } else { SAID_WHERE };
+        self.log("assistant", said);
+        self.show_reply(said, false);
+        self.asked = true;
+        true
+    }
+
+    /// Ends a task of another app that would put a text in a private place in that way: what it is told.
+    fn misplaced(&self, needs: Option<&'static str>) -> Option<String> {
+        needs.filter(|_| self.shared.place.lock().is_some()).map(|needs| {
+            self.shared.needs.lock().get_or_insert(needs);
+            guard::NOWHERE.into()
+        })
     }
 
     fn reset(&mut self) {
@@ -1496,6 +1530,9 @@ impl Agent {
                 self.log("assistant", SAID_NO);
                 self.show_reply(SAID_NO, false);
                 self.asked = true;
+                return Ok(());
+            }
+            if self.ends_unplaced() {
                 return Ok(());
             }
             if after == After::Continue && self.kept.guesses > 1 {
@@ -2385,6 +2422,10 @@ impl Agent {
             return Some((guard::NEEDS_DRIVE.into(), After::Continue));
         }
         let plain = mcp_args(tool, args).unwrap_or_default();
+        let needs = self.tools.misplaced(tool, &plain, self.shared.place.lock().clone().flatten().as_ref());
+        if let Some(no) = self.misplaced(needs) {
+            return Some((no, After::Continue));
+        }
         let (verdict, what) = {
             let b = &self.shared.config.read().behavior;
             self.tools.judge(tool, &plain, &b.never_apps, b.confirm_sends)
@@ -2417,6 +2458,9 @@ impl Agent {
     fn execute(&mut self, call: &ToolCall) -> (String, After) {
         let t = Instant::now();
         self.last_via = None;
+        if self.shared.needs.lock().is_some() {
+            return (guard::NOWHERE.into(), After::Continue);
+        }
         if let Some(r) = self.live_before(call) {
             return r;
         }
@@ -2606,6 +2650,16 @@ impl Agent {
         // A second task sent the same message once more, and its question did not say so (2026-12-25).
         let same = ask.to.held.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&ask.to.wrote).trim();
         let same = (!same.is_empty()).then(|| hash_of([ask.to.place(), same.to_string()].into_iter()));
+        let sending = ask.sends.is_some() || if guard::text_entry(&ask.to.role) { ask.to.sends_typed() } else { guard::sends_text(&ask.to.name) };
+        // What the other app is told: a text that went out stays so, whatever comes after it.
+        let shared = self.shared.clone();
+        let went = move |sent: Option<bool>| {
+            let mut now = shared.sent.lock();
+            if sending && *now != Some(true) {
+                *now = sent;
+            }
+        };
+        let held = ask.to.held.clone().filter(|_| sending);
         let before = self.sent.iter().rev().find(|(h, _)| Some(*h) == same).map(|(_, at)| at.clone());
         // “Again” with no time stands only in the whole question.
         let sends = ask.sends.take().filter(|_| self.unseen().is_none() && (before.is_some() || !again));
@@ -2626,14 +2680,16 @@ impl Agent {
         }
         log::info!("guard: {}: waiting for an OK", ask.why);
         match self.review_here(&ask.what, &ask.why, true, ask.at) {
-            ReviewOutcome::Approved | ReviewOutcome::Passed => {}
+            ReviewOutcome::Approved | ReviewOutcome::Passed => went(None),
             ReviewOutcome::Cancelled => {
+                went(Some(false));
                 self.kept.refused.extend([key].into_iter().chain(text));
                 self.note_cancelled(&ask.why);
                 return Err(NotDone(CANCELLED.into()).into());
             }
             ReviewOutcome::Stopped => return Err(Interrupted.into()),
             ReviewOutcome::NoOwner(msg) => {
+                went(Some(false));
                 self.kept.lost += u32::from(msg == MOVED);
                 return Err(NotDone(msg).into());
             }
@@ -2647,7 +2703,19 @@ impl Agent {
         self.ctl_mut()?.know.allow(ask.to);
         let done = act(self);
         self.kept.lost = if done.as_ref().is_err_and(|e| e.is::<Ask>()) { self.kept.lost + 1 } else { 0 };
+        // Held back again: it did not go. With another error no one knows.
+        if done.as_ref().is_err_and(|e| e.is::<Ask>()) {
+            went(Some(false));
+        }
         let done = done.map_err(|e| if e.is::<Ask>() { NotDone(MOVED.into()).into() } else { e })?;
+        went(Some(true));
+        // The text stood in the box before the task, and the owner read it on the card.
+        if let Some((text, held)) = self.kept.exact.as_ref().zip(held)
+            && let is = place::stands(Some(""), &held, text)
+            && is.ok()
+        {
+            *self.shared.placed.lock() = Some(is);
+        }
         self.kept.gone_out.push(step);
         Ok(done)
     }
@@ -2928,6 +2996,7 @@ impl Agent {
                 )
             }
             Err(e) if e.is::<NotDone>() || e.is::<Ask>() => (e.to_string(), After::Continue),
+            Err(_) if self.shared.needs.lock().is_some() => (guard::NOWHERE.into(), After::Continue),
             Err(e) => {
                 self.shared.push_feed(FeedKind::Error, format!("{desc} failed: {e:#}"));
                 (format!("error: {e:#}"), After::Continue)
@@ -3044,6 +3113,27 @@ impl Agent {
                         }
                     }
                 };
+                // A control of the list: that very one or none. With another name or none at its place, it must still be what is there.
+                let far = |e: &ax::Element| (e.center().0 - sx as f64).hypot(e.center().1 - sy as f64);
+                let asked = self.listed.iter().filter(|e| !ax::takes_text(&e.role) && target.as_deref() == Some(&*e.label)).min_by(|a, b| far(a).total_cmp(&far(b)));
+                if let Some(e) = asked
+                    && !(ax::is_asked(e, &check) && (matches!(check, ax::Check::Hit(_) | ax::Check::Moved { .. }) || ax::on_top(e)))
+                {
+                    log::info!("click: refused, {} is not at its place: {check:?}", e.describe());
+                    return ok(&format!(
+                        "not clicked: {} is not at its place any more, and no other button is pressed for it. Look at the newest list: its name can be a little different now, or scroll until it is in view. Then click it by its id.",
+                        e.describe()
+                    ));
+                }
+                // More of that name: what stands beside it says which one it is. The list moved, and the “Archive” of the next row
+                // was pressed.
+                let beside = |all: &[ax::Element]| {
+                    let e = asked?;
+                    crate::textmode::which(ax::own_name(&e.label), e.center(), all).map(|w| guard::untimed(&w))
+                };
+                if beside(&self.listed).is_some_and(|was| beside(&ax::window_list().0) != Some(was)) {
+                    return Err(NotDone(LIST_MOVED.into()).into());
+                }
                 let check = self.caption_to_tile(check);
                 let lands = match &check {
                     ax::Check::Moved { to, .. } => {
@@ -3724,7 +3814,7 @@ impl Agent {
 
     /// A command this point does not handle runs after the task (a task from another app gets its own run then).
     fn defer(&mut self, cmd: AgentCmd) {
-        if let AgentCmd::FromApp(t, _) = &cmd {
+        if let AgentCmd::FromApp(t, ..) = &cmd {
             self.shared.push_feed(FeedKind::System, format!("Another app's task waits until this one ends: {}", place::told(t)));
         } else {
             log::info!("agent: {cmd:?} deferred until the task ends");
@@ -4631,10 +4721,10 @@ mod stuck_tests {
         assert_eq!(after(&answer, true), all());
         assert_eq!(after(&answer, false), (None, false), "a new ask after `done`");
         assert_eq!(after(&AgentCmd::CancelReview(1), false), all(), "a late answer to a review starts nothing");
-        for new in [AgentCmd::NewSession, AgentCmd::Stop, AgentCmd::FromApp("open Notes".into(), None)] {
+        for new in [AgentCmd::NewSession, AgentCmd::Stop, AgentCmd::FromApp("open Notes".into(), None, None)] {
             assert_eq!(after(&new, true), (None, false), "{new:?}");
         }
-        let next = AgentCmd::FromApp("put it in".into(), Some(place::Exact("the lid".into())));
+        let next = AgentCmd::FromApp("put it in".into(), Some(place::Exact("the lid".into())), None);
         assert_eq!(after(&next, true), (Some("the lid".into()), false));
     }
 
@@ -4651,7 +4741,7 @@ mod stuck_tests {
 
     #[test]
     fn a_log_never_holds_an_exact_text() {
-        let cmd = AgentCmd::FromApp("put the draft in".into(), Some(place::Exact("BOX-484 costs 12".into())));
+        let cmd = AgentCmd::FromApp("put the draft in".into(), Some(place::Exact("BOX-484 costs 12".into())), None);
         let log = format!("{cmd:?}");
         assert!(!log.contains("BOX-484") && log.contains("16 letters"), "{log}");
     }
@@ -4659,12 +4749,12 @@ mod stuck_tests {
     #[test]
     fn a_command_after_follow_ups_is_kept_in_order() {
         let (tx, rx) = crossbeam_channel::unbounded();
-        for c in [AgentCmd::Message("and fast".into()), AgentCmd::FromApp("open notes".into(), None), AgentCmd::Message("later".into()), AgentCmd::Stop] {
+        for c in [AgentCmd::Message("and fast".into()), AgentCmd::FromApp("open notes".into(), None, None), AgentCmd::Message("later".into()), AgentCmd::Stop] {
             tx.send(c).unwrap();
         }
         let mut later = std::collections::VecDeque::new();
         assert_eq!(follow_ups(&rx, &mut later, false), vec!["and fast".to_string()]);
-        assert!(matches!(later.pop_front(), Some(AgentCmd::FromApp(t, None)) if t == "open notes"));
+        assert!(matches!(later.pop_front(), Some(AgentCmd::FromApp(t, None, None)) if t == "open notes"));
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::Message(t)) if t == "later"), "the rest stays in the channel");
         assert!(follow_ups(&rx, &mut later, true).is_empty());
         assert!(matches!(later.pop_front(), Some(AgentCmd::Stop)), "a message is not a chat follow-up");

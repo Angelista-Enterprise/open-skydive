@@ -380,7 +380,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(t) = task {
         // Any program can start us with a task: judged as another app's.
         shared.owners.store(false, std::sync::atomic::Ordering::SeqCst);
-        let _ = agent.send(agent::AgentCmd::FromApp(t, None));
+        let _ = agent.send(agent::AgentCmd::FromApp(t, None, None));
     }
     if listen {
         // Start listening (a live call, if set up) as soon as the bar opens.
