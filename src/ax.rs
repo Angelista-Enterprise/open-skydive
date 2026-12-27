@@ -413,7 +413,7 @@ pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Ele
     }
 }
 
-/// Whether a click on `asked`, a button of the list, would go to that button: its own name must be there, and no name that
+/// Whether a click on `asked`, a control of the list, would go to that one: its own name must be there, and no name that
 /// only looks like it. “Archive order 900” was pressed for “Archive order 100”, which had scrolled away (2026-12-27).
 pub fn is_asked(asked: &Element, check: &Check) -> bool {
     // The label of a menu button ends with what is chosen in it.
@@ -422,7 +422,8 @@ pub fn is_asked(asked: &Element, check: &Check) -> bool {
     let (there, moved) = match check {
         Check::Hit(e) => (e, false),
         Check::Moved { to, .. } => (to, true),
-        Check::Wrong { .. } => return false,
+        // A text can lie in a link with a name of its own.
+        Check::Wrong { .. } => return !pressable(&asked.role),
         Check::Unknown => return true,
     };
     let (want, is) = (name(asked), name(there));
@@ -430,7 +431,9 @@ pub fn is_asked(asked: &Element, check: &Check) -> bool {
     // around it with all its words.
     let described = |long: &str, short: &str| !short.is_empty() && long.strip_prefix(short).is_some_and(|more| more.trim_start().starts_with([',', ';', '(']));
     let same = there.role == asked.role && same_frame(there.frame, asked.frame) && (described(&is, &want) || described(&want, &is));
-    let around = !moved && !pressable(&there.role) && label_score(&there.role, &there.label, &target_words(&asked.label)) > 1;
+    let words = target_words(&asked.label);
+    let whole = label_score(&there.role, &there.label, &words) > 1;
+    let around = !moved && if pressable(&asked.role) { whole && !pressable(&there.role) } else { whole || words.is_empty() };
     !is.is_empty() && (is == want || same || around)
 }
 
@@ -2878,6 +2881,16 @@ mod tests {
         assert!(is_asked(&button("BOX-484", 0.0), &Check::Hit(button("BOX-484, opens a window", 0.0))));
         assert!(is_asked(&button("Archive BOX-484", 0.0), &Check::Hit(el("AXStaticText", "Archive BOX-484", 110.0, 5.0, 90.0, 20.0))));
         assert!(!is_asked(&button("Save", 0.0), &Check::Hit(button("Save as", 60.0))));
+        // A text, a row or a picture of the list: another button is not pressed for it, the link around it is.
+        for role in ["AXStaticText", "AXRow", "AXCell", "AXImage"] {
+            let asked = el(role, "Archive order 100", 100.0, 100.0, 200.0, 30.0);
+            let (other, around) = (button("Archive order 900", 100.0), el("AXLink", "Archive order 100, 3 boxes", 90.0, 90.0, 300.0, 50.0));
+            for (p, under) in [((200.0, 115.0), Some(other.clone())), ((200.0, 175.0), None)] {
+                let check = decide(p, &asked.label, under, std::slice::from_ref(&other));
+                assert!(!is_asked(&asked, &check), "{role}: {check:?}");
+            }
+            assert!(is_asked(&asked, &Check::Hit(around)) && is_asked(&asked, &Check::Hit(asked.clone())), "{role}");
+        }
     }
 
     #[test]

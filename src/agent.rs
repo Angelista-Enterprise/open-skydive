@@ -719,6 +719,7 @@ impl Agent {
         if matches!(cmd, AgentCmd::FromApp(..) | AgentCmd::Message(_) | AgentCmd::Chat(_) | AgentCmd::Live(_)) {
             *self.shared.place.lock() = if let AgentCmd::FromApp(.., place) = cmd { Some(place.clone()) } else { None };
             *self.shared.needs.lock() = None;
+            *self.shared.sent.lock() = None;
         }
         let same = self.kept.before(cmd, self.asked);
         if let Some(c) = self.ctl.as_mut().filter(|_| !same) {
@@ -2643,6 +2644,16 @@ impl Agent {
         // A second task sent the same message once more, and its question did not say so (2026-12-25).
         let same = ask.to.held.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&ask.to.wrote).trim();
         let same = (!same.is_empty()).then(|| hash_of([ask.to.place(), same.to_string()].into_iter()));
+        let sending = ask.sends.is_some() || if guard::text_entry(&ask.to.role) { ask.to.sends_typed() } else { guard::sends_text(&ask.to.name) };
+        // What the other app is told: a text that went out stays so, whatever comes after it.
+        let shared = self.shared.clone();
+        let went = move |sent: Option<bool>| {
+            let mut now = shared.sent.lock();
+            if sending && *now != Some(true) {
+                *now = sent;
+            }
+        };
+        let held = ask.to.held.clone().filter(|_| sending);
         let before = self.sent.iter().rev().find(|(h, _)| Some(*h) == same).map(|(_, at)| at.clone());
         // “Again” with no time stands only in the whole question.
         let sends = ask.sends.take().filter(|_| self.unseen().is_none() && (before.is_some() || !again));
@@ -2663,14 +2674,16 @@ impl Agent {
         }
         log::info!("guard: {}: waiting for an OK", ask.why);
         match self.review_here(&ask.what, &ask.why, true, ask.at) {
-            ReviewOutcome::Approved | ReviewOutcome::Passed => {}
+            ReviewOutcome::Approved | ReviewOutcome::Passed => went(None),
             ReviewOutcome::Cancelled => {
+                went(Some(false));
                 self.kept.refused.extend([key].into_iter().chain(text));
                 self.note_cancelled(&ask.why);
                 return Err(NotDone(CANCELLED.into()).into());
             }
             ReviewOutcome::Stopped => return Err(Interrupted.into()),
             ReviewOutcome::NoOwner(msg) => {
+                went(Some(false));
                 self.kept.lost += u32::from(msg == MOVED);
                 return Err(NotDone(msg).into());
             }
@@ -2684,7 +2697,19 @@ impl Agent {
         self.ctl_mut()?.know.allow(ask.to);
         let done = act(self);
         self.kept.lost = if done.as_ref().is_err_and(|e| e.is::<Ask>()) { self.kept.lost + 1 } else { 0 };
+        // Held back again: it did not go. With another error no one knows.
+        if done.as_ref().is_err_and(|e| e.is::<Ask>()) {
+            went(Some(false));
+        }
         let done = done.map_err(|e| if e.is::<Ask>() { NotDone(MOVED.into()).into() } else { e })?;
+        went(Some(true));
+        // The text stood in the box before the task, and the owner read it on the card.
+        if let Some((text, held)) = self.kept.exact.as_ref().zip(held)
+            && let is = place::stands(Some(""), &held, text)
+            && is.ok()
+        {
+            *self.shared.placed.lock() = Some(is);
+        }
         self.kept.gone_out.push(step);
         Ok(done)
     }
@@ -3078,17 +3103,26 @@ impl Agent {
                         }
                     }
                 };
-                // A button of the list: that very one or none. With nothing named at its place, it must still be what is there.
+                // A control of the list: that very one or none. With another name or none at its place, it must still be what is there.
                 let far = |e: &ax::Element| (e.center().0 - sx as f64).hypot(e.center().1 - sy as f64);
-                let asked = self.listed.iter().filter(|e| ax::pressable(&e.role) && target.as_deref() == Some(&*e.label)).min_by(|a, b| far(a).total_cmp(&far(b)));
+                let asked = self.listed.iter().filter(|e| !ax::takes_text(&e.role) && target.as_deref() == Some(&*e.label)).min_by(|a, b| far(a).total_cmp(&far(b)));
                 if let Some(e) = asked
-                    && !(ax::is_asked(e, &check) && (check != ax::Check::Unknown || ax::on_top(e)))
+                    && !(ax::is_asked(e, &check) && (matches!(check, ax::Check::Hit(_) | ax::Check::Moved { .. }) || ax::on_top(e)))
                 {
                     log::info!("click: refused, {} is not at its place: {check:?}", e.describe());
                     return ok(&format!(
                         "not clicked: {} is not at its place any more, and no other button is pressed for it. Look at the newest list: its name can be a little different now, or scroll until it is in view. Then click it by its id.",
                         e.describe()
                     ));
+                }
+                // More of that name: what stands beside it says which one it is. The list moved, and the “Archive” of the next row
+                // was pressed.
+                let beside = |all: &[ax::Element]| {
+                    let e = asked?;
+                    crate::textmode::which(ax::own_name(&e.label), e.center(), all).map(|w| guard::untimed(&w))
+                };
+                if beside(&self.listed).is_some_and(|was| beside(&ax::window_list().0) != Some(was)) {
+                    return Err(NotDone(LIST_MOVED.into()).into());
                 }
                 let check = self.caption_to_tile(check);
                 let lands = match &check {

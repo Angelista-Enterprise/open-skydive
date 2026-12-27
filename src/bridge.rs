@@ -107,7 +107,7 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
                         shared.linked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     // `finger`: a yes that Gnomon's own card took by finger or password counts here.
-                    json!({"ok": true, "v": 1, "word": w, "finger": true, "place": true, "background": cfg!(target_os = "macos"), "drive": cfg!(target_os = "macos")})
+                    json!({"ok": true, "v": 1, "word": w, "finger": true, "place": true, "sent": true, "background": cfg!(target_os = "macos"), "drive": cfg!(target_os = "macos")})
                 }
                 Ok(_) => json!({"error": "wait for the answer to hello"}),
                 Err(e) => json!({"error": format!("no word: {e}")}),
@@ -396,6 +396,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             *shared.ended.lock() = None;
             *shared.background.lock() = background;
             *shared.needs.lock() = None;
+            *shared.sent.lock() = None;
             shared.acted.store(false, std::sync::atomic::Ordering::SeqCst);
             let _ = agent.send(AgentCmd::FromApp(text, exact.map(|e| crate::place::Exact(e.into())), place));
             let mut reply = json!({"ok": true, "note": "started; poll skydive_status", "done": done});
@@ -473,6 +474,10 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             }
             if let Some(needs) = *shared.needs.lock() {
                 reply["needs"] = json!(needs);
+            }
+            // Refused before a text went in: nothing was sent.
+            if let Some(sent) = shared.sent.lock().or(shared.needs.lock().map(|_| false)) {
+                reply["sent"] = json!(sent);
             }
             if let Some((id, bundle)) = shared.window.lock().as_ref() {
                 reply["window"] = json!({"id": id, "bundle": bundle, "private": shared.private.load(std::sync::atomic::Ordering::SeqCst)});
@@ -820,9 +825,11 @@ mod tests {
         };
         let status = || handle(&shared, &tx, &json!({"op": "status"}));
         *shared.needs.lock() = Some(crate::guard::WHERE);
-        assert_eq!(status()["needs"], "place");
+        assert!(status()["needs"] == "place" && status()["sent"] == false);
+        *shared.sent.lock() = Some(true);
+        assert_eq!(status()["sent"], true);
         assert_eq!(run(json!({"app": "Slack", "name": "Mira Bakker"}))["ok"], true);
-        assert!(status().get("needs").is_none(), "another task");
+        assert!(status().get("needs").is_none() && status().get("sent").is_none(), "another task");
         assert!(matches!(rx.try_recv(), Ok(AgentCmd::FromApp(_, None, Some(p))) if (&*p.app, &*p.name) == ("Slack", "Mira Bakker")));
         assert!(run(Value::Null)["ok"] == true && matches!(rx.try_recv(), Ok(AgentCmd::FromApp(_, None, None))));
         for bad in [json!("Slack"), json!({"app": "Slack"}), json!({"app": "Slack", "name": " - "}), json!({"app": 1, "name": "Mira"}), json!({"app": "Slack", "name": "x".repeat(201)})] {
@@ -1132,7 +1139,7 @@ mod tests {
                 };
                 let hello = says(json!({"op": "hello"}));
                 assert_eq!(hello["finger"], true, "Gnomon asks this before it shows such a card");
-                assert_eq!(hello["place"], true, "and this before it sends a text for a chat");
+                assert!(hello["place"] == true && hello["sent"] == true, "and these before it sends a text for a chat");
                 let word = hello["word"].clone();
                 let finger = |id: &str| json!({"op": "review", "id": id, "what": "Click Send", "allow": true, "word": word, "by": "finger"});
                 let face = |id: &str| json!({"op": "face", "review": id, "word": word, "finger": true});

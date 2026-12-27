@@ -1710,6 +1710,75 @@ fn a_click_on_a_listed_button_never_goes_to_another_one() {
     }
 }
 
+#[test]
+fn a_button_with_the_name_of_another_one_is_known_by_its_row() {
+    let at = |role: &str, label: &str, x: f64, y: f64| ax::Element { frame: (x, y, 80.0, 30.0), ..el(role, label).unwrap() };
+    // Two rows with an “Archive” each, the first one under the pointer.
+    let on = |rows: [&str; 2]| Screen {
+        under: Some(at("AXButton", "Archive", 480.0, 480.0)),
+        presses: Some(Ok(())),
+        others: vec![at("AXStaticText", rows[0], 100.0, 480.0), at("AXButton", "Archive", 480.0, 480.0), at("AXStaticText", rows[1], 100.0, 580.0), at("AXButton", "Archive", 480.0, 580.0)],
+        ..page(SHOP, "", "")
+    };
+    let click = || call("click", json!({"id": 2}));
+    let (mut a, _tx) = agent(on(["order 100", "order 200"]));
+    a.listed = on(["order 100", "order 200"]).others;
+    // The first order is gone, and the rows moved up.
+    show(on(["order 200", "order 300"]));
+    let (said, _) = a.execute_inner(&click());
+    assert!(said == LIST_MOVED && hands(&a).is_empty() && a.last_press.is_none(), "{said}");
+    let (mut a, _tx) = agent(on(["order 100", "order 200"]));
+    a.listed = on(["order 100", "order 200"]).others;
+    let (said, _) = a.execute_inner(&click());
+    assert!(said.starts_with("ok; clicked"), "{said}");
+}
+
+#[test]
+fn the_other_app_is_told_whether_the_text_went_out() {
+    use crate::place::Placed;
+    let text = "BOX-484 is ready";
+    let send = |held: &str| Screen { under: el("AXButton", "Send"), presses: Some(Ok(())), focus: boxed("AXTextArea", "Message to Mira Bakker", held), ..slack() };
+    let run = |on: Screen, steps: &[(ToolCall, Option<bool>)]| {
+        let (mut a, tx) = agent(on);
+        a.begin(&AgentCmd::FromApp("send it".into(), Some(place::Exact(text.into())), None));
+        *a.shared.placed.lock() = Some(Placed::No);
+        a.kept.form_told = true;
+        for (step, yes) in steps {
+            with_owner(&mut a, &tx, *yes, |a| a.execute_inner(step));
+        }
+        (*a.shared.sent.lock(), *a.shared.placed.lock())
+    };
+    // It stood in the box already: nobody typed it, and it went out.
+    assert_eq!(run(send(text), &[(click(), Some(true))]), (Some(true), Some(Placed::Alone)));
+    assert_eq!(run(send(text), &[(key("enter"), Some(true))]), (Some(true), Some(Placed::Alone)));
+    assert_eq!(run(send("Another text"), &[(click(), Some(true))]), (Some(true), Some(Placed::No)), "not the text of the task");
+    assert_eq!(run(send(text), &[(click(), Some(false))]), (Some(false), Some(Placed::No)));
+    assert_eq!(run(send(text), &[(click(), None)]), (Some(false), Some(Placed::No)), "no answer");
+    // What went out stays so.
+    assert_eq!(run(send(text), &[(click(), Some(true)), (key("cmd+enter"), Some(false))]).0, Some(true));
+    // A yes to something else sends no text, and neither does a step with no question.
+    let delete = Screen { under: el("AXButton", "Delete"), ..send(text) };
+    assert_eq!(run(delete, &[(click(), Some(true)), (key("tab"), None)]).0, None);
+    // The press gave an error that says nothing of what it did.
+    let (mut a, tx) = agent(send(text));
+    a.begin(&AgentCmd::FromApp("send it".into(), None, None));
+    let mut tries = 0;
+    with_owner(&mut a, &tx, Some(true), |a| {
+        a.gated(|a| -> Result<()> {
+            tries += 1;
+            a.ctl_mut()?.click(500, 490, enigo::Button::Left, 1)?;
+            anyhow::bail!("the app did not answer")
+        })
+    })
+    .0
+    .unwrap_err();
+    assert_eq!((tries, *a.shared.sent.lock()), (2, None));
+    // The next task begins with nothing of it.
+    *a.shared.sent.lock() = Some(true);
+    a.begin(&AgentCmd::FromApp("open Notes".into(), None, None));
+    assert_eq!(*a.shared.sent.lock(), None);
+}
+
 /// What a step of another app's task did, whose text goes to `place`: what the model is told, what went out, and what the
 /// task misses.
 fn sent_to(place: Option<(&str, &str)>, on: Screen, step: &ToolCall) -> (String, Vec<String>, Option<&'static str>) {
