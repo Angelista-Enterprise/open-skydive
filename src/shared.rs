@@ -257,6 +257,9 @@ pub struct Shared {
     pub private: AtomicBool,
     /// How the last task ended, for the app that gave it: `done`, `stopped`, `limit` or `error`. None while one runs.
     pub ended: Mutex<Option<&'static str>>,
+    /// What a task that was not stopped came to: `done`, `not_done`, or `asked` when it asks something back. None: it ended with
+    /// words only. “Unclear” ended as done, and Gnomon said that three things were opened (2026-12-27).
+    pub outcome: Mutex<Option<&'static str>>,
     /// Whether a step of that task went out, or it is not sure that none did: a press, a text, an address, a tool that changes
     /// something. Set just before it goes. Without one the same task can run again with no harm.
     pub acted: AtomicBool,
@@ -347,6 +350,7 @@ impl Shared {
             window: Mutex::new(None),
             private: AtomicBool::new(false),
             ended: Mutex::new(None),
+            outcome: Mutex::new(None),
             place: Mutex::new(None),
             needs: Mutex::new(None),
             sent: Mutex::new(None),
@@ -473,6 +477,7 @@ impl Shared {
     pub fn run_begins(&self) {
         *self.window.lock() = None;
         *self.ended.lock() = None;
+        *self.outcome.lock() = None;
         self.acted.store(false, Ordering::SeqCst);
         self.private.store(false, Ordering::SeqCst);
         self.runs.fetch_add(1, Ordering::SeqCst);

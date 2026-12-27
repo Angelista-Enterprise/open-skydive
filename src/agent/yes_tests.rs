@@ -130,6 +130,80 @@ fn the_owner_s_own_hands_are_no_reason_to_end_a_task() {
 }
 
 #[test]
+fn a_task_that_was_not_done_does_not_end_as_done() {
+    let (mut a, tx) = agent(slack());
+    let mut ends = |before: &[(ToolCall, bool)], last: ToolCall| {
+        a.begin(&AgentCmd::FromApp("open the three things".into(), None, None));
+        a.shared.run_begins();
+        a.kept.refused.clear();
+        a.replied = false;
+        for (step, yes) in before {
+            with_owner(&mut a, &tx, Some(*yes), |a| a.execute_inner(step));
+        }
+        if last.name == "assess" { a.assess(&last) } else { a.execute(&last) };
+        let said = a.shared.ui.lock().feed.iter().rev().find(|f| f.kind == FeedKind::Assistant).map(|f| f.text.clone());
+        (*a.shared.outcome.lock(), said.unwrap_or_default())
+    };
+    let judge = |verdict: &str| call("assess", json!({"verdict": verdict, "reason": format!("It is {verdict}.")}));
+    assert_eq!(ends(&[], judge("unclear")), (Some("asked"), "It is unclear.".into()));
+    assert_eq!(ends(&[], judge("not_possible")), (Some("not_done"), "It is not_possible.".into()));
+    assert_eq!(ends(&[], judge("go")).0, None);
+    assert_eq!(ends(&[], call("ask_user", json!({"question": "Which box?"}))), (Some("asked"), "Which box?".into()));
+    let done = |finished: serde_json::Value, summary: &str| call("done", json!({"finished": finished, "summary": summary}));
+    assert_eq!(ends(&[], done(json!(true), "The page says 767 euro.")), (Some("done"), "The page says 767 euro.".into()), "a question that is answered");
+    assert_eq!(ends(&[], call("done", json!({"summary": "All of it."}))).0, Some("done"), "a model that leaves it out");
+    // What it said before does not hide why it stopped.
+    let say = (call("say", json!({"text": "I look for the box."})), true);
+    for no in [json!(false), json!("false")] {
+        assert_eq!(ends(std::slice::from_ref(&say), done(no, "There is no box.")), (Some("not_done"), "There is no box.".into()));
+    }
+    // The owner said no to a step, and the model calls the task done.
+    show(Screen { under: el("AXButton", "Send"), focus: boxed("AXTextArea", "Message to Mira Bakker", "BOX-484 is ready"), ..slack() });
+    assert_eq!(ends(&[(click(), false)], done(json!(true), "It was sent.")).0, Some("not_done"));
+}
+
+#[test]
+fn answers_with_nothing_in_them_come_to_an_end() {
+    let (mut a, _tx) = agent(slack());
+    let mut told = |answers: &[&str]| answers.iter().map(|t| a.count_none(t.to_string()).contains("Ask no more")).collect::<Vec<_>>();
+    assert_eq!(told(&["no match for \u{201c}logo\u{201d}", "No hits.", "error: no such day", "nothing found"]), [false, false, false, true]);
+    // One that has something in it begins the count again, also when it speaks of nothing further on.
+    assert_eq!(told(&["7 hits: BOX-484, no sum", "no match", "Notes, 12:04", "no match"]), [false; 4]);
+    assert_eq!(a.kept.none, 1);
+    for _ in 0..NONE_ENDS {
+        a.count_none("no match".into());
+    }
+    assert!(a.kept.none >= NONE_ENDS);
+    a.begin(&AgentCmd::FromApp("another task".into(), None, None));
+    assert_eq!(a.kept.none, 0);
+}
+
+#[test]
+fn a_task_that_only_talks_is_made_to_say_whether_it_is_finished() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let (mut got, mut buf) = (Vec::new(), [0; 65536]);
+        while let Ok(n @ 1..) = s.read(&mut buf) {
+            got.extend_from_slice(&buf[..n]);
+        }
+        let call = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "function": {"name": "done", "arguments": r#"{"finished": false, "summary": "It is not there."}"#}}]}}]});
+        write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {call}\n\ndata: [DONE]\n\n").unwrap();
+        String::from_utf8_lossy(&got).replace(' ', "")
+    });
+    let (mut a, _tx) = agent(slack());
+    a.closing = true;
+    let model = ModelConfig { base_url, ..ModelConfig::default() };
+    let (_, _, after) = a.stream_turn(&model, "sys", &tools::specs(), None).unwrap();
+    assert!(after == After::Finish && *a.shared.outcome.lock() == Some("not_done"));
+    let sent = server.join().unwrap();
+    assert!(sent.contains(r#""tool_choice":{"function":{"name":"done"},"type":"function"}"#), "{sent}");
+}
+
+#[test]
 fn a_call_with_broken_arguments_is_not_run() {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

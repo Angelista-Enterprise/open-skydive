@@ -107,7 +107,7 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
                         shared.linked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     // `finger`: a yes that Gnomon's own card took by finger or password counts here.
-                    json!({"ok": true, "v": 1, "word": w, "finger": true, "place": true, "sent": true, "background": cfg!(target_os = "macos"), "drive": cfg!(target_os = "macos")})
+                    json!({"ok": true, "v": 1, "word": w, "finger": true, "place": true, "sent": true, "outcome": true, "background": cfg!(target_os = "macos"), "drive": cfg!(target_os = "macos")})
                 }
                 Ok(_) => json!({"error": "wait for the answer to hello"}),
                 Err(e) => json!({"error": format!("no word: {e}")}),
@@ -394,6 +394,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             *shared.placed.lock() = exact.map(|_| crate::place::Placed::No);
             *shared.window.lock() = None;
             *shared.ended.lock() = None;
+            *shared.outcome.lock() = None;
             *shared.background.lock() = background;
             *shared.needs.lock() = None;
             *shared.sent.lock() = None;
@@ -471,6 +472,10 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             reply["acted"] = json!(shared.acted.load(std::sync::atomic::Ordering::SeqCst));
             if let Some(ended) = *shared.ended.lock() {
                 reply["ended"] = json!(ended);
+                // “done” alone says only that it was not stopped.
+                if ended == "done" {
+                    reply["outcome"] = json!(shared.outcome.lock().unwrap_or("talked"));
+                }
             }
             if let Some(needs) = *shared.needs.lock() {
                 reply["needs"] = json!(needs);
@@ -881,6 +886,12 @@ mod tests {
             status()["ended"].clone()
         };
         assert_eq!([ended(false, None, false), ended(false, None, true), ended(false, Some("limit"), false), ended(true, Some("limit"), true)], ["done", "error", "limit", "stopped"]);
+        // What it came to, only beside “done”.
+        assert!(status().get("outcome").is_none());
+        assert_eq!((ended(false, None, false), status()["outcome"].clone()), (json!("done"), json!("talked")));
+        *shared.outcome.lock() = Some("asked");
+        assert_eq!(status()["outcome"], "asked");
+        assert_eq!((ended(false, None, false), status()["outcome"].clone()), (json!("done"), json!("talked")), "the next task");
         // A run of the owner's own, or a live call, that has no window yet.
         shared.run_begins();
         assert!(status().get("window").is_none());
@@ -1316,7 +1327,7 @@ mod tests {
         assert_eq!(s["working"], false);
         let last = s["feed"].as_array().unwrap().last().unwrap();
         assert_eq!(last["kind"], "Assistant");
-        assert!(last["text"].as_str().unwrap().contains(&cmd.describe()), "{last}");
+        assert!(last["text"].as_str().unwrap().contains(&cmd.describe()) && *shared.outcome.lock() == Some("done"), "{last}");
         // A failure is an Error line, not a silent end.
         crate::agent::report_instant(&shared, &cmd, Err(anyhow::anyhow!("no way")), true);
         let s = handle(&shared, &tx, &json!({"op": "status"}));
