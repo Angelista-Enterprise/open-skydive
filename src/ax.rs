@@ -426,8 +426,10 @@ pub fn is_asked(asked: &Element, check: &Check) -> bool {
         Check::Unknown => return true,
     };
     let (want, is) = (name(asked), name(there));
-    // The same button with a longer name, or a text or a row around it with all its words.
-    let same = there.role == asked.role && same_frame(there.frame, asked.frame) && (is.starts_with(&want) || want.starts_with(&is));
+    // The same button with a description after its name (“Archive, opens a window”; “Archive all” is another), or a text or a row
+    // around it with all its words.
+    let described = |long: &str, short: &str| !short.is_empty() && long.strip_prefix(short).is_some_and(|more| more.trim_start().starts_with([',', ';', '(']));
+    let same = there.role == asked.role && same_frame(there.frame, asked.frame) && (described(&is, &want) || described(&want, &is));
     let around = !moved && !pressable(&there.role) && label_score(&there.role, &there.label, &target_words(&asked.label)) > 1;
     !is.is_empty() && (is == want || same || around)
 }
@@ -2854,6 +2856,9 @@ mod tests {
             ("Send to Mira Bakker", "Send to Sam Bakker"),
             ("Turn off alarm 1", "Turn off alarm 2"),
             ("Step 3: Pay now", "Step 3: Pay later"),
+            ("Archive order 10", "Archive order 100"),
+            ("Archive order 100", "Archive order 10"),
+            ("Mute", "Mute everyone"),
             ("+", "-"),
         ] {
             let (gone, other) = (button(asked, 100.0), button(there, 100.0));

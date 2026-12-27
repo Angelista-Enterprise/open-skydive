@@ -3086,7 +3086,7 @@ impl Agent {
                 {
                     log::info!("click: refused, {} is not at its place: {check:?}", e.describe());
                     return ok(&format!(
-                        "not clicked: {} is not at its place any more, and no other button is pressed for it. Look at the newest list: scroll until it is in view, then click it by its id.",
+                        "not clicked: {} is not at its place any more, and no other button is pressed for it. Look at the newest list: its name can be a little different now, or scroll until it is in view. Then click it by its id.",
                         e.describe()
                     ));
                 }
