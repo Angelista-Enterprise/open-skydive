@@ -1219,7 +1219,14 @@ pub(crate) mod tests {
         assert!(all(&mut c).iter().all(|r| r.as_ref().is_err_and(|e| e.to_string().contains("never lets you touch WhatsApp"))));
         assert!(sent(&c).is_empty(), "{:?}", sent(&c));
         c.shared.config.write().behavior.never_apps.clear();
-        assert!(all(&mut c).iter().all(Result::is_ok), "the owner emptied the list");
+        assert!(all(&mut c).iter().all(Result::is_err) && sent(&c).is_empty(), "no setting opens this one");
+        // Another app is the owner's to put on it and to take off.
+        const NOTES: &str = "com.apple.Notes";
+        let mut c = fake(|_, _| Some(NOTES.into()), || vec![NOTES.into()]);
+        c.shared.config.write().behavior.never_apps.push("Notes".into());
+        assert!(all(&mut c).iter().all(Result::is_err) && sent(&c).is_empty());
+        c.shared.config.write().behavior.never_apps.clear();
+        assert!(all(&mut c).iter().all(Result::is_ok));
     }
 
     #[test]

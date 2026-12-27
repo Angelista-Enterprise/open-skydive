@@ -188,8 +188,16 @@ fn run(shared: Arc<Shared>) {
     let mut last_busy: Option<Instant> = None;
     let mut last_seq = shared.agent_input_seq.load(Ordering::SeqCst);
     let mut looked = Instant::now();
+    let mut front = crate::sentinel::Front::default();
     loop {
         std::thread::sleep(POLL);
+        let keys = dev.get_keys();
+        let held = [Keycode::Command, Keycode::RCommand, Keycode::LMeta, Keycode::RMeta, Keycode::LControl, Keycode::RControl].iter().any(|k| keys.contains(k));
+        if front.step(&shared, held) {
+            // What the owner typed meanwhile was for their own app: it is no reason to pause.
+            looked = Instant::now();
+            continue;
+        }
         // A task in the background: the pointer is the owner's, and their click, scroll or key in its own app pauses it. All
         // since the last look, so none falls between two looks.
         let since = std::mem::replace(&mut looked, Instant::now()).elapsed();
@@ -202,7 +210,6 @@ fn run(shared: Arc<Shared>) {
             shared.takeover.store(true, Ordering::SeqCst);
             shared.set_status(Status::Paused);
         }
-        let keys = dev.get_keys();
         let mouse = dev.get_mouse();
         let busy = shared.agent_busy.load(Ordering::SeqCst);
         let running = shared.running.load(Ordering::SeqCst);

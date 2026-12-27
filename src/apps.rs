@@ -193,15 +193,33 @@ pub fn activate(name: &str) -> bool {
     !cfg!(test) && running(name).is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::empty()))
 }
 
-/// The same for a process.
+/// Gives the owner's app the front back, and whether it has it then. Measured on the mini (2026-12-27): 19 to 150 ms by
+/// Accessibility, and `open` is the second way.
 #[cfg(target_os = "macos")]
-pub fn activate_pid(pid: i32) -> bool {
-    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
-    !cfg!(test) && NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::empty()))
+pub fn give_back(pid: i32) -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    let there = |for_ms: u64| {
+        let until = Instant::now() + Duration::from_millis(for_ms);
+        while Instant::now() < until && real_front_pid() != Some(pid) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        real_front_pid() == Some(pid)
+    };
+    for _ in 0..6 {
+        crate::ax::to_front(pid);
+        if there(50) {
+            return true;
+        }
+    }
+    let Some(bundle) = bundle_of(pid) else { return false };
+    let _ = std::process::Command::new("/usr/bin/open").args(["-b", &bundle]).status();
+    there(500)
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn activate_pid(_: i32) -> bool {
+pub fn give_back(_: i32) -> bool {
     false
 }
 

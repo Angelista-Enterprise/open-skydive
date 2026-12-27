@@ -255,6 +255,8 @@ pub struct Shared {
     /// That task was in a private window or app, or names one (`guard::unwritten`): nothing of it is written down, here or
     /// by the other app.
     pub private: AtomicBool,
+    /// The task of another app is private from its first word: the app that gave it says so.
+    pub private_task: AtomicBool,
     /// How the last task ended, for the app that gave it: `done`, `stopped`, `limit` or `error`. None while one runs.
     pub ended: Mutex<Option<&'static str>>,
     /// Whether a step of that task went out, or it is not sure that none did: a press, a text, an address, a tool that changes
@@ -272,6 +274,12 @@ pub struct Shared {
     pub asks: AtomicU64,
     /// The next task of another app works in the background: in this window, or in the one of the app that it opens.
     pub background: Mutex<Option<Option<u32>>>,
+    /// When that task pressed or wrote something last, and whether its app came to the front by itself after that: the owner's
+    /// app got the front back.
+    pub stepped: Mutex<Option<Instant>>,
+    pub came_up: AtomicBool,
+    /// Its next press waits for a pause in the owner's typing.
+    pub waits_for_typing: AtomicBool,
     /// That task waits for the owner: it needs their pointer and keys to go on.
     pub needs_drive: AtomicBool,
     /// The question that waits, by its number, in one short sentence for the card.
@@ -333,8 +341,12 @@ impl Shared {
             face_takes_finger: AtomicBool::new(false),
             linked: AtomicUsize::new(0),
             asks: AtomicU64::new(0),
+            private_task: AtomicBool::new(false),
             acted: AtomicBool::new(false),
             background: Mutex::new(None),
+            stepped: Mutex::new(None),
+            came_up: AtomicBool::new(false),
+            waits_for_typing: AtomicBool::new(false),
             needs_drive: AtomicBool::new(false),
             short: Mutex::new((0, String::new())),
             card: Mutex::default(),

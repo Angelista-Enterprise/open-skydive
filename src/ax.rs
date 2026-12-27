@@ -686,7 +686,7 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near, over_front, put, raise, real_pid_at, select_all, window_for,
+    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near, over_front, put, raise, real_pid_at, to_front, in_front, select_all, window_for,
     named_on_screen, on_top, press, reached, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list, window_title,
 };
 #[cfg(not(target_os = "macos"))]
@@ -915,6 +915,12 @@ pub fn select_all() -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn raise(_: i32, _: u32) {}
 #[cfg(not(target_os = "macos"))]
+pub fn to_front(_: i32) {}
+#[cfg(not(target_os = "macos"))]
+pub fn in_front(_: u32) -> bool {
+    false
+}
+#[cfg(not(target_os = "macos"))]
 pub fn over_front(_: i32) -> (Vec<u32>, Option<u32>) {
     Default::default()
 }
@@ -1009,6 +1015,8 @@ pub mod made_up {
         pub beside: Option<Box<Screen>>,
         /// Its windows that lie over the one of the owner, for a task in the background.
         pub over: Vec<u32>,
+        /// The window that the owner has in front.
+        pub theirs: Option<u32>,
         /// A text box without the keyboard.
         pub idle: Option<(Element, String)>,
         /// The other controls of the window.
@@ -1628,19 +1636,23 @@ mod mac {
         (was.trim().is_empty() || picked == was) && read("AXValue") == was && set("AXValue", text) && holds()
     }
 
-    /// The process and the window that a task in the background gets: window `id`, or the main one of process `pid`.
+    /// The process and the window that a task in the background gets: window `id`, or the main one of process `pid`. Never the one
+    /// that the owner has in front: a text went into their own empty document (2026-12-27).
     pub fn window_for(id: Option<u32>, pid: Option<i32>) -> Option<(i32, u32)> {
         #[cfg(test)]
         if let Some(s) = super::made_up::screen() {
-            return Some((1, s.window));
+            return Some((1, s.window)).filter(|t| s.theirs != Some(t.1));
         }
+        let theirs = over_front(-1).1;
         if let Some(id) = id {
-            return Some((owner(id)?, id));
+            return Some((owner(id)?, id)).filter(|_| theirs != Some(id));
         }
         // SAFETY: creates an owned AXUIElement for a process id; released on drop.
         let app = Owned(unsafe { AXUIElementCreateApplication(pid?) });
-        let w = attr(app.0, "AXMainWindow").or_else(|| attr(app.0, "AXFocusedWindow")).or_else(|| children(app.0).into_iter().find(|c| role_of(c.0) == "AXWindow"))?;
-        Some((pid?, window_id(w.0)?))
+        let first = ["AXMainWindow", "AXFocusedWindow"].iter().filter_map(|n| attr(app.0, n));
+        let real = |w: &Owned| role_of(w.0) == "AXWindow" && attr_string(w.0, "AXSubrole").as_deref() == Some("AXStandardWindow");
+        let id = first.chain(children(app.0)).filter(real).filter_map(|w| window_id(w.0)).find(|id| theirs != Some(*id))?;
+        Some((pid?, id))
     }
 
     /// The process whose window takes a click at the owner's pointer, whatever a task in the background works in.
@@ -2339,6 +2351,30 @@ mod mac {
             }
         }
         (over, None)
+    }
+
+    /// Whether window `id` is the one that the owner has in front.
+    pub fn in_front(id: u32) -> bool {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return s.theirs.is_none_or(|t| t == id);
+        }
+        over_front(-1).1 == Some(id)
+    }
+
+    /// Gives process `pid` the front, with its main window. By Accessibility: macOS did not do it when this app asked for it while
+    /// it was not in front itself (2026-12-27).
+    pub fn to_front(pid: i32) {
+        // SAFETY: creates an owned AXUIElement for a process id; released on drop.
+        let app = Owned(unsafe { AXUIElementCreateApplication(pid) });
+        // SAFETY: all are live owned references; kCFBooleanTrue is a CoreFoundation constant.
+        unsafe {
+            AXUIElementSetMessagingTimeout(app.0, 0.25);
+            AXUIElementSetAttributeValue(app.0, cfstr("AXFrontmost").0, kCFBooleanTrue);
+            if let Some(w) = attr(app.0, "AXMainWindow") {
+                AXUIElementPerformAction(w.0, cfstr("AXRaise").0);
+            }
+        }
     }
 
     /// Brings window `id` of process `pid` before the other windows of its app.

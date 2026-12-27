@@ -15,6 +15,7 @@ use crate::llm::ToolCall;
 use crate::shared::{FeedKind, Shared, Status};
 use crate::watch::TAKEOVER_DISTANCE;
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// The owner has been still this long: the hands go on.
@@ -223,6 +224,78 @@ fn in_its_app(since: Duration, idle: Idle, front: impl FnOnce() -> bool, under: 
     idle.keys < since && front() || idle.buttons < since && under()
 }
 
+/// How long after a step what comes to the front is taken for its doing.
+const COMES_UP: Duration = Duration::from_secs(3);
+
+/// Watches who has the front while a task works in the background. A page brings its browser to the front by itself, for an alert
+/// or a new tab, also some time after the press: then the owner's app gets it back, and the letters they type with it.
+#[derive(Default)]
+pub struct Front {
+    /// The app of the task, for some seconds after its end too.
+    pid: Option<i32>,
+    theirs: Option<i32>,
+    /// Command or Control was down last: with these the owner changes apps.
+    held: Option<Instant>,
+}
+
+impl Front {
+    /// `held`: whether one of these is down now. True: the task's app came up by itself, and it is not there any more.
+    pub fn step(&mut self, shared: &Shared, held: bool) -> bool {
+        let ago = |t: Option<Instant>| t.map_or(Duration::MAX, |t| t.elapsed());
+        let stepped = ago(*shared.stepped.lock());
+        match ax::background() {
+            Some(task) => self.pid = task.map(|t| t.0),
+            None if stepped < COMES_UP => {}
+            None => *self = Self::default(),
+        }
+        let Some(pid) = self.pid else { return false };
+        if held {
+            self.held = Some(Instant::now());
+        }
+        let front = crate::apps::real_front_pid();
+        if front != Some(pid) {
+            self.theirs = front;
+            return false;
+        }
+        // Once: when the owner stays in it, it is theirs.
+        let Some(theirs) = self.theirs.take() else { return false };
+        if !by_itself(stepped, io::idle().buttons, ago(self.held)) {
+            return false;
+        }
+        let back = crate::apps::give_back(theirs);
+        log::info!("the app of the task in the background came to the front; given back: {back}");
+        shared.came_up.store(true, Ordering::SeqCst);
+        true
+    }
+}
+
+/// Whether the app of the task came to the front by the task's last step, and not by the owner: a click in the Dock or on its
+/// window, or a key with Command or Control. Letters are no sign: they type on in their own app.
+// ponytail: a swipe between spaces gives no sign, so within these seconds it is taken for the task's.
+fn by_itself(stepped: Duration, clicked: Duration, held: Duration) -> bool {
+    stepped < COMES_UP && clicked > Duration::from_millis(600) && held > Duration::from_secs(1)
+}
+
+/// Waits until the owner makes a pause in their typing: what a press opens takes no letter then. As long as it takes, and the
+/// status says so (`waits_for`).
+pub fn typing_pause(shared: &Shared) {
+    if !cfg!(test) {
+        until_a_pause(shared, || io::idle().keys);
+    }
+}
+
+fn until_a_pause(shared: &Shared, idle: impl Fn() -> Duration) {
+    const PAUSE: Duration = Duration::from_millis(500);
+    let began = Instant::now();
+    while idle() < PAUSE && !shared.stop_requested() && !shared.takeover.load(Ordering::SeqCst) {
+        if began.elapsed() > Duration::from_secs(1) && !shared.waits_for_typing.swap(true, Ordering::SeqCst) {
+            shared.push_feed(FeedKind::System, "Waiting for a pause in your typing.");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    shared.waits_for_typing.store(false, Ordering::SeqCst);
+}
+
 const WAITS: &str = "You are using the Mac: waiting until you stop.";
 
 fn hold<T>(r: &mut Reflexes, shared: &Shared, waiting: &crossbeam_channel::Receiver<T>) -> (String, bool) {
@@ -354,6 +427,29 @@ mod tests {
             hold(&mut Reflexes::default(), &shared, &rx);
         }
         assert_eq!(shared.ui.lock().feed.iter().filter(|f| f.text == WAITS).count(), 2, "one in each task");
+    }
+
+    #[test]
+    fn a_press_waits_for_a_pause_in_the_typing_and_says_so() {
+        let shared = Shared::new(crate::config::Config::default());
+        let (began, told) = (Instant::now(), std::cell::Cell::new(false));
+        until_a_pause(&shared, || {
+            told.set(told.get() || shared.waits_for_typing.load(Ordering::SeqCst));
+            if began.elapsed() < MS(1300) { MS(100) } else { MS(500) }
+        });
+        assert!(began.elapsed() >= MS(1300) && told.get() && !shared.waits_for_typing.load(Ordering::SeqCst));
+        // A stop ends it, however long they type.
+        shared.request_stop();
+        until_a_pause(&shared, || MS(100));
+    }
+
+    #[test]
+    fn only_what_the_task_s_last_step_brought_up_is_pushed_back() {
+        let (long, now) = (Duration::MAX, MS(30));
+        assert!(by_itself(MS(1200), long, long), "an alert that comes late");
+        assert!(!by_itself(long, long, long) && !by_itself(MS(3500), long, long), "no step of the task");
+        assert!(!by_itself(now, now, long), "the owner clicked in the Dock");
+        assert!(!by_itself(now, long, now), "Command+Tab");
     }
 
     #[test]

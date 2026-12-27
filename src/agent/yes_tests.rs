@@ -366,7 +366,7 @@ fn the_hands_do_nothing_in_an_app_or_page_of_the_owner_s_list() {
             assert!(hands(&a).is_empty(), "{step:?}: {:?}", hands(&a));
             a.shared.config.write().behavior.never_apps.clear();
             let said = a.execute_inner(step).0;
-            assert!(!hands(&a).is_empty(), "{step:?}: the owner emptied the list: {said}");
+            assert!(said.starts_with("refused: ") && hands(&a).is_empty(), "{step:?}: also with an empty list: {said}");
         }
         // A command that needs no model.
         let (mut a, _tx) = agent(on.clone());
@@ -579,6 +579,16 @@ fn a_click_from_the_list_never_lands_in_a_window_of_another_app() {
 }
 
 #[test]
+fn a_private_task_of_another_app_leaves_no_words_on_disk() {
+    let (mut a, _tx) = agent(slack());
+    a.for_app = true;
+    a.shared.private_task.store(true, Ordering::SeqCst);
+    for step in [Action::Remember { note: "BOX-484 is late".into() }, Action::BlenderScript { code: "x = 484".into(), title: None }] {
+        assert!(a.perform(&step).is_err_and(|e| e.is::<NotDone>()), "{step:?}");
+    }
+}
+
+#[test]
 fn a_task_says_that_it_acted_only_when_a_step_went_out() {
     let send = || Screen { under: el("AXButton", "Send"), focus: boxed("AXTextArea", "Message to Mira Bakker", "BOX-484 is ready"), ..slack() };
     let chat = || page("https://web.whatsapp.com/", "AXTextArea", "Text");
@@ -701,6 +711,16 @@ fn a_task_in_the_background_gets_the_pointer_only_after_a_yes_to_that_and_each_s
 }
 
 #[test]
+fn a_yes_to_the_pointer_does_nothing_when_the_window_of_the_task_does_not_come_to_the_front() {
+    let (mut a, tx) = behind(Screen { theirs: Some(99), ..slack() });
+    let scroll = call("scroll", json!({"x": 500, "y": 500, "dy": 3}));
+    a.execute(&scroll);
+    tx.send(AgentCmd::Drive(true)).unwrap();
+    assert_eq!(a.execute(&scroll).0, guard::NOT_IN_FRONT);
+    assert!(ax::background().is_some() && a.execute(&scroll).0 == guard::NO_DRIVE && hands(&a).is_empty(), "the lock stays");
+}
+
+#[test]
 fn a_task_in_the_background_opens_no_menu_over_the_owner_s_window() {
     for (role, presses) in [("AXPopUpButton", false), ("AXMenuButton", false), ("AXMenuBarItem", false), ("AXButton", true)] {
         let menu = el(role, "Colour").unwrap();
@@ -728,6 +748,19 @@ fn a_step_in_the_background_that_opens_something_over_the_owner_s_window_is_the_
             assert!(!said.contains(guard::DRIVES), "it would do the step again: {said}");
             assert_eq!(ax::background().is_none(), came && yes);
         }
+    }
+}
+
+#[test]
+fn a_task_in_the_background_never_takes_the_window_that_the_owner_has_in_front() {
+    for (theirs, takes) in [(Some(12), false), (Some(13), true), (None, true)] {
+        let on = Screen { theirs, ..slack() };
+        show(on.clone());
+        assert_eq!(ax::window_for(Some(12), None).is_some(), takes, "by its number, {theirs:?}");
+        let (mut a, _tx) = agent(on);
+        ax::work_in_background(Some(None));
+        let said = a.execute_inner(&call("open_app", json!({"name": "Slack"}))).0;
+        assert_eq!((said.starts_with("ok; "), ax::background() == Some(Some((1, 12)))), (takes, takes), "{said}");
     }
 }
 

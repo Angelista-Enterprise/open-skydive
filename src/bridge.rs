@@ -107,7 +107,7 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
                         shared.linked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     // `finger`: a yes that Gnomon's own card took by finger or password counts here.
-                    json!({"ok": true, "v": 1, "word": w, "finger": true, "background": cfg!(target_os = "macos"), "drive": cfg!(target_os = "macos")})
+                    json!({"ok": true, "v": 1, "word": w, "finger": true, "background": cfg!(target_os = "macos"), "drive": cfg!(target_os = "macos"), "private": true})
                 }
                 Ok(_) => json!({"error": "wait for the answer to hello"}),
                 Err(e) => json!({"error": format!("no word: {e}")}),
@@ -372,6 +372,15 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
                 (Some(Some("background")), Some(Some(id))) if cfg!(target_os = "macos") && id <= u32::MAX.into() => Some(Some(id as u32)),
                 _ => return json!({"error": "mode is drive or background, and window is the number of a window"}),
             };
+            // `private`: nothing of the task is written to disk, and no model outside this Mac gets it.
+            let private = match given("private").map(Value::as_bool) {
+                None => false,
+                Some(Some(p)) => p,
+                Some(None) => return json!({"error": "private is true or false"}),
+            };
+            if private && !shared.config.read().all_local() {
+                return json!({"error": "a private task needs a model on this Mac, and the settings name another one"});
+            }
             // Checked and claimed under one lock: two connections at once
             // can't both get through.
             let mut last = LAST_TASK.lock();
@@ -387,6 +396,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             *shared.window.lock() = None;
             *shared.ended.lock() = None;
             *shared.background.lock() = background;
+            shared.private_task.store(private, std::sync::atomic::Ordering::SeqCst);
             shared.acted.store(false, std::sync::atomic::Ordering::SeqCst);
             let _ = agent.send(AgentCmd::FromApp(text, exact.map(|e| crate::place::Exact(e.into()))));
             let mut reply = json!({"ok": true, "note": "started; poll skydive_status", "done": done});
@@ -439,6 +449,9 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             reply["mode"] = json!(if crate::ax::background().is_some() { "background" } else { "drive" });
             if reply["working"] == true {
                 reply["task"] = json!(task_id(shared));
+            }
+            if shared.waits_for_typing.load(std::sync::atomic::Ordering::SeqCst) {
+                reply["waits_for"] = json!("typing");
             }
             if reply["paused"] == true {
                 // `app`: the owner works in the app of a task in the background.
@@ -764,6 +777,28 @@ mod tests {
         let r = run(json!({"op": "run_task", "text": "open LinkedIn"}));
         assert!(r["ok"] == true && r.get("exact").is_none(), "{r}");
         assert!(status().get("placed").is_none(), "the next task has no text");
+    }
+
+    #[test]
+    fn a_private_task_needs_a_model_on_this_mac() {
+        let mut cfg = crate::config::Config::default();
+        cfg.behavior.allow_other_apps = true;
+        let shared = crate::shared::Shared::new(cfg);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let _one = TASKS.lock();
+        let run = |url: &str, private: Value| {
+            ended();
+            shared.config.write().model.base_url = url.into();
+            let r = handle(&shared, &tx, &json!({"op": "run_task", "text": "open LinkedIn", "private": private}));
+            (r["ok"] == true, rx.try_recv().is_ok(), shared.private_task.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let (here, away) = ("http://127.0.0.1:8769/v1", "https://api.example/v1");
+        assert_eq!(run(here, json!(true)), (true, true, true));
+        assert_eq!(run(away, json!(false)), (true, true, false));
+        assert_eq!(run(away, Value::Null), (true, true, false));
+        for (url, private) in [(away, json!(true)), (here, json!("yes")), (here, json!(1))] {
+            assert_eq!(run(url, private.clone()), (false, false, false), "{url} {private}");
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -316,8 +316,13 @@ impl Agent {
                 self.log(role, text);
             }
         }
-        for e in &u.timings {
-            crate::timings::record(e);
+        let private = self.shared.private.load(Ordering::SeqCst);
+        for mut e in u.timings {
+            // The first word of a tool's answer can be one of the screen.
+            if private {
+                e.outcome.clear();
+            }
+            crate::timings::record(&e);
         }
     }
 

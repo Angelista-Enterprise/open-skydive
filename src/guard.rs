@@ -71,12 +71,15 @@ pub fn refusal(place: &str, never: &[String]) -> Option<String> {
     listed(place, never)
 }
 
+/// Never touched, whatever the settings say: the owner's rule of 27 December 2026.
+const ALWAYS_NEVER: &str = "WhatsApp";
+
 /// The line for the model when `what`, an app or a site, is on the owner's list: a name there is a word of its name, its
 /// bundle id or its address, or how one begins (“Slack”: com.tinyspeck.slackmacgap).
 fn listed(what: &str, never: &[String]) -> Option<String> {
     let flat = |s: &str| format!(" {}", words(s).join(" "));
     let what = flat(what);
-    let name = never.iter().find(|n| !words(n).is_empty() && what.contains(&flat(n)))?;
+    let name = never.iter().map(String::as_str).chain([ALWAYS_NEVER]).find(|n| !words(n).is_empty() && what.contains(&flat(n)))?;
     Some(format!(
         "refused: the user never lets you touch {name}, not the app and not its website. Do not try another way. Do the rest of the task, and tell the user that this part is theirs to do."
     ))
@@ -189,6 +192,9 @@ pub const NEEDS_DRIVE: &str = "not done: this task works in the background, whil
 pub const NO_DRIVE: &str = "not done: this step needs the user's pointer or keys, and they did not let you use them. Do not try it again. Do the rest without it, or call done and say: this needs Drive.";
 /// After a step in the background that brought something over the owner's window.
 pub const CAME_UP: &str = "That step ran, and it opened something over the window where the user works. Do not do it again.";
+/// The owner said yes to the pointer, and the window of the task did not come to the front.
+pub const NOT_IN_FRONT: &str = "not done: the user lets you use the pointer and the keys, but the window of this task did not come to the front, so nothing was done. Call done and say that they can bring that window to the front and ask again.";
+pub const CAME_LATE: &str = "The step before it opened something over the window where the user works, so this one did not run. Look at the newest list first.";
 pub const DRIVES_ON: &str = "The user lets you use the pointer and the keys now, for the rest of this task. Its window is in front. All tools work. Look at the newest list and go on.";
 pub const DRIVES: &str = "not done yet, but the user lets you use the pointer and the keys now, for the rest of this task. Its window is in front. All tools work, scroll and all keys too. Look at the newest list and do this step again.";
 pub const THEIRS: &str = "not typed: this box holds a text that you did not write in this task, or it cannot be read, so it can hold a text of the user. In the background it is not touched. Call done and say so.";
@@ -1019,7 +1025,7 @@ pub fn last_look(input: Input, to: &Target, never: &[String], sends: bool) -> Ve
     }
     // These go to the browser, whatever its page is.
     let to_browser = matches!(input, Input::Key(k) if ["cmd+n", "cmd+t", "cmd+l"].iter().any(|own| pressed(own) == pressed(k)));
-    if to.unread && !never.is_empty() && !to_browser && !matches!(input, Input::Over) {
+    if to.unread && !to_browser && !matches!(input, Input::Over) {
         return Verdict::Confirm("The address of this web page cannot be read, so it can be one that is only for you".into());
     }
     let click = |n: &str| format!("Click \u{201c}{}\u{201d}", n.trim());
@@ -1442,7 +1448,7 @@ mod tests {
         assert!(matches!(press(&page(Some("web.whatsapp.com"), false, ""), &never), Verdict::Block(_)));
         assert!(matches!(press(&page(None, true, "(2) WhatsApp Web"), &never), Verdict::Block(_)), "by its title");
         let unread = page(None, true, "BOX-484");
-        assert!(matches!(press(&unread, &never), Verdict::Confirm(_)) && press(&unread, &[]) == Verdict::Allow);
+        assert!(matches!(press(&unread, &never), Verdict::Confirm(_)) && matches!(press(&unread, &[]), Verdict::Confirm(_)));
         assert!(matches!(last_look(Input::Text("hi"), &unread, &never, false), Verdict::Confirm(_)), "also with confirm_sends off");
         // To go away from it, and to look at it, stays free.
         assert!([Input::Key("cmd+t"), Input::Key("cmd+l"), Input::Over].iter().all(|i| last_look(*i, &unread, &never, true) == Verdict::Allow));
@@ -1614,7 +1620,7 @@ mod tests {
             (typed("web.whatsapp.com\n"), chrome),
         ] {
             assert!(refused(&a, &never, front), "{a:?} with {front} in front");
-            assert!(!refused(&a, &[], front), "{a:?}: the owner emptied the list");
+            assert!(refused(&a, &[], front), "{a:?}: also with an empty list");
         }
         for (a, front) in [
             (click(500.0), app),

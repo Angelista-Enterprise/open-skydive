@@ -802,6 +802,17 @@ impl Config {
     }
 
     /// The model for the current speed tier.
+    /// Whether each model that a task can use runs on this Mac.
+    pub fn all_local(&self) -> bool {
+        let local = |m: &ModelConfig| {
+            let host = m.base_url.split_once("://").map_or(m.base_url.as_str(), |(_, rest)| rest).split(['/', '?', '#']).next().unwrap_or_default();
+            // “localhost@evil.example” and “127.0.0.1.evil.example” are no Mac of the owner.
+            let name = host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(name, _)| name);
+            matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+        };
+        [Some(self.active_model()), self.eyes.as_ref(), self.advisor.as_ref()].into_iter().flatten().all(local)
+    }
+
     pub fn active_model(&self) -> &ModelConfig {
         match (self.behavior.speed, &self.fastest_model) {
             (SpeedTier::Fastest, Some(m)) => m,
@@ -843,6 +854,24 @@ pub fn to_hex_color(c: [u8; 4]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_model_on_this_mac_is_local() {
+        let on = |url: &str| Config { model: ModelConfig { base_url: url.into(), ..ModelConfig::default() }, ..Config::default() };
+        for (url, local) in [
+            ("http://127.0.0.1:8769/v1", true),
+            ("http://localhost/v1", true),
+            ("http://[::1]:8769/v1", true),
+            ("https://api.example/v1", false),
+            ("http://localhost@evil.example/v1", false),
+            ("http://127.0.0.1.evil.example:80/v1", false),
+            ("https://evil.example/localhost", false),
+        ] {
+            assert_eq!(on(url).all_local(), local, "{url}");
+        }
+        let eyes = Config { eyes: Some(ModelConfig { base_url: "https://api.example/v1".into(), ..ModelConfig::default() }), ..on("http://localhost/v1") };
+        assert!(!eyes.all_local(), "the model that looks at the pictures");
+    }
 
     #[test]
     fn hex_colors_round_trip() {

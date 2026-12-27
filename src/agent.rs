@@ -331,8 +331,6 @@ struct Kept {
     /// How often a step in the background needed the pointer or a key. From the second on the owner is asked, once.
     needed_drive: u32,
     drive_asked: bool,
-    /// The last step in the background brought something over the owner's window.
-    came_up: bool,
 }
 
 impl Kept {
@@ -1097,6 +1095,9 @@ impl Agent {
         self.shared.takeover.store(false, Ordering::SeqCst);
         self.shared.agent_acted.store(false, Ordering::SeqCst);
         self.shared.run_begins();
+        if self.for_app && self.shared.private_task.load(Ordering::SeqCst) {
+            self.shared.private.store(true, Ordering::SeqCst);
+        }
         self.unsaved = Some(Unsaved::default());
         if let Some(c) = &self.ctl {
             let (x, y) = c.cursor();
@@ -1118,6 +1119,8 @@ impl Agent {
             self.history.clear();
         }
 
+        self.shared.came_up.store(false, Ordering::SeqCst);
+        *self.shared.stepped.lock() = None;
         let background = if self.for_app { self.shared.background.lock().take() } else { None };
         ax::work_in_background(background.map(|window| ax::window_for(Some(window?), None)));
         if background.is_some() {
@@ -1132,7 +1135,8 @@ impl Agent {
             Ok(()) if self.shared.stop_requested() => "stopped by the user",
             Ok(()) => "ended",
         };
-        self.past.push(format!("\u{201c}{asked}\u{201d}: {ended}"));
+        // The next task's model reads this line, and it can be another model.
+        self.past.push(if self.shared.private.load(Ordering::SeqCst) { format!("a private task: {ended}") } else { format!("\u{201c}{asked}\u{201d}: {ended}") });
         if self.past.len() > PAST_MAX {
             self.past.remove(0);
         }
@@ -2416,8 +2420,13 @@ impl Agent {
         if let Some(r) = self.live_before(call) {
             return r;
         }
-        let mut r = self.execute_inner(call);
-        let came_up = std::mem::take(&mut self.kept.came_up);
+        // It came up after the step before had ended: then this one waits for the owner's answer.
+        let late = ax::background().is_some() && self.shared.came_up.load(Ordering::SeqCst);
+        let mut r = if late { ("not run yet".into(), After::Continue) } else { self.execute_inner(call) };
+        let came_up = self.shared.came_up.swap(false, Ordering::SeqCst);
+        if came_up {
+            self.log("system", "a step in the background brought something to the front");
+        }
         if ax::background().is_some() && (came_up || r.0.contains(guard::NEEDS_DRIVE)) {
             self.kept.needed_drive += 1;
             let drive = match self.kept.needed_drive {
@@ -2428,7 +2437,7 @@ impl Agent {
             r = match drive {
                 None => r,
                 // That step ran: what it says stays, and it is not done again.
-                Some((said, after)) if came_up => (format!("{}\n{}\n{}", r.0, guard::CAME_UP, said.replace(guard::DRIVES, guard::DRIVES_ON)), after),
+                Some((said, after)) if came_up => (format!("{}\n{}\n{}", r.0, if late { guard::CAME_LATE } else { guard::CAME_UP }, said.replace(guard::DRIVES, guard::DRIVES_ON)), after),
                 Some(asked) => asked,
             };
         }
@@ -2516,22 +2525,19 @@ impl Agent {
         const COMES: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 700 });
         let Some(Some((pid, _))) = ax::background() else { return act(self) };
         let (before, front) = (ax::over_front(pid), crate::apps::real_front_pid());
+        *self.shared.stepped.lock() = Some(Instant::now());
         let done = act(self);
         if done.as_ref().is_err_and(|e| e.is::<Ask>()) {
             return done;
         }
         let until = Instant::now() + COMES;
-        // When the owner goes there by themselves, the watcher pauses the task.
-        while Instant::now() < until && !self.shared.takeover.load(Ordering::SeqCst) {
-            let now = crate::apps::real_front_pid();
-            if front != Some(pid) && now == Some(pid) || now == front && ax::over_front(pid).0.iter().any(|w| !before.0.contains(w)) {
-                if let Some(front) = front {
-                    crate::apps::activate_pid(front);
-                    before.1.into_iter().for_each(|w| ax::raise(front, w));
-                }
-                self.kept.came_up = true;
-                self.log("system", "a step in the background brought something to the front");
-                break;
+        *self.shared.stepped.lock() = Some(Instant::now());
+        // Its app in front is for the watcher (`sentinel::Front`), which sees it later than this too. A menu or a panel takes the
+        // keys while the owner's app stays in front.
+        while Instant::now() < until && !self.shared.takeover.load(Ordering::SeqCst) && !self.shared.came_up.load(Ordering::SeqCst) {
+            if crate::apps::real_front_pid() == front && ax::over_front(pid).0.iter().any(|w| !before.0.contains(w)) {
+                front.map(crate::apps::give_back);
+                self.shared.came_up.store(true, Ordering::SeqCst);
             }
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -3004,6 +3010,10 @@ impl Agent {
     }
 
     fn perform(&mut self, action: &Action) -> Result<(String, After)> {
+        // Both leave the words of the task on disk.
+        if matches!(action, Action::Remember { .. } | Action::BlenderScript { .. }) && self.for_app && self.shared.private_task.load(Ordering::SeqCst) {
+            return Err(NotDone("not done: this task is private, so nothing of it is kept on disk. Call done and say so.".into()).into());
+        }
         let ok = |s: &str| Ok((s.to_string(), After::Continue));
         match action {
             Action::Click { at, button, clicks, target, hold } => {
@@ -3087,7 +3097,7 @@ impl Agent {
                         });
                         if !again {
                             log::info!("click: refused, {} is at ({sx}, {sy}), not {:?}", under.describe(), target);
-                            if let Some(t) = target {
+                            if let Some(t) = target.as_ref().filter(|_| !self.shared.private.load(Ordering::SeqCst)) {
                                 crate::lessons::note(crate::lessons::Mistake::Misaimed { target: t.clone() });
                             }
                             self.refused_click = Some(key);
@@ -3151,6 +3161,9 @@ impl Agent {
                     let other = || ax::app_at(sx, sy).is_some_and(|now| was.as_ref().is_some_and(|was| *was != now));
                     if let Some(e) = &by_press {
                         let t = Instant::now();
+                        if ax::background().is_some() {
+                            crate::sentinel::typing_pause(&a.shared);
+                        }
                         match a.ctl_mut()?.press(e)? {
                             Ok(()) => {
                                 log::info!(
@@ -3346,7 +3359,7 @@ impl Agent {
                 // Its window is only chosen: nothing comes to the front.
                 let window = docklane::named(&self.kept.windows, name).map(|w| w.id);
                 let Some(task) = ax::window_for(window, crate::apps::pid_of(name)) else {
-                    return Err(NotDone(format!("not done: {name} has no window open. In the background no app is started. Call done and say so.")).into());
+                    return Err(NotDone(format!("not done: {name} has no window that is free. None is open, or the user has it in front and works in it. In the background no app is started. Call done and say so.")).into());
                 };
                 ax::work_in_background(Some(Some(task)));
                 ok(&format!("ok; the task works in {name} now, behind the user's window. The next list is of that window."))
@@ -3766,13 +3779,22 @@ impl Agent {
         if !yes {
             return (guard::NO_DRIVE.into(), After::Continue);
         }
-        let (task, app) = (ax::background().flatten(), crate::apps::front());
-        ax::work_in_background(None);
-        if let (Some((pid, window)), Some(app)) = (task, app) {
-            crate::apps::activate(&app);
-            ax::raise(pid, window);
-            crate::apps::wait_front(&app, Duration::from_millis(1500));
+        // From here on its app comes to the front because the owner said so.
+        *self.shared.stepped.lock() = None;
+        // With no window yet it works in what is in front, as each task in Drive.
+        if let Some(Some((pid, window))) = ax::background() {
+            crate::apps::give_back(pid);
+            let until = Instant::now() + Duration::from_secs(1);
+            while !ax::in_front(window) && Instant::now() < until {
+                ax::raise(pid, window);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // It was not, and the task wrote in the person's own letter (2026-12-27).
+            if !ax::in_front(window) {
+                return (guard::NOT_IN_FRONT.into(), After::Continue);
+            }
         }
+        ax::work_in_background(None);
         if let Some(c) = &self.ctl {
             let (x, y) = c.cursor();
             self.shared.set_agent_pos(x, y);
