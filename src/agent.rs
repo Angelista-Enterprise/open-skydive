@@ -330,6 +330,9 @@ struct Kept {
     private_tries: u32,
     /// How often a step in the background needed the pointer or a key. From the second on the owner is asked, once.
     needed_drive: u32,
+    drive_asked: bool,
+    /// The last step in the background brought something over the owner's window.
+    came_up: bool,
 }
 
 impl Kept {
@@ -2411,13 +2414,20 @@ impl Agent {
             return r;
         }
         let mut r = self.execute_inner(call);
-        if ax::background().is_some() && r.0.contains(guard::NEEDS_DRIVE) {
+        let came_up = std::mem::take(&mut self.kept.came_up);
+        if ax::background().is_some() && (came_up || r.0.contains(guard::NEEDS_DRIVE)) {
             self.kept.needed_drive += 1;
-            match self.kept.needed_drive {
-                1 => {}
-                2 => r = self.ask_drive(),
-                _ => r.0 = guard::NO_DRIVE.into(),
-            }
+            let drive = match self.kept.needed_drive {
+                1 if !came_up => None,
+                n if n <= 2 && !self.kept.drive_asked => Some(self.ask_drive()),
+                _ => Some((guard::NO_DRIVE.into(), After::Continue)),
+            };
+            r = match drive {
+                None => r,
+                // That step ran: what it says stays, and it is not done again.
+                Some((said, after)) if came_up => (format!("{}\n{}\n{}", r.0, guard::CAME_UP, said.replace(guard::DRIVES, guard::DRIVES_ON)), after),
+                Some(asked) => asked,
+            };
         }
         self.live_after(call, &r.0);
         let entry = crate::timings::Entry {
@@ -2497,9 +2507,38 @@ impl Agent {
         }
     }
 
+    /// Runs `act`, and for a task in the background looks what it brings up: a menu took the keys of a person who typed in
+    /// another app (2026-12-27), and no button says before that it opens something. The owner's app gets the front back at once.
+    fn behind<T>(&mut self, act: &mut impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        const COMES: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 700 });
+        let Some(Some((pid, _))) = ax::background() else { return act(self) };
+        let (before, front) = (ax::over_front(pid), crate::apps::real_front_pid());
+        let done = act(self);
+        if done.as_ref().is_err_and(|e| e.is::<Ask>()) {
+            return done;
+        }
+        let until = Instant::now() + COMES;
+        // When the owner goes there by themselves, the watcher pauses the task.
+        while Instant::now() < until && !self.shared.takeover.load(Ordering::SeqCst) {
+            let now = crate::apps::real_front_pid();
+            if front != Some(pid) && now == Some(pid) || now == front && ax::over_front(pid).0.iter().any(|w| !before.0.contains(w)) {
+                if let Some(front) = front {
+                    crate::apps::activate_pid(front);
+                    before.1.into_iter().for_each(|w| ax::raise(front, w));
+                }
+                self.kept.came_up = true;
+                self.log("system", "a step in the background brought something to the front");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        done
+    }
+
     /// Runs one input. When the last gate holds it back, the owner is asked about what is really there, and after the yes
     /// it goes there once or not at all.
     fn gated<T>(&mut self, mut act: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        let mut act = |a: &mut Self| a.behind(&mut act);
         let mut ask = match act(self).map_err(|e| e.downcast::<Ask>()) {
             Ok(done) => return Ok(done),
             Err(Err(e)) => return Err(e),
@@ -3085,7 +3124,10 @@ impl Agent {
                         return if took { ok(&said) } else { Err(NotDone(guard::NEEDS_DRIVE.into()).into()) };
                     }
                 }
-                if ax::background().is_some() && by_press.is_none() {
+                // An open menu of macOS lies over the owner's window and takes their keys, whatever app is in front: 109 of the 116
+                // letters of a person were gone, and one of them could have chosen something (2026-12-27).
+                let opens = |e: &ax::Element| matches!(e.role.as_str(), "AXPopUpButton" | "AXMenuButton" | "AXMenuBarItem" | "AXMenuItem");
+                if ax::background().is_some() && by_press.as_ref().is_none_or(opens) {
                     return Err(NotDone(guard::NEEDS_DRIVE.into()).into());
                 }
                 let listed = !self.listed.is_empty();
@@ -3689,6 +3731,7 @@ impl Agent {
     /// yes to a step: each one that sends still asks.
     fn ask_drive(&mut self) -> (String, After) {
         let limit = Duration::from_secs_f32(self.shared.config.read().behavior.owner_wait_secs.max(1.0));
+        self.kept.drive_asked = true;
         self.shared.needs_drive.store(true, Ordering::SeqCst);
         self.shared.set_status(Status::Paused);
         self.shared.push_feed(FeedKind::System, "This task needs your pointer and keys to go on.");

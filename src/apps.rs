@@ -193,6 +193,18 @@ pub fn activate(name: &str) -> bool {
     !cfg!(test) && running(name).is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::empty()))
 }
 
+/// The same for a process.
+#[cfg(target_os = "macos")]
+pub fn activate_pid(pid: i32) -> bool {
+    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+    !cfg!(test) && NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::empty()))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn activate_pid(_: i32) -> bool {
+    false
+}
+
 /// The process id of the running app `name` names (as `activate` picks it).
 #[cfg(target_os = "macos")]
 pub fn pid_of(name: &str) -> Option<i32> {

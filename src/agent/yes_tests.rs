@@ -679,6 +679,37 @@ fn a_task_in_the_background_gets_the_pointer_only_after_a_yes_to_that_and_each_s
 }
 
 #[test]
+fn a_task_in_the_background_opens_no_menu_over_the_owner_s_window() {
+    for (role, presses) in [("AXPopUpButton", false), ("AXMenuButton", false), ("AXMenuBarItem", false), ("AXButton", true)] {
+        let menu = el(role, "Colour").unwrap();
+        let (mut a, _tx) = behind(Screen { under: Some(menu.clone()), presses: Some(Ok(())), ..page(SHOP, "", "") });
+        a.listed = vec![menu];
+        let said = a.execute_inner(&call("click", json!({"id": 1}))).0;
+        assert_eq!((said.starts_with("ok; clicked"), said == guard::NEEDS_DRIVE), (presses, !presses), "{role}: {said}");
+    }
+}
+
+#[test]
+fn a_step_in_the_background_that_opens_something_over_the_owner_s_window_is_the_last_one_without_their_yes() {
+    let button = el("AXButton", "Next").unwrap();
+    let on = |over: Vec<u32>| Screen { under: Some(button.clone()), presses: Some(Ok(())), over, ..page(SHOP, "", "") };
+    let step = call("click", json!({"id": 1}));
+    // What lay there before is none of its doing.
+    for (before, after, came) in [(vec![], vec![7], true), (vec![7], vec![7], false), (vec![7], vec![], false)] {
+        for yes in [true, false] {
+            let (mut a, tx) = behind(Screen { then: Some(Box::new(on(after.clone()))), ..on(before.clone()) });
+            a.listed = vec![button.clone()];
+            tx.send(AgentCmd::Drive(yes)).unwrap();
+            let said = a.execute(&step).0;
+            assert!(said.starts_with("ok; clicked") && said.contains(guard::CAME_UP) == came, "{said}");
+            assert_eq!((said.contains(guard::DRIVES_ON), said.contains(guard::NO_DRIVE)), (came && yes, came && !yes), "{said}");
+            assert!(!said.contains(guard::DRIVES), "it would do the step again: {said}");
+            assert_eq!(ax::background().is_none(), came && yes);
+        }
+    }
+}
+
+#[test]
 fn a_task_in_the_background_with_no_box_to_type_in_asks_nothing() {
     let (mut a, tx) = behind(page(SHOP, "AXWebArea", "BOX-484 note"));
     let ((said, _), asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&typed("Late")));

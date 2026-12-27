@@ -686,7 +686,7 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near, put, raise, real_pid_at, select_all, window_for,
+    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near, over_front, put, raise, real_pid_at, select_all, window_for,
     named_on_screen, on_top, press, reached, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list, window_title,
 };
 #[cfg(not(target_os = "macos"))]
@@ -915,6 +915,10 @@ pub fn select_all() -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn raise(_: i32, _: u32) {}
 #[cfg(not(target_os = "macos"))]
+pub fn over_front(_: i32) -> (Vec<u32>, Option<u32>) {
+    Default::default()
+}
+#[cfg(not(target_os = "macos"))]
 pub fn real_pid_at(_: f64, _: f64) -> Option<i32> {
     None
 }
@@ -1003,6 +1007,8 @@ pub mod made_up {
         pub then: Option<Box<Screen>>,
         /// Another window, not the one in front, that is under every point.
         pub beside: Option<Box<Screen>>,
+        /// Its windows that lie over the one of the owner, for a task in the background.
+        pub over: Vec<u32>,
         /// A text box without the keyboard.
         pub idle: Option<(Element, String)>,
         /// The other controls of the window.
@@ -2303,6 +2309,36 @@ mod mac {
         unsafe { AXUIElementSetMessagingTimeout(app.0, 0.25) };
         let win = children(app.0).into_iter().find(|w| window_id(w.0) == Some(id))?;
         attr_string(win.0, "AXTitle")
+    }
+
+    /// The windows of process `pid` that lie over the front window of the owner's app, menus and panels too, and that window.
+    pub fn over_front(pid: i32) -> (Vec<u32>, Option<u32>) {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return (s.over, None);
+        }
+        /// kCGWindowListOptionOnScreenOnly and kCGWindowListExcludeDesktopElements: from front to back.
+        const SHOWN: u32 = 1 | 16;
+        let front = crate::apps::real_front_pid();
+        let (owner, layer, number) = (cfstr("kCGWindowOwnerPID"), cfstr("kCGWindowLayer"), cfstr("kCGWindowNumber"));
+        let mut over = Vec::new();
+        // SAFETY: the list is owned here and outlives the dictionaries and the numbers read from it.
+        unsafe {
+            let list = Owned(CGWindowListCopyWindowInfo(SHOWN, 0));
+            if list.0.is_null() {
+                return (over, None);
+            }
+            for i in 0..CFArrayGetCount(list.0) {
+                let get = |k: &Owned| int_of(CFDictionaryGetValue(CFArrayGetValueAtIndex(list.0, i), k.0)).unwrap_or_default();
+                let (whose, id) = (get(&owner) as i32, get(&number) as u32);
+                if whose == pid && Some(pid) != front {
+                    over.push(id);
+                } else if Some(whose) == front && get(&layer) == 0 {
+                    return (over, Some(id));
+                }
+            }
+        }
+        (over, None)
     }
 
     /// Brings window `id` of process `pid` before the other windows of its app.
