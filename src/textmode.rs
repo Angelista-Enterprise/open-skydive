@@ -568,7 +568,7 @@ pub fn which(name: &str, at: (f64, f64), elements: &[Element]) -> Option<String>
 pub fn no_row(name: &str, at: (f64, f64), elements: &[Element]) -> bool {
     let Some(e) = elements.iter().find(|e| crate::ax::actionable(&e.role) && names(e, name) && e.contains(at)) else { return false };
     let mine = over(e, elements);
-    let shared = |o: &Element| over(o, elements).zip(mine).is_none_or(|(a, b)| std::ptr::eq(a, b)) && line(o, elements).is_empty();
+    let shared = |o: &Element| mine.is_none_or(|m| over(o, elements).is_some_and(|t| std::ptr::eq(t, m))) && line(o, elements).is_empty();
     line(e, elements).is_empty() && others(e, elements).any(shared)
 }
 
@@ -870,6 +870,9 @@ mod tests {
             at("AXRow", "Lena Vos", 0.0, 40.0),
         ];
         assert!(which("Approve", (205.0, 45.0), &cards).unwrap() == "Mira Bakker, 230 euro" && !no_row("Approve", (205.0, 45.0), &cards));
+        // One more of that name in the bar at the top, with no text above it.
+        let bar = [&cards[..], &[at("AXButton", "Approve", 600.0, 0.0)]].concat();
+        assert!(!no_row("Approve", (205.0, 45.0), &bar) && no_row("Approve", (605.0, 5.0), &bar));
         assert!(which("Approve", (205.0, 55.0), &els[1..2]).is_none() && which("Send", (205.0, 55.0), &els).is_none());
     }
 
