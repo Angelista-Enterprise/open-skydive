@@ -1771,8 +1771,9 @@ fn the_other_app_is_told_whether_the_text_went_out() {
     use crate::place::Placed;
     let text = "BOX-484 is ready";
     let stays = |held: &str| Screen { under: el("AXButton", "Send"), presses: Some(Ok(())), focus: boxed("AXTextArea", "Message to Mira Bakker", held), ..slack() };
-    // The box is empty after the press.
-    let send = |held: &str| Screen { then: Some(Box::new(stays(""))), ..stays(held) };
+    // A press gives the keyboard to the button, as in Chrome, and the box is empty after it.
+    let pressed = |label: &str, held: &str| Screen { focus: el("AXButton", "Send").map(|e| (e, None, false)), idle: boxed("AXTextArea", label, held).map(|(e, held, _)| (e, held.unwrap())), ..stays("") };
+    let send = |held: &str| Screen { then: Some(Box::new(pressed("Message to Mira Bakker", ""))), ..stays(held) };
     let run = |on: Screen, steps: &[(ToolCall, Option<bool>)]| {
         let (mut a, tx) = agent(on);
         a.begin(&AgentCmd::FromApp("send it".into(), Some(place::Exact(text.into())), None));
@@ -1804,7 +1805,17 @@ fn the_other_app_is_told_whether_the_text_went_out() {
     // Only that very box, and empty: not a search box, another chat or another app that has the keyboard then, and not a text that
     // Return changed.
     let boxes = |label: &str, held: &str| Screen { focus: boxed("AXTextArea", label, held), ..stays("") };
+    assert_eq!(run(Screen { then: Some(Box::new(stays(""))), ..stays(text) }, &[(click(), Some(true))]).0, Some(Sent::Yes), "the keyboard stays in the box");
+    // A box that was high with many lines is small and low after it.
+    let low = |held: &str| (ax::Element { role: "AXTextArea".into(), label: "Message to Mira Bakker".into(), frame: (100.0, 260.0, 400.0, 40.0) }, held.to_string());
+    let high = Screen { focus: Some((ax::Element { frame: (100.0, 100.0, 400.0, 200.0), ..low("").0 }, Some(text.into()), false)), ..stays(text) };
+    let small = Screen { idle: Some(low("")), ..pressed("", "") };
+    assert_eq!(run(Screen { then: Some(Box::new(small)), ..high }, &[(click(), Some(true))]).0, Some(Sent::Yes));
     for after in [
+        pressed("Message to Mira Bakker", text),
+        pressed("Message to Sam de Wit", ""),
+        Screen { idle: None, ..pressed("", "") },
+        Screen { title: "Sam de Wit".into(), ..pressed("Message to Mira Bakker", "") },
         boxes("Search", ""),
         boxes("Message to Sam de Wit", ""),
         Screen { window: 13, ..stays("") },
@@ -1813,7 +1824,7 @@ fn the_other_app_is_told_whether_the_text_went_out() {
         stays("BOX-484 is ready @Mira Bakker"),
         stays("BOX-484\nis ready"),
     ] {
-        let what = format!("{} {:?}", after.app, after.focus);
+        let what = format!("{} {} {:?} {:?}", after.app, after.title, after.focus, after.idle);
         assert_eq!(run(Screen { then: Some(Box::new(after)), ..stays(text) }, &[(click(), Some(true))]).0, Some(Sent::Maybe), "{what}");
     }
     // An empty box that reads as its own hint.

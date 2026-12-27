@@ -2700,7 +2700,7 @@ impl Agent {
         self.shared.set_status(Status::Acting(ask.what));
         self.ctl_mut()?.know.allow(ask.to);
         // For a click on “Send”, the box with its text is another control.
-        let written = self.ctl.as_ref().map(|c| c.look(None)).filter(|_| sending.is_some());
+        let written = sending.is_some().then(|| ax::reached(None));
         let done = act(self);
         self.kept.lost = if done.as_ref().is_err_and(|e| e.is::<Ask>()) { self.kept.lost + 1 } else { 0 };
         // Held back again: this one did not go.
@@ -2728,15 +2728,21 @@ impl Agent {
     /// press that went out well, and Return can also choose a name or begin a line. False too when that box is not there to read.
     fn left(&self, written: Option<&guard::Target>) -> bool {
         const GOES: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 1500 });
-        let (Some(was), Some(c)) = (written, &self.ctl) else { return false };
+        let Some(was) = written.filter(|w| guard::text_entry(&w.role)) else { return false };
         let until = Instant::now() + GOES;
         let boxed = |t: &guard::Target| ax::Element { role: t.role.clone(), label: String::new(), frame: t.frame };
-        loop {
-            let now = c.look(None);
-            let there = (&now.app, now.window) == (&was.app, was.window) && place::same_box(&boxed(was), &boxed(&now));
+        let empty = |now: guard::Target| {
+            let there = (&now.app, now.window, &now.screen) == (&was.app, was.window, &was.screen) && place::same_box(&boxed(was), &boxed(&now));
             let held = now.held.as_deref().map(str::trim);
             // An empty one can read as the hint that stands in it, which is its name.
-            if there && (now.name == was.name && held == Some("") || now.name.is_empty() && !was.name.is_empty() && held == Some(was.name.trim())) {
+            there && (now.name == was.name && held == Some("") || now.name.is_empty() && !was.name.is_empty() && held == Some(was.name.trim()))
+        };
+        // The box itself, wherever the keyboard is: a press gives it to the button (the owner's test of 2026-12-27). It can be
+        // smaller now, so at its middle and at both ends.
+        let (x, y, w, h) = was.frame;
+        let ends = [h / 2.0, h - 10.0, 10.0].map(|down| (x + w / 2.0, y + down));
+        loop {
+            if empty(ax::reached(None)) || ends.iter().any(|p| empty(ax::reached(Some(*p)))) {
                 return true;
             }
             if Instant::now() >= until || self.shared.stop_requested() || self.shared.takeover.load(Ordering::SeqCst) {
