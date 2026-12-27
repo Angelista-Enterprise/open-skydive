@@ -35,6 +35,12 @@ mod mac {
         fn CGCancelDisplayConfiguration(config: Config) -> i32;
     }
 
+    #[cfg(feature = "bench")]
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGConfigureDisplayOrigin(config: Config, d: u32, x: i32, y: i32) -> i32;
+    }
+
     /// Undone by macOS when the app quits, even if it crashes: the built-in
     /// screen never stays stuck mirroring a display that no longer exists.
     const FOR_APP_ONLY: u32 = 0;
@@ -161,6 +167,28 @@ mod mac {
     }
 
     impl VirtualDisplay {
+        /// Makes this the main display with the others to its right, on a Mac with no built-in screen: a test aid.
+        #[cfg(feature = "bench")]
+        pub fn lead(&self) -> anyhow::Result<()> {
+            // SAFETY: the configuration is begun, and completed or cancelled, here.
+            unsafe {
+                let mut cfg: Config = std::ptr::null_mut();
+                anyhow::ensure!(CGBeginDisplayConfiguration(&mut cfg) == 0, "couldn't start a display change");
+                let mut x = CGDisplayPixelsWide(self.id) as i32;
+                let mut e = CGConfigureDisplayOrigin(cfg, self.id, 0, 0);
+                for d in online().into_iter().filter(|d| *d != self.id) {
+                    e = e.max(CGConfigureDisplayOrigin(cfg, d, x, 0));
+                    x += CGDisplayPixelsWide(d) as i32;
+                }
+                if e != 0 {
+                    CGCancelDisplayConfiguration(cfg);
+                    anyhow::bail!("macOS refused to move the displays (error {e})");
+                }
+                anyhow::ensure!(CGCompleteDisplayConfiguration(cfg, FOR_APP_ONLY) == 0, "macOS refused the display change");
+            }
+            Ok(())
+        }
+
         /// Put the whole desktop on this display: the built-in screen mirrors
         /// it, so every window moves here at the same size, and this becomes
         /// the main display. With the lid closed the built-in panel is dark
