@@ -159,7 +159,8 @@ pub struct Around {
 impl Around {
     pub fn read(window: Option<String>) -> Self {
         let f = crate::ax::focused();
-        let secure = f.as_ref().is_some_and(|(_, _, s)| *s);
+        // Or a box that does not tell what it holds: one for a code.
+        let secure = f.as_ref().is_some_and(|(e, v, s)| *s || v.is_none() && crate::ax::takes_text(&e.role));
         let held = f.as_ref().and_then(|(_, v, _)| v.clone()).filter(|_| !secure);
         Around { window, focus: f.map(|(e, _, _)| e), full: crate::ax::full_screen(), held, secure }
     }

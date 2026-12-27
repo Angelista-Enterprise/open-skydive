@@ -1871,7 +1871,8 @@ impl Agent {
     /// listed (then the turn has a picture).
     fn text_turn(&mut self, cfg: &Config) -> Option<(Vec<ax::Element>, bool)> {
         // A text-only brain with no eyes cannot use a picture: it keeps the list even when it asked to look.
-        let look = std::mem::take(&mut self.want_look);
+        // Nor a picture of a password or a code that is on the screen.
+        let look = std::mem::take(&mut self.want_look) && !ax::holds_secret(&self.listed);
         if ax::background().is_none() && (!cfg.capture.text_first || (look && !blind(cfg))) {
             return None;
         }
