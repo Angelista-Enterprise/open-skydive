@@ -2116,6 +2116,10 @@ mod tests {
             assert_eq!(field_name(&boxed("AXTextArea", label.into()), Some(held)), "Message to Mira", "{label}");
         }
         assert_eq!(field_name(&boxed("AXTextField", "Step 3: To: Mira".into()), Some("Mira")), "Step 3: To");
+        for label in ["Step 2: Security code: 3 digits", "Account: PIN: 4 digits", "Payment: IBAN: required", "Step 3: Card number"] {
+            let empty = boxed("AXTextField", label.into());
+            assert!(sensitive_field(field_name(&empty, Some("")), false).is_some(), "{label}");
+        }
         assert!(send_key("return", "AXTextArea", field_name(&msg, Some("hi Mira")), Some("Google Chrome")).is_some());
         // Any box in a chat app, named or not.
         assert!(send_key("return", "AXTextArea", field_name(&boxed("AXTextArea", "hi".into()), Some("hi")), Some("Messages")).is_some());

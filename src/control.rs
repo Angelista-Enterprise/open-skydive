@@ -297,7 +297,7 @@ impl Controller {
         if at.is_some() {
             let keys = ax::reached(None);
             // Not what stands in the address bar: no button of a page sends that (2026-12-27).
-            to.held = keys.held.filter(|_| keys.window == to.window && (keys.page || !to.page));
+            to.held = keys.held.filter(|_| keys.window == to.window && (keys.page || !to.page || !crate::apps::is_browser(&to.app)));
         }
         if to.held.is_none() && to.typed {
             to.wrote = self.know.wrote.clone();
