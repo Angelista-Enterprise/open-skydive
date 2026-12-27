@@ -285,6 +285,8 @@ pub struct Shared {
     /// When that task pressed or wrote something last, and whether its app came to the front by itself after that: the owner's
     /// app got the front back.
     pub stepped: Mutex<Option<Instant>>,
+    /// When the owner last went to another app by themselves: a click outside the one in front, or Command or Control.
+    pub owner_went: Mutex<Option<Instant>>,
     pub came_up: AtomicBool,
     /// Its next press waits for a pause in the owner's typing.
     pub waits_for_typing: AtomicBool,
@@ -356,6 +358,7 @@ impl Shared {
             acted: AtomicBool::new(false),
             background: Mutex::new(None),
             stepped: Mutex::new(None),
+            owner_went: Mutex::new(None),
             came_up: AtomicBool::new(false),
             waits_for_typing: AtomicBool::new(false),
             needs_drive: AtomicBool::new(false),

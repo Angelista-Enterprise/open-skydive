@@ -710,7 +710,7 @@ pub fn unreadable(areas: &[Area], listed: &[Element]) -> bool {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near, over_front, put, raise, real_pid_at, to_front, in_front, select_all, window_for,
+    app_at, apps_with_keys, board_labels, can_press, controls_near, element_at, focused, full_screen, held_in, insert, keyboard_in, labelled_near, over_front, windows_of, put, raise, real_pid_at, to_front, in_front, select_all, window_for,
     named_on_screen, on_top, press, reached, reaches, screen_key, set_when, trusted, uncover, web_area, window_in_front, window_list, window_title,
 };
 #[cfg(not(target_os = "macos"))]
@@ -945,6 +945,10 @@ pub fn in_front(_: u32) -> bool {
     false
 }
 #[cfg(not(target_os = "macos"))]
+pub fn windows_of(_: i32) -> Vec<u32> {
+    Vec::new()
+}
+#[cfg(not(target_os = "macos"))]
 pub fn over_front(_: i32) -> (Vec<u32>, Option<u32>) {
     Default::default()
 }
@@ -1039,6 +1043,8 @@ pub mod made_up {
         pub beside: Option<Box<Screen>>,
         /// Its windows that lie over the one of the owner, for a task in the background.
         pub over: Vec<u32>,
+        /// Its other windows on the screen, behind the one of the owner.
+        pub under_it: Vec<u32>,
         /// The window that the owner has in front.
         pub theirs: Option<u32>,
         /// A text box without the keyboard.
@@ -2353,28 +2359,41 @@ mod mac {
         if let Some(s) = super::made_up::screen() {
             return (s.over, None);
         }
-        /// kCGWindowListOptionOnScreenOnly and kCGWindowListExcludeDesktopElements: from front to back.
-        const SHOWN: u32 = 1 | 16;
         let front = crate::apps::real_front_pid();
-        let (owner, layer, number) = (cfstr("kCGWindowOwnerPID"), cfstr("kCGWindowLayer"), cfstr("kCGWindowNumber"));
         let mut over = Vec::new();
+        for (whose, layer, id) in shown() {
+            if whose == pid && Some(pid) != front {
+                over.push(id);
+            } else if Some(whose) == front && layer == 0 {
+                return (over, Some(id));
+            }
+        }
+        (over, None)
+    }
+
+    /// The windows of process `pid` that are on the screen, wherever they lie.
+    pub fn windows_of(pid: i32) -> Vec<u32> {
+        #[cfg(test)]
+        if let Some(s) = super::made_up::screen() {
+            return [s.over, s.under_it].concat();
+        }
+        shown().into_iter().filter(|w| w.0 == pid).map(|w| w.2).collect()
+    }
+
+    /// The windows on the screen from front to back: of which process, on which layer, and its number.
+    fn shown() -> Vec<(i32, i64, u32)> {
+        /// kCGWindowListOptionOnScreenOnly and kCGWindowListExcludeDesktopElements
+        const SHOWN: u32 = 1 | 16;
+        let (owner, layer, number) = (cfstr("kCGWindowOwnerPID"), cfstr("kCGWindowLayer"), cfstr("kCGWindowNumber"));
         // SAFETY: the list is owned here and outlives the dictionaries and the numbers read from it.
         unsafe {
             let list = Owned(CGWindowListCopyWindowInfo(SHOWN, 0));
             if list.0.is_null() {
-                return (over, None);
+                return Vec::new();
             }
-            for i in 0..CFArrayGetCount(list.0) {
-                let get = |k: &Owned| int_of(CFDictionaryGetValue(CFArrayGetValueAtIndex(list.0, i), k.0)).unwrap_or_default();
-                let (whose, id) = (get(&owner) as i32, get(&number) as u32);
-                if whose == pid && Some(pid) != front {
-                    over.push(id);
-                } else if Some(whose) == front && get(&layer) == 0 {
-                    return (over, Some(id));
-                }
-            }
+            let get = |i, k: &Owned| int_of(CFDictionaryGetValue(CFArrayGetValueAtIndex(list.0, i), k.0)).unwrap_or_default();
+            (0..CFArrayGetCount(list.0)).map(|i| (get(i, &owner) as i32, get(i, &layer), get(i, &number) as u32)).collect()
         }
-        (over, None)
     }
 
     /// Whether window `id` is the one that the owner has in front.

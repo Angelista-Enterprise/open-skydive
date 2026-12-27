@@ -43,6 +43,8 @@ pub struct Idle {
     pub keys: Duration,
     /// Mouse buttons and scrolling.
     pub buttons: Duration,
+    /// The buttons alone.
+    pub clicks: Duration,
     pub motion: Duration,
 }
 
@@ -224,8 +226,12 @@ fn in_its_app(since: Duration, idle: Idle, front: impl FnOnce() -> bool, under: 
     idle.keys < since && front() || idle.buttons < since && under()
 }
 
-/// How long after a step what comes to the front is taken for its doing.
+/// How long after a step what comes to the front is taken for its doing, whatever it is.
 const COMES_UP: Duration = Duration::from_secs(3);
+/// How long after the last step of a task its app is watched on. A page can open something by a clock of its own.
+const COMES_LATE: Duration = Duration::from_secs(15);
+/// A click or a key of the owner this short before says that they went there themselves.
+const WENT: Duration = Duration::from_millis(1000);
 
 /// Watches who has the front while a task works in the background. A page brings its browser to the front by itself, for an alert
 /// or a new tab, also some time after the press: then the owner's app gets it back, and the letters they type with it.
@@ -236,6 +242,11 @@ pub struct Front {
     theirs: Option<i32>,
     /// Command or Control was down last: with these the owner changes apps.
     held: Option<Instant>,
+    /// The owner's last click, and whether it was in the app that they have in front.
+    clicked: Option<(Instant, bool)>,
+    looked: Option<Instant>,
+    /// The windows of the task's app on the screen, the oldest look first.
+    windows: std::collections::VecDeque<(Instant, Vec<u32>)>,
 }
 
 impl Front {
@@ -245,21 +256,41 @@ impl Front {
         let stepped = ago(*shared.stepped.lock());
         match ax::background() {
             Some(task) => self.pid = task.map(|t| t.0),
-            None if stepped < COMES_UP => {}
+            None if stepped < COMES_LATE => {}
             None => *self = Self::default(),
         }
         let Some(pid) = self.pid else { return false };
+        let front = crate::apps::real_front_pid();
+        let clicks = io::idle().clicks;
+        if clicks < ago(self.looked) {
+            let at = io::cursor().and_then(|(x, y)| ax::real_pid_at(x, y));
+            let theirs = self.theirs.or(front);
+            self.clicked = Instant::now().checked_sub(clicks).map(|t| (t, at.is_some() && at == theirs));
+        }
+        self.looked = Some(Instant::now());
         if held {
             self.held = Some(Instant::now());
         }
-        let front = crate::apps::real_front_pid();
+        if held || self.clicked.is_some_and(|(t, own)| !own && t.elapsed() < WENT) {
+            *shared.owner_went.lock() = Some(Instant::now());
+        }
         if front != Some(pid) {
             self.theirs = front;
+            if self.windows.back().is_none_or(|(t, _)| t.elapsed() > Duration::from_millis(100)) {
+                self.windows.push_back((Instant::now(), ax::windows_of(pid)));
+                if self.windows.len() > 4 {
+                    self.windows.pop_front();
+                }
+            }
             return false;
         }
         // Once: when the owner stays in it, it is theirs.
         let Some(theirs) = self.theirs.take() else { return false };
-        if !by_itself(stepped, io::idle().buttons, ago(self.held)) {
+        // An alert or a new window: not in the oldest look, for it can be there a moment before its app has the front.
+        let opened = self.windows.front().is_some_and(|(_, was)| ax::windows_of(pid).iter().any(|w| !was.contains(w)));
+        self.windows.clear();
+        let clicked = self.clicked.map_or((Duration::MAX, true), |(t, own)| (t.elapsed(), own));
+        if !by_itself(stepped, opened, clicked, ago(self.held)) {
             return false;
         }
         let back = crate::apps::give_back(theirs);
@@ -269,18 +300,22 @@ impl Front {
     }
 }
 
-/// Whether the app of the task came to the front by the task's last step, and not by the owner: a click in the Dock or on its
-/// window, or a key with Command or Control. Letters are no sign: they type on in their own app.
-// ponytail: a swipe between spaces gives no sign, so within these seconds it is taken for the task's.
-fn by_itself(stepped: Duration, clicked: Duration, held: Duration) -> bool {
-    stepped < COMES_UP && clicked > Duration::from_millis(600) && held > Duration::from_secs(1)
+/// Whether the app of the task came to the front by the task's doing, and not by the owner: a click in the Dock or on its
+/// window, or a key with Command or Control. Letters are no sign: they type on in their own app, and so is a click there, when
+/// a window opened with it. Late after a step only an opened window says that the page did it: the owner can come by a way that
+/// gives no sign (a swipe, the search of macOS).
+/// `clicked`: how long ago, and whether in the app they had in front.
+fn by_itself(stepped: Duration, opened: bool, clicked: (Duration, bool), held: Duration) -> bool {
+    let click = clicked.0 < WENT && !(clicked.1 && opened);
+    held > WENT && !click && (stepped < COMES_UP || stepped < COMES_LATE && opened)
 }
 
-/// Waits until the owner makes a pause in their typing: what a press opens takes no letter then. As long as it takes, and the
-/// status says so (`waits_for`).
+/// Waits until the owner makes a pause in their typing and clicking: what a press opens takes no letter then, and no click of
+/// theirs looks like the reason of it. As long as it takes, and the status says so (`waits_for`).
 pub fn typing_pause(shared: &Shared) {
     if !cfg!(test) {
-        until_a_pause(shared, || io::idle().keys);
+        // A click counts longer: it can open something in their own app too.
+        until_a_pause(shared, || io::idle().keys.min(io::idle().clicks / 2));
     }
 }
 
@@ -375,6 +410,7 @@ mod io {
             keys: since(&[10, 12]),
             // left, right, other button down; scroll wheel
             buttons: since(&[1, 3, 25, 22]),
+            clicks: since(&[1, 3, 25]),
             // moved; left, right, other dragged
             motion: since(&[5, 6, 7, 27]),
         }
@@ -401,7 +437,7 @@ mod io {
     use std::time::Duration;
 
     pub fn idle() -> Idle {
-        Idle { keys: Duration::MAX, buttons: Duration::MAX, motion: Duration::MAX }
+        Idle { keys: Duration::MAX, buttons: Duration::MAX, clicks: Duration::MAX, motion: Duration::MAX }
     }
 
     pub fn cursor() -> Option<(f64, f64)> {
@@ -446,10 +482,19 @@ mod tests {
     #[test]
     fn only_what_the_task_s_last_step_brought_up_is_pushed_back() {
         let (long, now) = (Duration::MAX, MS(30));
-        assert!(by_itself(MS(1200), long, long), "an alert that comes late");
-        assert!(!by_itself(long, long, long) && !by_itself(MS(3500), long, long), "no step of the task");
-        assert!(!by_itself(now, now, long), "the owner clicked in the Dock");
-        assert!(!by_itself(now, long, now), "Command+Tab");
+        let none = (long, true);
+        for (stepped, opened, clicked, held, is, what) in [
+            (MS(1200), false, none, long, true, "a new tab after a step"),
+            (MS(4500), true, none, long, true, "an alert that comes late"),
+            (MS(4500), false, none, long, false, "the owner came by a swipe"),
+            (long, true, none, long, false, "no step of the task"),
+            (now, true, (now, false), long, false, "a click in the Dock"),
+            (now, true, none, now, false, "Command+Tab"),
+            (now, true, (now, true), long, true, "an alert just after a click in their own text"),
+            (now, false, (now, true), long, false, "a link in their own app"),
+        ] {
+            assert_eq!(by_itself(stepped, opened, clicked, held), is, "{what}");
+        }
     }
 
     #[test]
@@ -463,7 +508,7 @@ mod tests {
     }
 
     fn idle(keys: u64, buttons: u64, motion: u64) -> Idle {
-        Idle { keys: MS(keys), buttons: MS(buttons), motion: MS(motion) }
+        Idle { keys: MS(keys), buttons: MS(buttons), clicks: MS(buttons), motion: MS(motion) }
     }
 
     fn el(role: &str, label: &str) -> Element {

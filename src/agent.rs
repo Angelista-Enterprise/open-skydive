@@ -2568,7 +2568,7 @@ impl Agent {
     fn behind<T>(&mut self, act: &mut impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
         const COMES: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 700 });
         let Some(Some((pid, _))) = ax::background() else { return act(self) };
-        let (before, front) = (ax::over_front(pid), crate::apps::real_front_pid());
+        let (before, front) = (ax::windows_of(pid), crate::apps::real_front_pid());
         *self.shared.stepped.lock() = Some(Instant::now());
         let done = act(self);
         if done.as_ref().is_err_and(|e| e.is::<Ask>()) {
@@ -2577,9 +2577,11 @@ impl Agent {
         let until = Instant::now() + COMES;
         *self.shared.stepped.lock() = Some(Instant::now());
         // Its app in front is for the watcher (`sentinel::Front`), which sees it later than this too. A menu or a panel takes the
-        // keys while the owner's app stays in front.
+        // keys while the owner's app stays in front. A window that was there already comes over it when the owner goes there with
+        // Command+Tab, a moment before macOS says who is in front.
         while Instant::now() < until && !self.shared.takeover.load(Ordering::SeqCst) && !self.shared.came_up.load(Ordering::SeqCst) {
-            if crate::apps::real_front_pid() == front && ax::over_front(pid).0.iter().any(|w| !before.0.contains(w)) {
+            let went = self.shared.owner_went.lock().is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+            if !went && crate::apps::real_front_pid() == front && ax::over_front(pid).0.iter().any(|w| !before.contains(w)) {
                 front.map(crate::apps::give_back);
                 self.shared.came_up.store(true, Ordering::SeqCst);
             }

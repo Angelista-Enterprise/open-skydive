@@ -752,6 +752,21 @@ fn a_step_in_the_background_that_opens_something_over_the_owner_s_window_is_the_
 }
 
 #[test]
+fn a_window_that_the_owner_brings_up_is_not_taken_for_the_step_s_doing() {
+    let button = el("AXButton", "Next").unwrap();
+    let on = |over: Vec<u32>, under_it: Vec<u32>| Screen { under: Some(button.clone()), presses: Some(Ok(())), over, under_it, ..page(SHOP, "", "") };
+    // The window was there, and Command+Tab brought it over theirs; or a new one, just after they held Command.
+    for (before, after, went, came) in [(on(vec![], vec![5]), on(vec![5], vec![]), false, false), (on(vec![], vec![5]), on(vec![7], vec![5]), true, false), (on(vec![], vec![5]), on(vec![7], vec![5]), false, true)] {
+        let (mut a, tx) = behind(Screen { then: Some(Box::new(after)), ..before });
+        a.listed = vec![button.clone()];
+        *a.shared.owner_went.lock() = went.then(Instant::now);
+        tx.send(AgentCmd::Drive(false)).unwrap();
+        let said = a.execute(&call("click", json!({"id": 1}))).0;
+        assert_eq!(said.contains(guard::CAME_UP), came, "{went}: {said}");
+    }
+}
+
+#[test]
 fn a_task_in_the_background_never_takes_the_window_that_the_owner_has_in_front() {
     for (theirs, takes) in [(Some(12), false), (Some(13), true), (None, true)] {
         let on = Screen { theirs, ..slack() };
