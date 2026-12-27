@@ -1740,10 +1740,14 @@ fn a_password_or_a_code_is_not_copied_to_where_it_can_be_read() {
     let copies = |label: &str| {
         let (mut a, _tx) = agent(page(SHOP, "AXTextField", label));
         a.listed = vec![el("AXMenuItem", "Copy").unwrap()];
-        [key("cmd+c"), key("command+x"), call("click", json!({"id": 1})), key("cmd+v")].map(|c| a.copies_a_secret(&c))
+        [key("cmd+c"), key("command+x"), key("ctrl+k"), typed("cmd+c"), call("click", json!({"id": 1})), key("cmd+v"), typed("a+b")].map(|c| {
+            let ran = a.copies_a_secret(&c);
+            assert_eq!(ran, a.execute_inner(&c).0 == hands::NO_COPY, "{c:?}");
+            ran
+        })
     };
-    assert_eq!(copies("Code: filled in"), [true, true, true, false]);
-    assert_eq!(copies("Name: Tulip"), [false; 4]);
+    assert_eq!(copies("Code: filled in"), [true, true, true, true, true, false, false]);
+    assert_eq!(copies("Name: Tulip"), [false; 7]);
     // Nor put in a picture.
     let (mut a, _tx) = agent(page(SHOP, "AXTextField", ""));
     let mut cfg = a.cfg();

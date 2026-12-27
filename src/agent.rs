@@ -2851,9 +2851,15 @@ impl Agent {
         if let Some(r) = self.execute_extension(call) {
             return r;
         }
+        if self.copies_a_secret(call) {
+            return (hands::NO_COPY.into(), After::Continue);
+        }
         if call.name == "look" {
             if blind(&self.shared.config.read()) || ax::background().is_some() {
                 return ("error: there are no pictures here, the list is all there is. Scroll for more of it, or use the keyboard.".into(), After::Continue);
+            }
+            if ax::holds_secret(&self.listed) {
+                return ("error: no picture while a password or a code is on the screen. Go on with the list.".into(), After::Continue);
             }
             self.want_look = true;
             return ("ok; the next turn has a screenshot".into(), After::Continue);

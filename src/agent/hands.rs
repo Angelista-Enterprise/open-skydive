@@ -18,7 +18,7 @@ const LATE: Duration = Duration::from_millis(500);
 /// Added when what the owner said yes to shows no change: it can have paid or sent all the same.
 pub(super) const ONCE: &str = "It went out once and no change is seen yet. Do not do it again: look at the screen first.";
 
-const NO_COPY: &str = "not run: that box holds a password or a code, and only the user copies one. Go on without it, or call done and say what is left for the user.";
+pub(super) const NO_COPY: &str = "not run: that box holds a password or a code, and only the user copies one. Go on without it, or call done and say what is left for the user.";
 
 struct Eyes<'a>(&'a mut Agent);
 
@@ -93,8 +93,6 @@ impl Agent {
             r
         } else if let Some(no) = self.private_in_front(c) {
             (no, After::Continue)
-        } else if self.copies_a_secret(c) {
-            (NO_COPY.into(), After::Continue)
         } else if let Some((r, end)) = crate::sentinel::before(&mut self.reflexes, &self.shared, &self.rx, c, &self.listed) {
             (r, if end { After::Finish } else { After::Interrupt })
         } else if chat_mode {
@@ -107,14 +105,23 @@ impl Agent {
     /// Whether `call` would copy a password or a code: in another box the model could read it.
     pub(super) fn copies_a_secret(&self, call: &ToolCall) -> bool {
         use crate::control::pressed;
-        let copies = |name: &str| name.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "copy" | "cut" | "kopieer" | "knip"));
-        let takes = if call.name == "click" {
+        use crate::tools::Action;
+        let there = || ax::focused().is_some_and(|(e, ..)| ax::holds_secret(&[e]));
+        if call.name == "click" {
             let id = call.args["id"].as_u64().and_then(|n| self.listed.get((n as usize).checked_sub(1)?));
-            copies(id.map_or_else(|| call.args["target"].as_str().unwrap_or_default(), |e| &e.label))
-        } else {
-            matches!(crate::tools::parse(call), Ok(p) if matches!(&p.action, crate::tools::Action::Key { combo } if ["cmd+c", "cmd+x"].iter().any(|k| pressed(combo) == pressed(k))))
+            let name = id.map_or_else(|| call.args["target"].as_str().unwrap_or_default(), |e| &e.label).to_lowercase();
+            let copies = name.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "copy" | "cut") || w.starts_with("kopi") || w.starts_with("knip"));
+            // A button beside the box copies it with the keyboard somewhere else.
+            return copies && (ax::holds_secret(&self.listed) || there());
+        }
+        // ctrl+k cuts too, and ctrl+y puts it back. A key can come as a text (`guard::means_a_key`).
+        let takes = |keys: &str| pressed(keys.trim()).is_some_and(|p| ["cmd+c", "cmd+x", "ctrl+k"].iter().any(|k| pressed(k).as_ref() == Some(&p)));
+        let keys = match crate::tools::parse(call).map(|p| p.action) {
+            Ok(Action::Key { combo }) => combo,
+            Ok(Action::Type { text, .. }) if text.contains('+') => text,
+            _ => return false,
         };
-        takes && ax::focused().is_some_and(|(e, ..)| ax::holds_secret(&[e]))
+        takes(&keys) && there()
     }
 
     /// Why `call` does not run while a private window is in front: only the end of the task, a question to the owner, and an
