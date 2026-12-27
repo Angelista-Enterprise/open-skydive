@@ -434,7 +434,11 @@ pub fn is_asked(asked: &Element, check: &Check) -> bool {
     let words = target_words(&asked.label);
     let whole = label_score(&there.role, &there.label, &words) > 1;
     let around = !moved && if pressable(&asked.role) { whole && !pressable(&there.role) } else { whole || words.is_empty() };
-    !is.is_empty() && (is == want || same || around)
+    // A cell of the row that was asked for.
+    let (a, t) = (asked.frame, there.frame);
+    let inside = t.0 >= a.0 - 2.0 && t.1 >= a.1 - 2.0 && t.0 + t.2 <= a.0 + a.2 + 2.0 && t.1 + t.3 <= a.1 + a.3 + 2.0;
+    let part = !moved && inside && !pressable(&asked.role) && !pressable(&there.role) && self::words(&is).iter().all(|w| self::words(&want).contains(w));
+    !is.is_empty() && (is == want || same || around || part)
 }
 
 /// Whether an element's centre is on the main display (`size` in points,
@@ -2891,6 +2895,10 @@ mod tests {
             }
             assert!(is_asked(&asked, &Check::Hit(around)) && is_asked(&asked, &Check::Hit(asked.clone())), "{role}");
         }
+        let row = el("AXRow", "Mira Bakker BOX-484 is ready 10:32", 100.0, 100.0, 400.0, 30.0);
+        let cell = |text: &str, y: f64| Check::Hit(el("AXCell", text, 200.0, y, 200.0, 30.0));
+        assert!(is_asked(&row, &cell("BOX-484 is ready 10:32", 100.0)));
+        assert!(!is_asked(&row, &cell("BOX-485 is ready 10:32", 100.0)) && !is_asked(&row, &cell("BOX-484 is ready 10:32", 140.0)), "another row");
     }
 
     #[test]

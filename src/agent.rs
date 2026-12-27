@@ -12,7 +12,7 @@ use crate::control::{button_from, pressed, Ask, Controller, Interrupted};
 use crate::guard::{self, Input, Verdict};
 use crate::llm::{self, ChatModel, Flow, Message, Part, Request, StreamEvent, ToolCall, ToolSpec, Turn};
 use crate::{ax, docklane, mcp, place, skills};
-use crate::shared::{Annotation, Caption, FeedKind, Mark, Review, Ripple, Shared, Status};
+use crate::shared::{Annotation, Caption, FeedKind, Mark, Review, Ripple, Sent, Shared, Status};
 use crate::tools::{self, Action, AnnotateKind};
 use crate::transcript::Transcript;
 use crate::usage::Usage;
@@ -2440,7 +2440,11 @@ impl Agent {
         // The owner reads what goes out, not only the tool's name.
         let what = what.unwrap_or_else(|| format!("{desc}, with {}", guard::shown(&plain.to_string())));
         match self.review(&what, &reason, true) {
-            ReviewOutcome::Approved | ReviewOutcome::Passed => None,
+            ReviewOutcome::Approved | ReviewOutcome::Passed => {
+                // It can send the text too, and no box here says so.
+                self.shared.went(Sent::Maybe);
+                None
+            }
             ReviewOutcome::Cancelled => {
                 self.note_cancelled(&reason);
                 Some((CANCELLED.into(), After::Continue))
@@ -2644,16 +2648,9 @@ impl Agent {
         // A second task sent the same message once more, and its question did not say so (2026-12-25).
         let same = ask.to.held.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&ask.to.wrote).trim();
         let same = (!same.is_empty()).then(|| hash_of([ask.to.place(), same.to_string()].into_iter()));
-        let sending = ask.sends.is_some() || if guard::text_entry(&ask.to.role) { ask.to.sends_typed() } else { guard::sends_text(&ask.to.name) };
-        // What the other app is told: a text that went out stays so, whatever comes after it.
-        let shared = self.shared.clone();
-        let went = move |sent: Option<bool>| {
-            let mut now = shared.sent.lock();
-            if sending && *now != Some(true) {
-                *now = sent;
-            }
-        };
-        let held = ask.to.held.clone().filter(|_| sending);
+        // The text that this step sends, when it is sure to do that and nothing else, and where: the other app is told what became
+        // of it.
+        let sending = ask.to.held.clone().filter(|_| ask.sends.is_some()).map(|text| (text, ask.at, *self.shared.sent.lock()));
         let before = self.sent.iter().rev().find(|(h, _)| Some(*h) == same).map(|(_, at)| at.clone());
         // “Again” with no time stands only in the whole question.
         let sends = ask.sends.take().filter(|_| self.unseen().is_none() && (before.is_some() || !again));
@@ -2674,16 +2671,25 @@ impl Agent {
         }
         log::info!("guard: {}: waiting for an OK", ask.why);
         match self.review_here(&ask.what, &ask.why, true, ask.at) {
-            ReviewOutcome::Approved | ReviewOutcome::Passed => went(None),
+            ReviewOutcome::Approved | ReviewOutcome::Passed => {
+                // From here on it can be out, whatever happens.
+                if sending.is_some() {
+                    self.shared.went(Sent::Maybe);
+                }
+            }
             ReviewOutcome::Cancelled => {
-                went(Some(false));
+                if sending.is_some() {
+                    self.shared.went(Sent::No);
+                }
                 self.kept.refused.extend([key].into_iter().chain(text));
                 self.note_cancelled(&ask.why);
                 return Err(NotDone(CANCELLED.into()).into());
             }
             ReviewOutcome::Stopped => return Err(Interrupted.into()),
             ReviewOutcome::NoOwner(msg) => {
-                went(Some(false));
+                if sending.is_some() {
+                    self.shared.went(Sent::No);
+                }
                 self.kept.lost += u32::from(msg == MOVED);
                 return Err(NotDone(msg).into());
             }
@@ -2697,21 +2703,40 @@ impl Agent {
         self.ctl_mut()?.know.allow(ask.to);
         let done = act(self);
         self.kept.lost = if done.as_ref().is_err_and(|e| e.is::<Ask>()) { self.kept.lost + 1 } else { 0 };
-        // Held back again: it did not go. With another error no one knows.
-        if done.as_ref().is_err_and(|e| e.is::<Ask>()) {
-            went(Some(false));
+        // Held back again: this one did not go.
+        if let Some((.., before)) = sending.as_ref().filter(|_| done.as_ref().is_err_and(|e| e.is::<Ask>())) {
+            *self.shared.sent.lock() = *before;
+            self.shared.went(Sent::No);
         }
         let done = done.map_err(|e| if e.is::<Ask>() { NotDone(MOVED.into()).into() } else { e })?;
-        went(Some(true));
-        // The text stood in the box before the task, and the owner read it on the card.
-        if let Some((text, held)) = self.kept.exact.as_ref().zip(held)
-            && let is = place::stands(Some(""), &held, text)
-            && is.ok()
-        {
-            *self.shared.placed.lock() = Some(is);
+        if let Some((held, at, _)) = sending {
+            // The text stood in the box before the task, and the owner read it on the card.
+            if let Some(is) = self.kept.exact.as_ref().map(|text| place::stands(Some(""), &held, text)).filter(|p| p.ok()) {
+                *self.shared.placed.lock() = Some(is);
+            }
+            if self.left_its_box(&held, at) {
+                self.shared.went(Sent::Yes);
+            }
         }
         self.kept.gone_out.push(step);
         Ok(done)
+    }
+
+    /// Whether the text that was sent is gone from its box, for a page can ignore a press that went out well. False too when the
+    /// box cannot be read any more.
+    fn left_its_box(&self, text: &str, at: Option<(i32, i32)>) -> bool {
+        const GOES: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 1500 });
+        let until = Instant::now() + GOES;
+        loop {
+            let held = self.ctl.as_ref().and_then(|c| c.look(at).held);
+            if held.is_some_and(|now| !now.contains(text.trim())) {
+                return true;
+            }
+            if Instant::now() >= until || self.shared.stop_requested() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn note_cancelled(&mut self, reason: &str) {
@@ -3121,7 +3146,7 @@ impl Agent {
                     let e = asked?;
                     crate::textmode::which(ax::own_name(&e.label), e.center(), all).map(|w| guard::untimed(&w))
                 };
-                if beside(&self.listed).is_some_and(|was| beside(&ax::window_list().0) != Some(was)) {
+                if beside(&self.listed).is_some_and(|was| beside(&self.read_list().0) != Some(was)) {
                     return Err(NotDone(LIST_MOVED.into()).into());
                 }
                 let check = self.caption_to_tile(check);

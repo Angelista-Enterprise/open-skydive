@@ -1723,6 +1723,19 @@ fn a_button_with_the_name_of_another_one_is_known_by_its_row() {
     let click = || call("click", json!({"id": 2}));
     let (mut a, _tx) = agent(on(["order 100", "order 200"]));
     a.listed = on(["order 100", "order 200"]).others;
+    // Its own text inside each button, as a page has it: the list of the model leaves that out.
+    let inner = |rows| {
+        let s = on(rows);
+        Screen { others: s.others.iter().cloned().chain([at("AXStaticText", "Archive", 490.0, 485.0), at("AXStaticText", "Archive", 490.0, 585.0)]).collect(), ..s }
+    };
+    {
+        let (mut a, _tx) = agent(inner(["order 100", "order 200"]));
+        a.listed = a.read_list().0;
+        let id = a.listed.iter().position(|e| e.role == "AXButton").unwrap() + 1;
+        let (said, _) = a.execute_inner(&call("click", json!({"id": id})));
+        assert!(said.starts_with("ok; clicked"), "{said}");
+    }
+    show(on(["order 100", "order 200"]));
     // The first order is gone, and the rows moved up.
     show(on(["order 200", "order 300"]));
     let (said, _) = a.execute_inner(&click());
@@ -1737,7 +1750,9 @@ fn a_button_with_the_name_of_another_one_is_known_by_its_row() {
 fn the_other_app_is_told_whether_the_text_went_out() {
     use crate::place::Placed;
     let text = "BOX-484 is ready";
-    let send = |held: &str| Screen { under: el("AXButton", "Send"), presses: Some(Ok(())), focus: boxed("AXTextArea", "Message to Mira Bakker", held), ..slack() };
+    let stays = |held: &str| Screen { under: el("AXButton", "Send"), presses: Some(Ok(())), focus: boxed("AXTextArea", "Message to Mira Bakker", held), ..slack() };
+    // The box is empty after the press.
+    let send = |held: &str| Screen { then: Some(Box::new(stays(""))), ..stays(held) };
     let run = |on: Screen, steps: &[(ToolCall, Option<bool>)]| {
         let (mut a, tx) = agent(on);
         a.begin(&AgentCmd::FromApp("send it".into(), Some(place::Exact(text.into())), None));
@@ -1749,16 +1764,26 @@ fn the_other_app_is_told_whether_the_text_went_out() {
         (*a.shared.sent.lock(), *a.shared.placed.lock())
     };
     // It stood in the box already: nobody typed it, and it went out.
-    assert_eq!(run(send(text), &[(click(), Some(true))]), (Some(true), Some(Placed::Alone)));
-    assert_eq!(run(send(text), &[(key("enter"), Some(true))]), (Some(true), Some(Placed::Alone)));
-    assert_eq!(run(send("Another text"), &[(click(), Some(true))]), (Some(true), Some(Placed::No)), "not the text of the task");
-    assert_eq!(run(send(text), &[(click(), Some(false))]), (Some(false), Some(Placed::No)));
-    assert_eq!(run(send(text), &[(click(), None)]), (Some(false), Some(Placed::No)), "no answer");
+    assert_eq!(run(send(text), &[(click(), Some(true))]), (Some(Sent::Yes), Some(Placed::Alone)));
+    assert_eq!(run(send("Another text"), &[(click(), Some(true))]), (Some(Sent::Yes), Some(Placed::No)), "not the text of the task");
+    assert_eq!(run(send(text), &[(click(), Some(false))]), (Some(Sent::No), Some(Placed::No)));
+    assert_eq!(run(send(text), &[(click(), None)]), (Some(Sent::No), Some(Placed::No)), "no answer");
+    // The page ignored the press, or its app gave an error: no one knows, and a no after it does not make it one.
+    assert_eq!(run(stays(text), &[(key("enter"), Some(true))]).0, Some(Sent::Maybe));
+    for presses in [Ok(()), Err(ax::REFUSED)] {
+        let on = Screen { presses: Some(presses), ..stays(text) };
+        assert_eq!(run(on, &[(click(), Some(true)), (key("cmd+enter"), Some(false))]).0, Some(Sent::Maybe), "{presses:?}");
+    }
     // What went out stays so.
-    assert_eq!(run(send(text), &[(click(), Some(true)), (key("cmd+enter"), Some(false))]).0, Some(true));
-    // A yes to something else sends no text, and neither does a step with no question.
-    let delete = Screen { under: el("AXButton", "Delete"), ..send(text) };
-    assert_eq!(run(delete, &[(click(), Some(true)), (key("tab"), None)]).0, None);
+    let twice = Screen { then: Some(Box::new(stays("Another text"))), ..stays(text) };
+    assert_eq!(run(twice, &[(click(), Some(true)), (key("enter"), Some(false))]).0, Some(Sent::Yes));
+    // A yes to something else says nothing of the text.
+    for name in ["Delete", "Delete comment", "Send later", "Don't send", "Send feedback", "Post settings"] {
+        let on = Screen { under: el("AXButton", name), ..send(text) };
+        assert_eq!(run(on, &[(click(), Some(true)), (key("tab"), None)]), (None, Some(Placed::No)), "{name}");
+    }
+    let flagged = |step: ToolCall| ToolCall { args: { let mut v = step.args.clone(); v["sensitive"] = json!(true); v }, ..step };
+    assert_eq!(run(send(text), &[(flagged(key("backspace")), Some(true))]).0, None);
     // The press gave an error that says nothing of what it did.
     let (mut a, tx) = agent(send(text));
     a.begin(&AgentCmd::FromApp("send it".into(), None, None));
@@ -1772,10 +1797,17 @@ fn the_other_app_is_told_whether_the_text_went_out() {
     })
     .0
     .unwrap_err();
-    assert_eq!((tries, *a.shared.sent.lock()), (2, None));
-    // The next task begins with nothing of it.
-    *a.shared.sent.lock() = Some(true);
+    assert_eq!((tries, *a.shared.sent.lock()), (2, Some(Sent::Maybe)));
+    // The next task begins with nothing of it, and the owner's own one here is no other app's business.
     a.begin(&AgentCmd::FromApp("open Notes".into(), None, None));
+    assert_eq!(*a.shared.sent.lock(), None);
+    // Another program's tool can have sent it.
+    a.shared.went(Sent::No);
+    let tool = mcp::McpTool { server: "chat".into(), name: "send_message".into(), exposed: "chat__t", description: String::new(), schema: json!({"type": "object", "properties": {}}) };
+    with_owner(&mut a, &tx, Some(true), |a| a.review_tool(&tool, &json!({"text": text}), "send"));
+    assert_eq!(*a.shared.sent.lock(), Some(Sent::Maybe));
+    a.begin(&AgentCmd::Message("send it".into()));
+    a.shared.went(Sent::Yes);
     assert_eq!(*a.shared.sent.lock(), None);
 }
 
