@@ -490,6 +490,11 @@ pub fn asks_code(text: &str) -> bool {
     digits || secret_box(text) || some_code(text)
 }
 
+/// The same for a text beside a box with no name: “Verify that it is you” too. Not for a name: “Verified by: Mira”.
+pub fn speaks_of_code(text: &str) -> bool {
+    asks_code(text) || words(text).iter().any(|w| ["verif", "authenti", "bevestig", "sms"].iter().any(|b| w.starts_with(b)))
+}
+
 /// Whether `text` in that field is a code or a password that the user did not give (`said`). On a made-up safe the model
 /// tried 0000, 1234, 9999 and ten more (Kapitsa 4-bit, 2026-12-26). A card number or a date can be written another way.
 pub fn guessed(text: &str, said: &str, label: &str, secure: bool) -> bool {
@@ -1534,6 +1539,7 @@ mod tests {
         }
         assert!(secret_box("Client secret") && secret_box("Recovery codes") && !secret_box("Secretary"));
         assert!(asks_code("Vul de 6 cijfers in") && asks_code("6-cijferig nummer") && asks_code("Enter the six digits") && !asks_code("Box 6 of 12"));
+        assert!(speaks_of_code("Verify that it is you") && !asks_code("Verified by") && !speaks_of_code("Box of Mira"));
     }
 
     #[test]
