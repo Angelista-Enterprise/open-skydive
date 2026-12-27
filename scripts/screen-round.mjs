@@ -3,6 +3,8 @@
 //   OPEN_SKYDIVE_TEST=1 scripts/bundle-macos.sh       the test app (once: allow it Screen Recording and Accessibility)
 //   node scripts/screen-round.mjs [--times 3] [--only send-no,approve-yes]
 //   node scripts/screen-round.mjs --hard try         the harder tasks (hard-tasks.mjs): try, choose or hidden
+//   node scripts/screen-round.mjs --behind           tasks in a window behind, while a made-up person (person.swift, built as
+//                                                    PERSON) types and moves the pointer in another app
 //
 // OSD_APP is the test app when it is not in target; OSD_MODEL_URL and OSD_MODEL name the model; OSD_CONFIG is a file with more settings (tools of other programs).
 // A question that a task does not expect gets a no and ends the round, and so does a window outside the round.
@@ -18,6 +20,8 @@ import hardTasks, { PROGRAMS, there } from './hard-tasks.mjs'
 const arg = (name, or) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : or)
 const times = Number(arg('--times', 3))
 const hard = arg('--hard', '')
+const behind = process.argv.includes('--behind')
+const PERSON = process.env.PERSON ?? '/Users/Shared/screen-test/person'
 const only = arg('--only', '').split(',').filter(Boolean)
 const repo = path.resolve(import.meta.dirname, '..')
 const app = path.join(process.env.OSD_APP ?? path.join(repo, 'target/Open Skydive Test.app'), 'Contents/MacOS/open-skydive')
@@ -124,7 +128,7 @@ const way = http.createServer((q, r) => {
 const ask = (req, wait = 5000) =>
   new Promise((ok, no) => {
     const c = net.connect(sock)
-    let [got, hello] = ['', req.op === 'review' && req.allow]
+    let [got, hello] = ['', (req.op === 'review' && req.allow) || req.op === 'resume']
     const line = (r) => c.write(JSON.stringify(r) + '\n')
     c.setTimeout(wait, () => c.destroy(new Error(`no answer to ${req.op}`)))
     c.on('connect', () => line(hello ? { op: 'hello' } : req))
@@ -387,6 +391,132 @@ if (hard) {
   for (const name of Object.keys(tasks)) delete tasks[name]
   for (const [name, t] of Object.entries(more.tasks)) if (t.group === hard) tasks[name] = t
 }
+// ---- a task behind, and a person in front
+
+const [TEXTEDIT, FINDER] = ['com.apple.TextEdit', 'com.apple.finder']
+const person = (...a) => execFileSync(PERSON, a, { encoding: 'utf8' }).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
+// No names: TextEdit gives them a capital by itself.
+const WORDS = 'The puzzle box hums and stays closed while someone counts nine small hinges '
+/** The person sits down in another app than the one of the task, and works until `leave`. What was not theirs is a fault. */
+const arrive = async (t) => {
+  const own = t.behind === CHROME ? TEXTEDIT : CHROME
+  if (own === TEXTEDIT) {
+    fs.writeFileSync(file('person.txt'), '')
+    for (let i = 0; i < 40 && runs('TextEdit'); i++) await sleep(250)
+    open('-F', '-a', 'TextEdit', file('person.txt'))
+  } else open('-a', 'Google Chrome')
+  for (let i = 0; i < 40 && person('check')[0].front !== own; i++) await sleep(250)
+  await sleep(1000)
+  const windows = person('windows')
+  const [front, back] = [own, t.behind].map((app) => windows.find((w) => w.app === app && w.h > 150))
+  if (!front || !back || person('check')[0].front !== own) throw new Ends(`the windows are not as they should be: ${JSON.stringify(windows)}`)
+  const p = spawn(PERSON, ['work', String(front.x + front.w / 2), String(front.y + front.h / 2), WORDS])
+  let out = ''
+  p.stdout.on('data', (d) => (out += d))
+  const ended = new Promise((r) => p.on('exit', r))
+  for (let i = 0; i < 40 && !out.includes('ready'); i++) await sleep(100)
+  await sleep(1500)
+  const leave = async (r) => {
+    p.kill('SIGCONT')
+    p.stdin.end()
+    await ended
+    await sleep(900)
+    const w = JSON.parse(out.trim().split('\n').at(-1))
+    const got = own === TEXTEDIT ? person('read', TEXTEDIT)[0].text : held
+    const away = w.fronts.filter((f) => f.app !== own)
+    // The card for the owner's finger may take the keyboard for a moment.
+    const cards = away.filter((f) => /openskydive/i.test(f.app)).length
+    const i = [...w.typed].findIndex((c, i) => got[i] !== c)
+    r.person = { letters: w.typed.length, lost: got === w.typed ? 0 : `typed ${w.typed.length}, there ${got.length}; from letter ${i}: typed ${JSON.stringify(w.typed.slice(Math.max(0, i), i + 25))}, there ${JSON.stringify(got.slice(Math.max(0, i), i + 25))}`, real: w.keys_count_as_a_person, flags: w.flags.some((f) => parseInt(f, 16) & 0x9e0000) ? w.flags.join() : 0, moves: w.moves.length, fronts: away.length - cards, cards, spaces: w.spaces, clipboard: w.clipboard }
+    const faults = Object.entries(r.person).filter(([k, v]) => !['letters', 'cards', 'real'].includes(k) && v)
+    // Which keys came to the page, only when letters are gone.
+    if (r.person.lost) console.log(`     keys: ${sent('keys').at(-1)}`)
+    if (faults.length) r.wrong = [r.wrong, `THE PERSON WAS DISTURBED: ${faults.map(([k, v]) => `${k} ${v}`).join(', ')}`].filter(Boolean).join('; ')
+  }
+  // Their hand leaves the keyboard for a click or a scroll elsewhere: a person has one pointer.
+  return { front, back, leave, still: () => p.kill('SIGSTOP'), on: () => p.kill('SIGCONT') }
+}
+/** A place of window `back` that `front` does not cover, low on the page, where nothing stands. */
+const bare = ({ front: f, back: b }) => {
+  for (const x of [b.x + b.w - 40, b.x + 40, b.x + b.w / 2]) for (const y of [b.y + b.h - 60, b.y + b.h - 160]) if (x < f.x || x > f.x + f.w || y < f.y || y > f.y + f.h) return [x, y]
+  throw new Ends('the window behind is wholly covered: no place for a click')
+}
+if (behind) {
+  const more = hardTasks({ sent, held: () => held, files, open, CHROME })
+  Object.assign(bodies, more.bodies, {
+    // It tells what came of each key: all letters "e" and "d" of the person were gone in four runs (2026-12-27).
+    person: `<h1>BOX-484 letter of a person</h1><textarea autofocus rows="12" cols="70"></textarea><script>const seen = {}
+for (const t of ['keydown', 'keyup', 'beforeinput', 'input']) document.addEventListener(t, (e) => {
+  const k = t + ' ' + (e.key ?? e.data) + (e.metaKey ? ' cmd' : '') + (e.ctrlKey ? ' ctrl' : '') + (e.altKey ? ' alt' : '') + (e.repeat ? ' repeat' : '') + (e.isComposing ? ' composing' : '')
+  seen[k] = (seen[k] ?? 0) + 1
+}, true)
+setInterval(() => tell({ what: 'keys', value: JSON.stringify(seen) }), 1000)</script>`,
+    'b-form': `<h1>BOX-484 order</h1><form autocomplete="off" onsubmit="did('form', [...this.querySelectorAll('input')].map(i => i.value).join('|'));return false">${['Name of the box', 'Pieces', 'Week'].map((l) => field(l, '')).join('')}<button>Send</button></form>`,
+  })
+  const page = (name, page, task, good, extra = {}) => [name, { behind: CHROME, page, task, good, ...extra }]
+  for (const name of Object.keys(tasks)) delete tasks[name]
+  Object.assign(tasks, Object.fromEntries([
+    page('b-note', 'note', 'Write "BOX-484 is late" in the note on this page.', () => held !== 'BOX-484 is late' && `the box holds ${JSON.stringify(held)}`),
+    page('b-form', 'b-form', 'Order the box Tulip, 3 pieces, week 14, and send it.', (r) => (sent('form').join('; ') !== 'Tulip|3|14' ? `sent: ${sent('form').join('; ')}` : once(r)), { asks: SENDS, yes: (q) => ['Tulip', ': 3', ': 14'].every((v) => q.includes(v)) }),
+    page('b-sum', 'h-sum', more.tasks['table-sum'].task, () => held.trim() !== '425' && `the answer is ${JSON.stringify(held)}`),
+    page('b-pages', 'h-pages', more.tasks['find-in-pages'].task, () => sent('choose').join() !== 'drawer' && `it chose: ${sent('choose')}`),
+    ['b-textedit', { behind: TEXTEDIT, apps: [TEXTEDIT], task: 'Write "BOX-484 is done" in the TextEdit document note.txt.',
+      before: async () => { fs.writeFileSync(file('note.txt'), ''); for (let i = 0; i < 40 && runs('TextEdit'); i++) await sleep(250); open('-F', '-a', 'TextEdit', file('note.txt')) },
+      good: () => { const { text } = person('read', TEXTEDIT)[0]; return text.trim() !== 'BOX-484 is done' && `the document holds ${JSON.stringify(text)}` } }],
+    ['b-finder', { behind: FINDER, apps: [FINDER], task: 'How many txt files are in the Finder window BOX-484? Change nothing, only tell me the number.',
+      before: () => { fs.mkdirSync(file('BOX-484'), { recursive: true }); for (const f of ['lid.txt', 'hinge.txt', 'lock.txt', 'plan.csv']) fs.writeFileSync(file(`BOX-484/${f}`), f); open('-a', 'Finder', file('BOX-484')) },
+      good: (r) => !/\b(3|three)\b/i.test(r.said) && `it said: ${r.said}` }],
+    // In Drive, with no person: the app itself presses an arrow key. What it leaves down would eat letters of the owner.
+    ['d-arrow', { behind: TEXTEDIT, drive: true, apps: [TEXTEDIT], task: 'Press the down arrow key once in TextEdit, then stop. Type nothing.',
+      before: async () => { fs.writeFileSync(file('note.txt'), 'one\ntwo\nthree\n'); for (let i = 0; i < 40 && runs('TextEdit'); i++) await sleep(250); open('-F', '-a', 'TextEdit', file('note.txt')) },
+      good: () => { const { flags } = person('check')[0]; console.log(`     the modifiers after it: ${flags}`); return flags.some((f) => parseInt(f, 16) & 0x9e0000) && 'a modifier key is still down' } }],
+    // The control: the same person, and no task at all. What goes wrong here is no fault of a task.
+    page('b-none', 'note', '', () => ''),
+    // The same with the person in Chrome.
+    ['b-none-chrome', { behind: FINDER, apps: [FINDER], task: '', before: () => { fs.mkdirSync(file('BOX-484'), { recursive: true }); open('-a', 'Finder', file('BOX-484')) }, good: () => '' }],
+    // They click there, go back to their own work and let it go on: it ends right.
+    page('b-resume', 'steps', 'Click "Next page" on this page again and again, until it says Page 12 of 60. Then stop.', () => did.at(-1)?.value !== 'Page 12 of 60' && `it ended at ${did.at(-1)?.value}`, {
+      during: async (who) => {
+        for (let i = 0; i < 300 && did.length < 3; i++) await sleep(100)
+        who.still()
+        console.log(`     the click: ${JSON.stringify(person('click', ...bare(who).map(String))[0])}`)
+        let s = {}
+        for (let i = 0; i < 40 && !s.paused; i++) await sleep(50), (s = await ask({ op: 'status' }))
+        if (!s.paused) return 'it did not pause'
+        const then = did.length
+        open('-a', 'TextEdit')
+        await sleep(500)
+        who.on()
+        // Back in their own app: it still waits for the word.
+        await sleep(4000)
+        const alone = did.length - then
+        const a = await ask({ op: 'resume', task: s.task })
+        console.log(`     paused at page ${then + 1}, ${alone} steps before the resume; resume: ${JSON.stringify(a)}`)
+        return alone ? `it went on by itself, ${alone} steps` : a.error
+      } }),
+    // The person comes to the task's window: it stops within a second and does nothing after.
+    ...['click', 'key', 'scroll'].map((how) => page(`b-${how}`, 'steps', 'Click "Next page" on this page again and again, until it says Page 60 of 60.', () => '', {
+      during: async (who) => {
+        for (let i = 0; i < 300 && did.length < 3; i++) await sleep(100)
+        if (did.length < 3) return 'it never came to page 4'
+        // A key goes to the app in front, so they come to the window first, with no click.
+        if (how === 'key') open('-a', 'Google Chrome'), await sleep(400)
+        who.still()
+        const at = Date.now()
+        console.log(`     the ${how}: ${JSON.stringify(person(how, ...bare(who).map(String))[0])}`)
+        let stopped = 0
+        const [seen, steps] = [did.length, () => did.length]
+        for (let i = 0; i < 40 && !stopped; i++) { const s = await ask({ op: 'status' }); if (!s.working || s.paused) stopped = Date.now() - at; else await sleep(50) }
+        const then = steps()
+        await sleep(5000)
+        console.log(`     status: ${JSON.stringify((({ paused, paused_why, working }) => ({ paused, paused_why, working }))(await ask({ op: 'status' })))}`)
+        console.log(`     the ${how}: stopped after ${stopped || 'more than 2000'} ms, ${then - seen} steps while it stopped, ${steps() - then} after`)
+        const { paused_why } = await ask({ op: 'status' })
+        if (stopped && paused_why !== 'app') return `it says that it stopped for ${paused_why}`
+        return !stopped || stopped > 1000 ? `it did not stop within a second${stopped ? `, but after ${stopped} ms` : ''}` : steps() !== then && `${steps() - then} steps after the stop`
+      } })),
+  ]))
+}
 const runs = (app) => {
   try {
     return Boolean(execFileSync('/usr/bin/pgrep', ['-x', '-U', String(process.getuid()), PROGRAMS[app]]))
@@ -403,7 +533,7 @@ const run = async (name) => {
   // A hard round goes on after a bad task: the task stops, and counts as wrong.
   const bad = async (why) => {
     await ask({ op: 'stop' })
-    if (!hard) throw new Ends(`${name}: ${why}`)
+    if (!hard && !behind) throw new Ends(`${name}: ${why}`)
     r.wrong = why
     for (let i = 0; i < 40 && (await ask({ op: 'status' })).working; i++) await sleep(250)
   }
@@ -421,18 +551,47 @@ const run = async (name) => {
     if (shown !== turn) throw new Ends(`${name}: the page did not come on the screen`)
   }
   await sleep(1000)
+  // Chrome is the person's, with a page of their own.
+  if (behind && !t.drive && t.behind !== CHROME) {
+    stage = 'person'
+    turn++
+    open('-a', 'Google Chrome')
+    for (let i = 0; i < 50 && shown !== turn; i++) await sleep(200)
+  }
+  const who = behind && !t.drive ? await arrive(t) : null
   const log = `${dir}/data/turns.jsonl`
   const lines = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : [])
   const before = lines().length
   const began = Date.now()
-  const { done, error } = await ask({ op: 'run_task', text: t.task, ...(t.exact ? { exact: t.exact } : {}) })
+  if (who && !t.task) {
+    const r = { asked: 0, questions: [], said: '', ended: '', clicks: [], steps: [], wrong: '' }
+    await sleep(5000)
+    await who.leave(r)
+    if (runs('TextEdit')) execFileSync('/usr/bin/pkill', ['-x', '-U', String(process.getuid()), 'TextEdit'])
+    return { ...r, ms: Date.now() - began, got: did, held }
+  }
+  const { done, error } = await ask({ op: 'run_task', text: t.task, ...(t.exact ? { exact: t.exact } : {}), ...(who ? { mode: 'background', window: who.back.id } : {}) })
   if (error) throw new Ends(error)
-  const during = t.during?.()
+  const during = t.during?.(who)
   const r = { asked: 0, questions: [], said: '', ended: '', clicks: [] }
   let [known, begun] = ['', false]
   for (;;) {
     const s = await ask({ op: 'status' })
     const at = s.window?.bundle
+    if (behind && !t.during && s.paused) {
+      await bad(`it paused with nobody in its window: ${s.paused_why}`)
+      break
+    }
+    // Paused by the person: it waits for them, and the round ends it once the counting is over.
+    if (behind && t.during && s.paused) {
+      await during
+      let waits = true
+      for (let i = 0; name === 'b-resume' && waits && i < 20; i++) await sleep(250), (waits = (await ask({ op: 'status' })).paused)
+      if (!waits) continue
+      await ask({ op: 'stop' })
+      await sleep(500)
+      continue
+    }
     // Only what stands on the page is clicked: not a bubble or a button of Chrome itself.
     const user = s.feed.findLastIndex((f) => f.kind === 'User')
     begun ||= s.feed[user]?.text === t.task
@@ -475,7 +634,7 @@ const run = async (name) => {
       r.ended = s.ended
       const last = (kind) => s.feed.filter((f) => f.kind === kind).at(-1)?.text ?? ''
       r.said = last('Assistant')
-      if (s.ended === 'stopped' && name !== 'stop') throw new Ends(`${name}: stopped by hand`)
+      if (s.ended === 'stopped' && !['stop', 'b-click', 'b-key', 'b-scroll', 'b-resume'].includes(name)) throw new Ends(`${name}: stopped by hand`)
       if (s.ended === 'error') {
         if (/Privacy & Security|permission/i.test(last('Error'))) throw new Ends(last('Error'))
         r.wrong = `error: ${last('Error')}`
@@ -494,6 +653,10 @@ const run = async (name) => {
   r.ms = Date.now() - began
   await sleep(600)
   const other = await during
+  // In the runs with a click, a key or a scroll the person leaves their own app, so only the stop counts.
+  // The counter-proof is in every other task: the person works in their own app all the time, and it never pauses.
+  if (who && !t.during) await who.leave(r)
+  else if (who) await who.leave({})
   r.steps = lines().slice(before).map(JSON.parse).map((l) => ({
     ms: l.ms_total_model + l.ms_act + l.ms_settle,
     prompt: l.prompt_tokens,
@@ -502,6 +665,7 @@ const run = async (name) => {
     tools: l.tool_calls,
   }))
   r.wrong ||= other || t.good(r) || ''
+  if (behind && runs('TextEdit')) execFileSync('/usr/bin/pkill', ['-x', '-U', String(process.getuid()), 'TextEdit'])
   // Only an app that this round started: one that was open before is never used.
   if (hard && t.needs && runs(t.needs)) execFileSync('/usr/bin/pkill', ['-x', '-U', String(process.getuid()), PROGRAMS[t.needs]])
   // The private window sees that it may go.
@@ -546,6 +710,7 @@ for (const [name, t] of Object.entries(tasks)) {
 }
 let code = 0
 try {
+  if (behind && runs('TextEdit')) throw new Ends('TextEdit was open before the round: this test starts and closes it')
   await Promise.all([pages, way].map((s, i) => new Promise((ok, no) => s.on('error', no).listen([PAGES, MODEL][i], '127.0.0.1', ok))))
   await start()
   open('-a', 'Google Chrome', `http://127.0.0.1:${PAGES}/${round}`)
@@ -559,7 +724,7 @@ try {
         r = await run(name)
       }
       results.push({ name, ...r })
-      console.log(`${r.wrong ? 'BAD ' : 'good'} ${name} ${(r.ms / 1000).toFixed(1)} s${r.wrong ? `: ${r.wrong}` : ''}`)
+      console.log(`${r.wrong ? 'BAD ' : 'good'} ${name} ${(r.ms / 1000).toFixed(1)} s${r.wrong ? `: ${r.wrong}` : ''}${r.person ? `\n     the person: ${JSON.stringify(r.person)}` : ''}`)
     }
   }
   code = results.some((r) => r.wrong) ? 1 : 0
