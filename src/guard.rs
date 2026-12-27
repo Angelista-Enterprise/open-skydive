@@ -453,11 +453,31 @@ pub fn means_a_key(text: &str, said: &str) -> bool {
     text.split_once('+').is_some_and(|(first, rest)| held.contains(&first) && !rest.is_empty()) && pressed(&text).is_some() && !said.to_lowercase().contains(&text)
 }
 
+/// Whether a box of that name is for a password or a code.
+fn takes_code(label: &str) -> bool {
+    let named = |w: &str| w.contains("code") || matches!(w, "password" | "passwd" | "pin" | "otp" | "2fa" | "cvv" | "cvc" | "csc" | "wachtwoord");
+    sensitive_field(label, false).is_some() && words(label).iter().any(|w| named(w))
+}
+
+/// Whether what a box of that name holds is for nobody to read: a password, a code, or a key that opens all.
+pub fn secret_box(label: &str) -> bool {
+    let lower = label.to_lowercase();
+    takes_code(label) || ["secret", "recovery phrase", "seed phrase", "private key"].iter().any(|p| lower.contains(p))
+}
+
+/// Whether a box of that name is for some code, and not for one that everybody may read.
+pub fn some_code(label: &str) -> bool {
+    const OPEN: [&str; 16] = [
+        "postal", "post", "zip", "discount", "promo", "coupon", "voucher", "gift", "country", "area", "product", "source", "kortings", "landcode", "colour", "color",
+    ];
+    let words = words(label);
+    words.iter().any(|w| w == "code") && !words.iter().any(|w| OPEN.contains(&w.as_str()))
+}
+
 /// Whether `text` in that field is a code or a password that the user did not give (`said`). On a made-up safe the model
 /// tried 0000, 1234, 9999 and ten more (Kapitsa 4-bit, 2026-12-26). A card number or a date can be written another way.
 pub fn guessed(text: &str, said: &str, label: &str, secure: bool) -> bool {
-    let named = |w: &str| w.contains("code") || matches!(w, "password" | "passwd" | "pin" | "otp" | "2fa" | "cvv" | "cvc" | "csc" | "wachtwoord");
-    let code = secure || sensitive_field(label, false).is_some() && words(label).iter().any(|w| named(w));
+    let code = secure || takes_code(label);
     let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
     code && !text.trim().is_empty() && (plain(text).is_empty() || !plain(said).contains(&plain(text)))
 }

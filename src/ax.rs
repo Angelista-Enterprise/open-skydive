@@ -178,6 +178,9 @@ pub fn field_name<'a>(e: &'a Element, held: Option<&str>) -> &'a str {
         return own_name(&e.label);
     }
     let label = e.label.strip_suffix(DISABLED).unwrap_or(&e.label);
+    if let Some(name) = label.strip_suffix(FILLED).and_then(|n| n.strip_suffix(": ")) {
+        return name;
+    }
     let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace() && !matches!(c, '\u{23ce}' | '\u{2026}')).collect::<String>();
     // Empty: nothing of its label is a text in it. “Step 2: Security code: 3 digits” is no “Step 2”.
     if held.is_some_and(|h| squash(h).is_empty()) {
@@ -193,6 +196,27 @@ pub fn field_name<'a>(e: &'a Element, held: Option<&str>) -> &'a str {
     let l = squash(&e.label);
     let by_what_it_holds = !l.is_empty() && (l == held || (e.label.starts_with('\u{2026}') && held.ends_with(&l)));
     if e.label == "empty" || by_what_it_holds { "" } else { name }
+}
+
+/// What the list says in place of the text in a box for a password or a code.
+pub const FILLED: &str = "filled in";
+
+/// The name that the list gives a box for a password or a code, which always says that it is one. None for any other box.
+/// `secure`: macOS hides its text. A box with no name is `name`d by what it holds (`mac::name`).
+pub fn secret_name(name: &str, held: &str, secure: bool) -> Option<String> {
+    let by_what_it_holds = name == "empty" || !held.is_empty() && (name == held || name.strip_prefix('\u{2026}').is_some_and(|end| held.ends_with(end)));
+    // “Code” can be a line of a program or the code of an SMS.
+    let short = (1..=10).contains(&held.chars().count()) && !held.contains(' ');
+    match (by_what_it_holds || name.is_empty(), crate::guard::secret_box(name) || short && crate::guard::some_code(name)) {
+        (true, _) => secure.then(|| "Password".into()),
+        (false, true) => Some(name.into()),
+        (false, false) => secure.then(|| format!("{name} (password)")),
+    }
+}
+
+/// Whether the window asks for a password or a code. A long text can speak of one: that is no box for it.
+pub fn asks_secret(listed: &[Element]) -> bool {
+    listed.iter().any(|e| takes_text(&e.role) && e.role != "AXTextArea" && (crate::guard::secret_box(&e.label) || crate::guard::some_code(field_name(e, None))))
 }
 
 /// Whether a listed label says its control is disabled.
@@ -1307,15 +1331,18 @@ mod mac {
             return name;
         }
         let num = |n: &str| attr(e, n).and_then(|v| int_of(v.0));
+        if let Some(name) = secret(e, role, &name) {
+            return super::stated(&name, (!held(e).is_empty()).then_some(super::FILLED), num("AXEnabled") != Some(0));
+        }
         let state = if role == "AXPopUpButton" {
             attr_string(e, "AXValue")
         } else if super::takes_text(role) {
             // A named box shows what it holds, its end when long: a model saw “Full name” and not the name already
             // in it (probe, 2026-12-21). A box listed by what it holds says it once (`stated` drops a state equal to
-            // its name). A secure field holds nothing readable.
+            // its name).
             let held = held(e);
             let n = held.chars().count();
-            (role != "AXSecureTextField" && n > 0 && !held.ends_with(name.trim_start_matches('\u{2026}'))).then(|| match n {
+            (n > 0 && !held.ends_with(name.trim_start_matches('\u{2026}'))).then(|| match n {
                 ..=super::STATE_MAX => held.clone(),
                 _ => format!("…{}", held.chars().skip(n + 1 - super::STATE_MAX).collect::<String>()),
             })
@@ -1323,6 +1350,17 @@ mod mac {
             super::state_words(role, num)
         };
         super::stated(&name, state.as_deref(), num("AXEnabled") != Some(0))
+    }
+
+    /// `super::secret_name` of a text box.
+    fn secret(e: CFTypeRef, role: &str, name: &str) -> Option<String> {
+        let secure = || attr_string(e, "AXSubrole").as_deref() == Some("AXSecureTextField");
+        super::takes_text(role).then(|| super::secret_name(name, &held(e), secure())).flatten()
+    }
+
+    /// What is in `e`. Of a box for a password or a code nothing: a page can have its text there once more.
+    fn inside(e: CFTypeRef, role: &str) -> Vec<Owned> {
+        if super::takes_text(role) && secret(e, role, &name(e, role)).is_some() { Vec::new() } else { children(e) }
     }
 
     /// What a text box holds on one line. Line breaks stay visible as ⏎ (joined into one line, the model "fixed" a
@@ -1714,13 +1752,13 @@ mod mac {
         pid_there(x, y)
     }
 
-    /// A control, its text, and whether it is a password field.
+    /// A control, its text, and whether it is a box for a password or a code.
     fn read(f: CFTypeRef) -> (Element, Option<String>, bool) {
         let e = element(f).unwrap_or_else(|| {
             let role = role_of(f);
             Element { label: label(f, &role), role, frame: (0.0, 0.0, 0.0, 0.0) }
         });
-        let secure = attr_string(f, "AXSubrole").as_deref() == Some("AXSecureTextField");
+        let secure = secret(f, &e.role, &name(f, &e.role)).is_some();
         // The raw value, whitespace kept for the caller to normalise.
         let when = date_field(f).map(|(at, date)| said_when(at, date));
         let value = when.or_else(|| attr(f, "AXValue").and_then(|v| if super::takes_text(&e.role) { text_of(v.0) } else { string_of(v.0) }));
@@ -2265,6 +2303,7 @@ mod mac {
                     m.push(retained(e.0));
                 }
             }
+            let kids = inside(e.0, &role);
             if (actionable(&role) || role == "AXStaticText")
                 && let Some(frame) = place.or_else(|| frame(e.0))
             {
@@ -2277,7 +2316,7 @@ mod mac {
                 }
             }
             // Reversed onto the stack, so they come off in reading order (a table listed bottom row first).
-            stack.extend(children(e.0).into_iter().rev().map(|k| (k, in_page)));
+            stack.extend(kids.into_iter().rev().map(|k| (k, in_page)));
         }
         out
     }
@@ -2620,6 +2659,7 @@ mod mac {
                 }
             }
             let role = role_of(e.0);
+            stack.extend(inside(e.0, &role));
             if (actionable(&role) || role == "AXStaticText" || role == "AXImage")
                 && let Some(frame) = fr
             {
@@ -2630,7 +2670,6 @@ mod mac {
                     out.push(Element { role, label: l, frame });
                 }
             }
-            stack.extend(children(e.0));
         }
         out
     }
@@ -2845,6 +2884,31 @@ mod tests {
         assert_eq!(s("AXLink", &[("AXExpanded", 0), ("AXHasPopup", 1)]).as_deref(), Some("collapsed"));
         // A plain button, and an attribute its role does not use (a button's AXValue), say nothing.
         assert_eq!(s("AXButton", &[("AXValue", 1)]), None);
+    }
+
+    #[test]
+    fn a_box_for_a_password_or_a_code_is_named_and_never_read_out() {
+        let dots = "\u{2022}\u{2022}\u{2022}\u{2022}";
+        for (name, held, secure, listed) in [
+            ("Password", dots, true, "Password"),
+            ("Password", "BoxLid7", false, "Password"),
+            ("Verification code", "482913", false, "Verification code"),
+            ("Step 2: Security code", "48", false, "Step 2: Security code"),
+            ("Code", "482913", false, "Code"),
+            ("Your key", dots, true, "Your key (password)"),
+            (dots, dots, true, "Password"),
+            ("empty", "", true, "Password"),
+        ] {
+            let got = secret_name(name, held, secure);
+            assert_eq!(got.as_deref(), Some(listed));
+            // It is asked about as a box for one, also when a step stands before its name.
+            let e = Element { role: "AXTextField".into(), label: stated(listed, Some(FILLED), true), frame: Default::default() };
+            assert!(asks_secret(std::slice::from_ref(&e)) && field_name(&e, None) == listed && field_name(&e, Some(held)) == listed, "{listed}");
+        }
+        let long = format!("\u{2026}{}", "the password is with Mira");
+        for (name, held) in [("Name", "Mira"), ("empty", ""), ("the pin is 4829", "the pin is 4829"), (&*long, "Ask first: the password is with Mira"), ("Postal code", "1011AB"), ("Discount code", "BOX10"), ("Code", "let lid = 4;")] {
+            assert_eq!(secret_name(name, held, false), None, "{name}");
+        }
     }
 
     #[test]

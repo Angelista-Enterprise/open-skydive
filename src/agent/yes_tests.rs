@@ -1704,6 +1704,7 @@ fn a_task_in_a_private_app_leaves_no_text_on_disk() {
     let is = |on: Screen, step: Option<ToolCall>| {
         let (mut a, tx) = agent(on);
         a.note_private();
+        a.read_list();
         if let Some(step) = step {
             assert!(!a.shared.private.load(Ordering::SeqCst));
             // The owner says no, so it opens nothing.
@@ -1720,6 +1721,14 @@ fn a_task_in_a_private_app_leaves_no_text_on_disk() {
         assert!(is(Screen { page: Some(url), ..shop() }, None), "{url}");
     }
     assert!(is(Screen { page: None, unread: true, ..shop() }, None) && !is(shop(), None));
+    // A sign-in page of any site, also with the keyboard somewhere else. A long text that speaks of a code is none.
+    let with = |role: &str, label: &str| Screen { others: vec![ax::Element { role: role.into(), label: label.into(), frame: (10.0, 10.0, 200.0, 20.0) }], ..shop() };
+    for label in ["Password", "Wachtwoord: filled in", "Verification code", "Your key (password)"] {
+        assert!(is(with("AXTextField", label), None), "{label}");
+    }
+    for (role, label) in [("AXTextArea", "The password is with Mira"), ("AXLink", "Forgot your password?"), ("AXTextField", "Postal code")] {
+        assert!(!is(with(role, label), None), "{label}");
+    }
     assert!(is(shop(), Some(call("open_url", json!({"url": "https://mail.lidbox.test/?q=box"})))));
     for (task, there) in [("write to Mira in Slack", true), ("look in my mail", true), ("make a note in TextEdit", false)] {
         assert_eq!(guard::unwritten(task, &[]), there, "{task}");

@@ -174,6 +174,9 @@ impl Agent {
         }
         let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
         let (mut listed, unreadable) = ax::window_list();
+        if ax::asks_secret(&listed) {
+            self.shared.private.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         listed.retain(|e| ax::on_display(e, (w as f64, h as f64)));
         (crate::textmode::lean(listed), unreadable)
     }
