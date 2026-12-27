@@ -247,7 +247,8 @@ pub struct Front {
     /// When the app of the task came to the front, while it is not known who did it: how long after its last step, and whether it
     /// can be a link that the owner clicked.
     came: Option<(Instant, Duration, bool)>,
-    /// Command or Control was down last: with these the owner changes apps.
+    /// The keys with which the owner changes apps or desktops: whether they are down, and when they were last.
+    switching: bool,
     held: Option<Instant>,
     /// The search of macOS was on the screen last: from there the owner opens an app too.
     searched: Option<Instant>,
@@ -263,7 +264,10 @@ pub struct Front {
 impl Front {
     /// True: the task's app came up by itself, and it is not there any more.
     pub fn step(&mut self, shared: &Shared) -> bool {
-        let held = io::held();
+        // Command+Tab until Command is up again, and Control with an arrow. Not Command+S: that is work in their own app (mini,
+        // 2026-12-27).
+        self.switching = io::held() && (self.switching || io::switch_held());
+        let held = self.switching;
         let ago = |t: Option<Instant>| t.map_or(Duration::MAX, |t| t.elapsed());
         let stepped = ago(*shared.stepped.lock());
         match ax::background() {
@@ -465,20 +469,32 @@ mod io {
         }
     }
 
+    /// kCGEventFlagMaskControl and kCGEventFlagMaskCommand
+    const CONTROL: u64 = 0x4_0000;
+    const COMMAND: u64 = 0x10_0000;
+
     /// Whether Command or Control is down.
     pub fn held() -> bool {
-        /// kCGEventFlagMaskControl and kCGEventFlagMaskCommand
-        const KEYS: u64 = 0x4_0000 | 0x10_0000;
         // SAFETY: a plain CoreGraphics query with no pointers.
-        unsafe { CGEventSourceFlagsState(HID_SYSTEM) & KEYS != 0 }
+        unsafe { CGEventSourceFlagsState(HID_SYSTEM) & (CONTROL | COMMAND) != 0 }
     }
 
-    /// Whether Return or Enter is down.
-    pub fn return_held() -> bool {
-        /// kVK_Return and kVK_ANSI_KeypadEnter
-        const KEYS: [u16; 2] = [36, 76];
+    fn down(keys: &[u16]) -> bool {
         // SAFETY: a plain CoreGraphics query with no pointers.
-        KEYS.iter().any(|k| unsafe { CGEventSourceKeyState(HID_SYSTEM, *k) })
+        keys.iter().any(|k| unsafe { CGEventSourceKeyState(HID_SYSTEM, *k) })
+    }
+
+    /// Whether Return or Enter is down: kVK_Return and kVK_ANSI_KeypadEnter.
+    pub fn return_held() -> bool {
+        down(&[36, 76])
+    }
+
+    /// Whether Command+Tab is down, or Control with an arrow: kVK_Tab, and kVK_LeftArrow to kVK_UpArrow. Command with an arrow goes
+    /// to the end of a line.
+    pub fn switch_held() -> bool {
+        // SAFETY: a plain CoreGraphics query with no pointers.
+        let flags = unsafe { CGEventSourceFlagsState(HID_SYSTEM) };
+        flags & COMMAND != 0 && down(&[48]) || flags & CONTROL != 0 && down(&[123, 124, 125, 126])
     }
 
     /// The pointer, in screen points.
@@ -510,6 +526,10 @@ mod io {
     }
 
     pub fn return_held() -> bool {
+        false
+    }
+
+    pub fn switch_held() -> bool {
         false
     }
 
