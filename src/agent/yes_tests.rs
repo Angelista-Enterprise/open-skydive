@@ -1735,18 +1735,25 @@ fn a_button_with_the_name_of_another_one_is_known_by_its_row() {
         let (said, _) = a.execute_inner(&call("click", json!({"id": id})));
         assert!(said.starts_with("ok; clicked"), "{said}");
     }
-    // The order is a link, and the price beside it is the same.
-    let linked = |rows: [&str; 2]| {
-        let s = on(rows);
-        let link = |e: &ax::Element| if e.role == "AXStaticText" { ax::Element { role: "AXLink".into(), ..e.clone() } } else { e.clone() };
-        Screen { others: s.others.iter().map(link).chain([at("AXStaticText", "12 euro", 300.0, 480.0), at("AXStaticText", "12 euro", 300.0, 580.0)]).collect(), ..s }
+    // Links in each row do not push its amount out of what tells the rows apart.
+    let links = |amounts: [&str; 2]| {
+        let row = |(i, amount): (usize, &&str)| {
+            let y = 480.0 + 100.0 * i as f64;
+            let row = [at("AXLink", "View", 100.0, y), at("AXLink", "Edit", 200.0, y), at("AXLink", "Details", 300.0, y)];
+            row.into_iter().chain([at("AXButton", "Approve", 480.0, y), at("AXStaticText", amount, 400.0, y)]).collect::<Vec<_>>()
+        };
+        Screen { under: Some(at("AXButton", "Approve", 480.0, 480.0)), others: amounts.iter().enumerate().flat_map(row).collect(), ..page(SHOP, "", "") }
     };
     {
-        let (mut a, _tx) = agent(linked(["order 100", "order 200"]));
+        let (mut a, tx) = agent(links(["767 euro", "207 euro"]));
         a.listed = a.read_list().0;
-        let id = a.listed.iter().position(|e| e.label == "Archive").unwrap() + 1;
-        show(linked(["order 200", "order 300"]));
-        assert_eq!(a.execute_inner(&call("click", json!({"id": id}))).0, LIST_MOVED);
+        let id = a.listed.iter().position(|e| e.label == "Approve").unwrap() + 1;
+        let step = call("click", json!({"id": id}));
+        let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&step));
+        assert!(asked.len() == 1 && asked[0].description.contains("767 euro"), "{asked:?}");
+        show(links(["207 euro", "95 euro"]));
+        let ((said, _), asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&step));
+        assert!(said == LIST_MOVED && asked.is_empty() && hands(&a).is_empty(), "{said} {asked:?}");
     }
     show(on(["order 100", "order 200"]));
     // The first order is gone, and the rows moved up.

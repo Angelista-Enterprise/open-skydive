@@ -524,8 +524,8 @@ pub fn by_id(
 
 /// What tells a control from others of its name: the texts on its line, else the nearest one above it.
 fn beside(e: &Element, elements: &[Element]) -> Option<String> {
-    // A link has its text for a name (“order 100”), and the list leaves the text itself out.
-    let texts = || elements.iter().filter(|t| (t.role == "AXStaticText" || t.role == "AXLink" && t.label != e.label) && !t.label.is_empty());
+    // Not links: three of them in a row (“View”, “Edit”, “Details”) push the amount out of the owner's question.
+    let texts = || elements.iter().filter(|t| t.role == "AXStaticText" && !t.label.is_empty());
     let (x, y) = e.center();
     let short = |t: &Element| t.label.chars().take(LABEL_MAX).collect::<String>();
     let line: Vec<String> = texts().filter(|t| (t.center().1 - y).abs() <= e.frame.3 / 2.0).take(3).map(short).collect();
