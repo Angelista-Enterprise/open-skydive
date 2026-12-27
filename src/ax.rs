@@ -227,6 +227,30 @@ pub fn secret_name(name: &str, held: &str, secure: bool, asked: impl FnOnce() ->
     (part && code && asked() == Some(true)).then(|| name.into())
 }
 
+/// `label` with none of `secrets` in it: Chrome names a row of a table by all that stands in it, the text of a code box too.
+pub fn without(label: &str, secrets: &[String]) -> String {
+    let mut label = label.to_string();
+    for s in secrets.iter().filter(|s| s.chars().count() >= 4) {
+        label = label.replace(s.as_str(), "\u{2026}");
+    }
+    // One box for each digit: “7 3 9 1”, “7391”. Which box gave which one is not known here.
+    let one = |w: &str| secrets.iter().any(|s| s.chars().count() == 1 && s == w);
+    if secrets.iter().filter(|s| s.chars().count() == 1).count() < 4 {
+        return label;
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut run = 0;
+    for w in label.split(' ') {
+        run = if one(w) { run + 1 } else { 0 };
+        out.push(if (4..=10).contains(&w.chars().count()) && w.chars().all(|c| one(&c.to_string())) { "\u{2026}".into() } else { w.into() });
+        if run >= 4 {
+            out.truncate(out.len() - if run == 4 { 4 } else { 2 });
+            out.push("\u{2026}".into());
+        }
+    }
+    out.join(" ")
+}
+
 /// Whether a text in the list stands for a password or a code that is there.
 pub fn holds_secret(listed: &[Element]) -> bool {
     listed.iter().any(|e| takes_text(&e.role) && e.label.strip_suffix(DISABLED).unwrap_or(&e.label).ends_with(&format!(": {FILLED}")))
@@ -1322,6 +1346,28 @@ mod mac {
     /// What a control is called, with its state (`super::stated`): the list shows whether a checkbox is on, which
     /// option is chosen, and that a control is disabled.
     fn label(e: CFTypeRef, role: &str) -> String {
+        super::without(&whole_label(e, role), &told(None))
+    }
+
+    /// What boxes for a password or a code held in the last 10 seconds, oldest first, and `new` with it. Only in memory.
+    fn told(new: Option<&str>) -> Vec<String> {
+        static HELD: std::sync::Mutex<Vec<(Instant, String)>> = std::sync::Mutex::new(Vec::new());
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|(at, _)| at.elapsed() < Duration::from_secs(10));
+        if let Some(new) = new {
+            // A digit can stand there two times; a longer one is kept once.
+            if new.chars().count() > 1 {
+                held.retain(|(_, h)| h != new);
+            }
+            if held.len() >= 200 {
+                held.remove(0);
+            }
+            held.push((Instant::now(), new.into()));
+        }
+        held.iter().map(|(_, h)| h.clone()).collect()
+    }
+
+    fn whole_label(e: CFTypeRef, role: &str) -> String {
         let name = name(e, role);
         if name.is_empty() || !actionable(role) {
             return name;
@@ -1350,11 +1396,42 @@ mod mac {
 
     /// `super::secret_name` of a text box.
     fn secret(e: CFTypeRef, role: &str, name: &str) -> Option<String> {
-        super::takes_text(role).then(|| super::secret_name(name, &held(e), secure(e), || asked(e))).flatten()
+        if !super::takes_text(role) {
+            return None;
+        }
+        let held = held(e);
+        // Named by what it holds, or by nothing.
+        let own = if name == "empty" || name == held { "" } else { name };
+        let was = was_secure(e, own, secure(e)) && !(own.is_empty() && (held.is_empty() || held.contains(' ')));
+        let as_listed = super::secret_name(name, &held, was, || asked(e))?;
+        // Dots tell nothing, and a word in a box with no name can be any word.
+        if !secure(e) && !held.is_empty() && (was || !own.is_empty() || held.chars().any(|c| c.is_ascii_digit())) {
+            told(Some(&held));
+        }
+        Some(as_listed)
     }
 
     fn secure(e: CFTypeRef) -> bool {
         attr_string(e, "AXSubrole").as_deref() == Some("AXSecureTextField")
+    }
+
+    /// Whether that box of its window is a password field `now`, or was one: “Show password” makes it an ordinary box.
+    fn was_secure(e: CFTypeRef, name: &str, now: bool) -> bool {
+        static WAS: std::sync::Mutex<Vec<(u32, String)>> = std::sync::Mutex::new(Vec::new());
+        let mut was = WAS.lock().unwrap_or_else(|e| e.into_inner());
+        if !now && was.is_empty() {
+            return false;
+        }
+        let win = attr(e, "AXWindow").or_else(|| attr(e, "AXTopLevelUIElement")).and_then(|w| window_id(w.0));
+        let Some(win) = win else { return now };
+        let there = was.iter().any(|(w, n)| *w == win && n == name);
+        if now && !there {
+            if was.len() >= 100 {
+                was.remove(0);
+            }
+            was.push((win, name.into()));
+        }
+        now || there
     }
 
     /// Whether the window of `e` speaks of a password or a code. None: too big to look through. Kept for a moment: one walk
@@ -1380,7 +1457,7 @@ mod mac {
             let role = attr_string(e.0, "AXRole").unwrap_or_default();
             // Only a text, and never what a box holds: “Code” is a tab of a page too, and “Pin” a button.
             let text = if role == "AXStaticText" { attr_string(e.0, "AXValue") } else { None };
-            if text.is_some_and(|t| crate::guard::asks_code(&t)) {
+            if text.is_some_and(|t| crate::guard::speaks_of_code(&t)) {
                 said = Some(true);
                 break;
             }
@@ -2358,6 +2435,11 @@ mod mac {
             // Reversed onto the stack, so they come off in reading order (a table listed bottom row first).
             stack.extend(kids.into_iter().rev().map(|k| (k, in_page)));
         }
+        // A row comes before the box in it.
+        let secrets = told(None);
+        for e in &mut out {
+            e.label = super::without(&e.label, &secrets);
+        }
         out
     }
 
@@ -2894,6 +2976,18 @@ mod tests {
             assert_eq!(secret_name("Quantity", "3", false, || said).or(secret_name("Width", "2400", false, || said)), None);
         }
         assert!(secret_name("482913", "482913", false, || None).is_some());
+    }
+
+    #[test]
+    fn a_code_is_taken_out_of_the_name_of_the_row_around_it() {
+        let held = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(without("One 460 728", &held(&["460 728", "460 731"])), "One \u{2026}");
+        let digits = held(&["7", "3", "9", "1"]);
+        for (label, left) in [("Code 7 3 9 1", "Code \u{2026}"), ("Code 7 3 9 1 7 9 sent", "Code \u{2026} sent"), ("7391", "\u{2026}"), ("7 3 9", "7 3 9")] {
+            assert_eq!(without(label, &digits), left);
+        }
+        assert_eq!(without("Box 7 of 9", &digits), "Box 7 of 9");
+        assert_eq!(without("Week 14", &held(&["14"])), "Week 14", "too short to know");
     }
 
     #[test]
