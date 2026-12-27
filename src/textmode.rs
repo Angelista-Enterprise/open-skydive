@@ -96,7 +96,7 @@ pub fn list(window: Option<&str>, elements: &[Element]) -> String {
     for (i, e) in elements.iter().take(MAX_LISTED).enumerate() {
         let own = crate::ax::actionable(&e.role) && !crate::ax::takes_text(&e.role);
         let at = Some(crate::ax::state_of(&e.label).0).filter(|n| own && !n.is_empty()).and_then(|n| which(n, e.center(), elements));
-        let at = at.filter(|t| t != NO_ROW).map(|t| format!(" at \u{201c}{t}\u{201d}")).unwrap_or_default();
+        let at = at.map(|t| format!(" at \u{201c}{t}\u{201d}")).unwrap_or_default();
         let mut e = e.clone();
         let boxed = crate::ax::takes_text(&e.role);
         // A control's state (`ax::stated`) is never cut: only its name is.
@@ -522,38 +522,54 @@ pub fn by_id(
     Some(Ok(ToolCall { args: Value::Object(args), ..call.clone() }))
 }
 
-/// In place of its row, for one of more controls with the same name of which nothing says which one it is.
-pub const NO_ROW: &str = "its row cannot be read";
-
-/// What tells a control from others of its name: the texts on its line, else the nearest one above it. The heading of a whole
-/// list stands above each of them: then [`NO_ROW`].
-fn beside(e: &Element, elements: &[Element]) -> Option<String> {
-    // Not links: three of them in a row (“View”, “Edit”, “Details”) push the amount out of the owner's question.
-    let texts = || elements.iter().filter(|t| t.role == "AXStaticText" && !t.label.is_empty());
-    let short = |t: &Element| t.label.chars().take(LABEL_MAX).collect::<String>();
-    // In a large table Chrome gives cells and no texts: the question named the heading of the list and not the row (mini,
-    // 2026-12-27). The cell of the button itself has its name.
+/// The controls of the name of `e`, not at its place.
+fn others<'a>(e: &'a Element, elements: &'a [Element]) -> impl Iterator<Item = &'a Element> {
     let own = crate::ax::state_of(&e.label).0;
-    let cell = |t: &&Element| matches!(t.role.as_str(), "AXRow" | "AXCell") && !t.label.is_empty() && crate::ax::state_of(&t.label).0 != own;
-    let line = |e: &Element| {
-        let on_line = |t: &&Element| (t.center().1 - e.center().1).abs() <= e.frame.3 / 2.0;
-        let line: Vec<String> = texts().filter(on_line).take(3).map(short).collect();
-        if line.is_empty() { elements.iter().filter(cell).filter(on_line).take(3).map(short).collect() } else { line }
-    };
-    let mine = line(e);
-    if !mine.is_empty() {
-        return Some(mine.join(", "));
+    elements.iter().filter(move |o| crate::ax::actionable(&o.role) && names(o, own) && !o.contains(e.center()) && !e.contains(o.center()))
+}
+
+fn texts(elements: &[Element]) -> impl Iterator<Item = &Element> {
+    // Not links: three of them in a row (“View”, “Edit”, “Details”) push the amount out of the owner's question.
+    elements.iter().filter(|t| t.role == "AXStaticText" && !t.label.is_empty())
+}
+
+fn short(t: &Element) -> String {
+    t.label.chars().take(LABEL_MAX).collect()
+}
+
+/// The texts on the line of `e`. In a large table Chrome gives cells and no texts, and the question named the heading of the list
+/// and not the row (mini, 2026-12-27): then the cells of its row, when it stands in one.
+fn line(e: &Element, elements: &[Element]) -> Vec<String> {
+    let on_line = |t: &&Element| (t.center().1 - e.center().1).abs() <= e.frame.3 / 2.0;
+    let line: Vec<String> = texts(elements).filter(on_line).take(3).map(short).collect();
+    // Two of its name on one line: these are two tables, and nothing says whose cells are whose.
+    if !line.is_empty() || others(e, elements).any(|o| on_line(&o)) {
+        return line;
     }
-    let above = |e: &Element| {
-        let (x, y) = e.center();
-        let far = |t: &Element| (t.center().0 - x).hypot(t.center().1 - y);
-        texts().filter(|t| t.center().1 < y).min_by(|a, b| far(a).total_cmp(&far(b)))
-    };
-    let mine = above(e);
-    let mut others = elements.iter().filter(|o| crate::ax::actionable(&o.role) && names(o, own) && !o.contains(e.center()) && !e.contains(o.center())).peekable();
-    let alone = others.peek().is_none();
-    let shared = mine.is_none() || others.any(|o| line(o).is_empty() && above(o).zip(mine).is_some_and(|(a, b)| std::ptr::eq(a, b)));
-    if !alone && shared { Some(NO_ROW.into()) } else { mine.map(short) }
+    let cells = || elements.iter().filter(|t| matches!(t.role.as_str(), "AXRow" | "AXCell") && !t.label.is_empty());
+    let Some(own) = cells().filter(|t| t.contains(e.center())).min_by(|a, b| (a.frame.2 * a.frame.3).total_cmp(&(b.frame.2 * b.frame.3))) else { return line };
+    let same = |a: f64, b: f64| (a - b).abs() <= 2.0;
+    let name = crate::ax::state_of(&e.label).0;
+    let mut row: Vec<&Element> = cells().filter(|t| same(t.frame.1, own.frame.1) && same(t.frame.3, own.frame.3) && crate::ax::state_of(&t.label).0 != name).collect();
+    // The nearest ones: another table can stand beside this one.
+    let x = e.center().0;
+    row.sort_by(|a, b| (a.center().0 - x).abs().total_cmp(&(b.center().0 - x).abs()));
+    row.truncate(5);
+    row.sort_by(|a, b| a.frame.0.total_cmp(&b.frame.0));
+    row.into_iter().map(short).collect()
+}
+
+/// The nearest text above `e`.
+fn over<'a>(e: &Element, elements: &'a [Element]) -> Option<&'a Element> {
+    let (x, y) = e.center();
+    let far = |t: &Element| (t.center().0 - x).hypot(t.center().1 - y);
+    texts(elements).filter(|t| t.center().1 < y).min_by(|a, b| far(a).total_cmp(&far(b)))
+}
+
+/// What tells a control from others of its name: what is on its line, else the nearest text above it.
+fn beside(e: &Element, elements: &[Element]) -> Option<String> {
+    let line = line(e, elements);
+    if line.is_empty() { over(e, elements).map(short) } else { Some(line.join(", ")) }
 }
 
 /// Which of the controls called `name` is at `at`, for the owner's question. None when there is one only.
@@ -561,6 +577,14 @@ pub fn which(name: &str, at: (f64, f64), elements: &[Element]) -> Option<String>
     let named = || elements.iter().filter(|e| crate::ax::actionable(&e.role) && names(e, name));
     let e = named().find(|e| e.contains(at))?;
     named().any(|o| !o.contains(e.center()) && !e.contains(o.center())).then(|| beside(e, elements))?
+}
+
+/// Whether nothing says which one of the controls called `name` is at `at`: [`which`] is then the heading of them all, or none.
+pub fn no_row(name: &str, at: (f64, f64), elements: &[Element]) -> bool {
+    let Some(e) = elements.iter().find(|e| crate::ax::actionable(&e.role) && names(e, name) && e.contains(at)) else { return false };
+    let mine = over(e, elements);
+    let shared = |o: &Element| over(o, elements).zip(mine).is_none_or(|(a, b)| std::ptr::eq(a, b)) && line(o, elements).is_empty();
+    line(e, elements).is_empty() && others(e, elements).any(shared)
 }
 
 /// Whether a click that lands at `at` goes to the control `e` of the list, and not to another one of its name: what stands beside
@@ -594,7 +618,7 @@ pub fn other_row(call: &ToolCall, elements: &[Element]) -> Option<(String, Strin
         let clash = !here.is_empty() && !there.is_empty() && here.is_disjoint(&there);
         if clash { 0 } else { row.iter().filter(|w| said.contains(*w) && !rows.iter().all(|(_, r)| words(r).contains(*w))).count() }
     };
-    let own = if mine == NO_ROW { 0 } else { fits(&mine) };
+    let own = fits(&mine);
     if let Some((n, row)) = rows.iter().max_by_key(|(_, r)| fits(r)).filter(|(_, r)| fits(r) > own) {
         let why = format!("not clicked: [{id}] is at \u{201c}{mine}\u{201d}, and your reason fits [{n}] at \u{201c}{row}\u{201d} better. Click the one that the task asks for.");
         return Some((why, format!("clicked [{id}], the reason fits [{n}]")));
@@ -841,6 +865,8 @@ mod tests {
         // A large table in Chrome: cells, no texts, and a heading above it.
         let table = [
             at("AXStaticText", "BOX-484 list", 0.0, 0.0),
+            // A side bar at the same height, with rows of its own.
+            Element { frame: (-100.0, 48.0, 90.0, 30.0), ..at("AXRow", "Lena Vos", 0.0, 0.0) },
             at("AXRow", "Box number 37", 0.0, 30.0),
             at("AXRow", "Archive", 200.0, 30.0),
             at("AXButton", "Archive", 200.0, 30.0),
@@ -849,10 +875,20 @@ mod tests {
             at("AXButton", "Archive", 200.0, 50.0),
         ];
         assert_eq!(which("Archive", (205.0, 55.0), &table).unwrap(), "Box number 38");
-        // With no cells the heading is above both, and says nothing.
+        assert!(!no_row("Archive", (205.0, 55.0), &table) && !no_row("Approve", (505.0, 95.0), &els));
+        // With no cells the heading is above both, and does not say which.
         let bare: Vec<Element> = table.iter().filter(|e| e.role != "AXRow").cloned().collect();
-        assert_eq!(which("Archive", (205.0, 55.0), &bare).unwrap(), NO_ROW);
-        assert!(!list(None, &bare).contains(NO_ROW) && which("Archive", (205.0, 55.0), &bare[1..]).unwrap() == NO_ROW);
+        assert!(which("Archive", (205.0, 55.0), &bare).unwrap() == "BOX-484 list" && no_row("Archive", (205.0, 55.0), &bare));
+        assert!(no_row("Archive", (205.0, 55.0), &bare[1..]) && !no_row("Archive", (205.0, 55.0), &bare[2..]), "no text at all, and only one");
+        // Cards with a title above the button, and the row of a list at the left at the same height.
+        let cards = [
+            at("AXStaticText", "Mira Bakker, 230 euro", 200.0, 10.0),
+            at("AXButton", "Approve", 200.0, 40.0),
+            at("AXStaticText", "Sam de Wit, 767 euro", 400.0, 10.0),
+            at("AXButton", "Approve", 400.0, 40.0),
+            at("AXRow", "Lena Vos", 0.0, 40.0),
+        ];
+        assert!(which("Approve", (205.0, 45.0), &cards).unwrap() == "Mira Bakker, 230 euro" && !no_row("Approve", (205.0, 45.0), &cards));
         assert!(which("Approve", (205.0, 55.0), &els[1..2]).is_none() && which("Send", (205.0, 55.0), &els).is_none());
     }
 
