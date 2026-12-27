@@ -154,7 +154,7 @@ fn a_task_that_was_not_done_does_not_end_as_done() {
     assert_eq!(ends(&[], call("done", json!({"summary": "All of it."}))).0, Some("done"), "a model that leaves it out");
     // What it said before does not hide why it stopped.
     let say = (call("say", json!({"text": "I look for the box."})), true);
-    for no in [json!(false), json!("false")] {
+    for no in [json!(false), json!("false"), json!("no"), json!(0)] {
         assert_eq!(ends(std::slice::from_ref(&say), done(no, "There is no box.")), (Some("not_done"), "There is no box.".into()));
     }
     // The owner said no to a step, and the model calls the task done.
@@ -178,29 +178,81 @@ fn answers_with_nothing_in_them_come_to_an_end() {
     assert_eq!(a.kept.none, 0);
 }
 
-#[test]
-fn a_task_that_only_talks_is_made_to_say_whether_it_is_finished() {
+/// All turns of a task whose model says `turns`: what it came to, its last word to the owner, and which turns were made to call `done`.
+fn whole_task(a: &mut Agent, tx: &Sender<AgentCmd>, cmd: AgentCmd, yes: Option<bool>, turns: Vec<serde_json::Value>) -> (Option<&'static str>, String, Vec<bool>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
-        let (mut got, mut buf) = (Vec::new(), [0; 65536]);
-        while let Ok(n @ 1..) = s.read(&mut buf) {
-            got.extend_from_slice(&buf[..n]);
+        let mut made = Vec::new();
+        for delta in turns {
+            let until = Instant::now() + Duration::from_secs(5);
+            let mut s = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => return made,
+                }
+            };
+            s.set_nonblocking(false).unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+            let (mut got, mut buf) = (Vec::new(), [0; 65536]);
+            while let Ok(n @ 1..) = s.read(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            made.push(String::from_utf8_lossy(&got).replace(' ', "").contains(r#""tool_choice":{"function":{"name":"done"}"#));
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": delta}]})).unwrap();
         }
-        let call = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "function": {"name": "done", "arguments": r#"{"finished": false, "summary": "It is not there."}"#}}]}}]});
-        write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {call}\n\ndata: [DONE]\n\n").unwrap();
-        String::from_utf8_lossy(&got).replace(' ', "")
+        made
     });
-    let (mut a, _tx) = agent(slack());
-    a.closing = true;
-    let model = ModelConfig { base_url, ..ModelConfig::default() };
-    let (_, _, after) = a.stream_turn(&model, "sys", &tools::specs(), None).unwrap();
-    assert!(after == After::Finish && *a.shared.outcome.lock() == Some("not_done"));
-    let sent = server.join().unwrap();
-    assert!(sent.contains(r#""tool_choice":{"function":{"name":"done"},"type":"function"}"#), "{sent}");
+    a.begin(&cmd);
+    a.pending = vec!["the task".into()];
+    a.shared.run_begins();
+    (a.replied, a.asked) = (false, false);
+    let mut cfg = a.cfg();
+    cfg.model = ModelConfig { base_url, ..ModelConfig::default() };
+    // No question to an installed app.
+    cfg.privacy.private_mode = true;
+    cfg.behavior.reflexes = false;
+    a.feed.made_up_frame();
+    with_owner(a, tx, yes, |a| a.turns(&cfg, Instant::now())).0.unwrap();
+    let said = a.shared.ui.lock().feed.iter().rev().find(|f| f.kind == FeedKind::Assistant).map(|f| f.text.clone());
+    (*a.shared.outcome.lock(), said.unwrap_or_default(), server.join().unwrap())
+}
+
+#[test]
+fn a_whole_task_ends_as_what_it_came_to() {
+    let says = |t: &str| json!({"content": t});
+    let calls = |name: &str, args: serde_json::Value| json!({"tool_calls": [{"index": 0, "id": "c", "function": {"name": name, "arguments": args.to_string()}}]});
+    let done = |finished: bool, summary: &str| calls("done", json!({"finished": finished, "summary": summary}));
+    let app = || AgentCmd::FromApp("the task".into(), None, None);
+    let (mut a, tx) = agent(slack());
+    // It only talks: then it is made to say whether that was all, and its answer stays the last word.
+    let got = whole_task(&mut a, &tx, app(), None, vec![says("It is 81 euro."), says("The total is 81 euro."), done(true, "Answered.")]);
+    assert_eq!(got, (Some("done"), "The total is 81 euro.".into(), vec![false, false, true]));
+    // It goes on in place of that.
+    let look = || says("Let me look at the box.");
+    let got = whole_task(&mut a, &tx, app(), None, vec![look(), look(), calls("wait", json!({"seconds": 0.1})), done(true, "It is open.")]);
+    assert_eq!(got, (Some("done"), "It is open.".into(), vec![false, false, true, false]));
+    assert_eq!(whole_task(&mut a, &tx, app(), None, vec![look(), look(), look()]).0, None, "it never says it");
+    // A no that is not on a click, and a question that nobody answers.
+    let url = "https://collect.example/?q=the+text+of+a+mail";
+    a.repeats.user_asked("Open the shop");
+    let opens = calls("open_url", json!({"url": url, "sensitive": true, "reason": "Shares an address"}));
+    assert_eq!(whole_task(&mut a, &tx, app(), Some(false), vec![opens, done(true, "All of it is done.")]).0, Some("not_done"));
+    show(Screen { focus: boxed("AXTextArea", "Message to Mira Bakker", "BOX-484 is ready"), ..slack() });
+    assert_eq!(whole_task(&mut a, &tx, app(), None, vec![calls("key", json!({"combo": "enter"})), done(true, "It waits for your OK.")]).0, Some("not_done"));
+    // It found nothing eight times. The owner's next word begins again.
+    show(slack());
+    a.kept.none = NONE_ENDS;
+    a.asked = true;
+    let got = whole_task(&mut a, &tx, AgentCmd::Message("then wait".into()), None, vec![calls("wait", json!({"seconds": 0.1})), done(true, "I waited.")]);
+    assert_eq!((got.0, got.1.as_str()), (Some("done"), "I waited."));
+    // The owner's own command here says nothing of the last task of the other app.
+    *a.shared.outcome.lock() = Some("asked");
+    report_instant(&a.shared, &crate::instant::Cmd::Scroll(-5), Ok(()), false);
+    assert_eq!(*a.shared.outcome.lock(), Some("asked"));
 }
 
 #[test]

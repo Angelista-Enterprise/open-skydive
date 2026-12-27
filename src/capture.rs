@@ -148,6 +148,14 @@ impl LiveFeed {
         feed
     }
 
+    /// A made-up frame, so that the turns of a test run with no screen.
+    #[cfg(test)]
+    pub fn made_up_frame(&self) {
+        let img = image::RgbaImage::from_pixel(64, 40, image::Rgba([200, 200, 200, 255]));
+        self.buffers.lock().recent.push_back(encode_frame(&img, 64, 60));
+        self.new_frame.notify_all();
+    }
+
     /// Start or stop streaming. Nothing is captured while inactive.
     pub fn set_active(&self, on: bool) {
         let was = self.active.swap(on, Ordering::SeqCst);
