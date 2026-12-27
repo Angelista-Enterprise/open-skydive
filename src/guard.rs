@@ -297,7 +297,8 @@ const RISKY_CLICK_PHRASES: &[&str] = &[
     "place order", "place your order", "order now", "empty trash", "cancel subscription", "cancel membership",
     "cancel plan", "cancel account", "cancel order", "delete account", "close account", "check out",
     "share now", "confirm purchase", "confirm payment", "confirm order", "confirm your order", "complete order", "complete your order",
-    "confirm booking", "complete booking", "complete your booking", "book now", "anyone with the link", "don t save", "move to bin", "empty bin",
+    "confirm booking", "complete booking", "complete your booking", "book now", "anyone with the link", "don t save", "without saving", "zonder opslaan",
+    "zonder op te slaan", "zonder bewaren", "zonder te bewaren", "move to bin", "empty bin",
     "clear history", "merge pull request", "confirm merge", "squash and merge", "rebase and merge", "push origin", "start meeting", "start huddle",
     "meet now", "accept invitation", "decline invitation",
     "bestelling bevestigen", "bestelling afronden", "bestelling annuleren", "abonnement annuleren", "abonnement stopzetten", "account sluiten",
@@ -634,7 +635,7 @@ pub enum Input<'a> {
 }
 
 /// A text without what runs on by itself: “2 min ago”, “4:59 left”. A clock time alone stays, for it can be another row.
-fn untimed(text: &str) -> String {
+pub fn untimed(text: &str) -> String {
     const RUNS_ON: &[&str] = &["ago", "geleden", "left", "remaining", "resterend", "expires", "ends", "verloopt", "nog"];
     const UNITS: &[&str] = &["s", "sec", "secs", "second", "seconds", "m", "min", "mins", "minute", "minutes", "h", "hour", "hours", "seconde", "seconden", "minuut", "minuten", "uur"];
     let bare = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();

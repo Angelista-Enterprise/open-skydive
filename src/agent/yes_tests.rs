@@ -1687,6 +1687,29 @@ fn the_window_told_is_the_one_the_exact_text_is_in() {
     assert_eq!(told(&a).0, Some((Some(52), "com.apple.Notes".into())));
 }
 
+#[test]
+fn a_click_on_a_listed_button_never_goes_to_another_one() {
+    let archive = |n: u32| el("AXButton", &format!("Archive order {n}")).unwrap();
+    let on = |there: ax::Element| Screen { under: Some(there), presses: Some(Ok(())), ..page(SHOP, "", "") };
+    for by in [json!({"id": 1}), json!({"target": "Archive order 100"})] {
+        let (mut a, _tx) = agent(on(archive(900)));
+        a.listed = vec![archive(100)];
+        // Not either when the model insists.
+        for _ in 0..3 {
+            let (said, _) = a.execute_inner(&call("click", by.clone()));
+            assert!(said.starts_with("not clicked: ") && said.contains("scroll until it is in view"), "{said}");
+        }
+        assert!(hands(&a).is_empty() && a.last_press.is_none(), "{:?}", hands(&a));
+    }
+    let (mut a, _tx) = agent(on(archive(100)));
+    a.listed = vec![archive(100)];
+    let (said, _) = a.execute_inner(&call("click", json!({"id": 1})));
+    assert!(said.starts_with("ok; clicked"), "{said}");
+    for name in ["Close without saving", "Sluiten zonder opslaan", "Sluit zonder op te slaan", "Don\u{2019}t Save"] {
+        assert!(waits(&Screen { under: el("AXButton", name), ..slack() }, &click()), "{name}");
+    }
+}
+
 /// What a step of another app's task did, whose text goes to `place`: what the model is told, what went out, and what the
 /// task misses.
 fn sent_to(place: Option<(&str, &str)>, on: Screen, step: &ToolCall) -> (String, Vec<String>, Option<&'static str>) {

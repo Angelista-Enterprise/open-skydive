@@ -3078,6 +3078,18 @@ impl Agent {
                         }
                     }
                 };
+                // A button of the list: that very one or none. With nothing named at its place, it must still be what is there.
+                let far = |e: &ax::Element| (e.center().0 - sx as f64).hypot(e.center().1 - sy as f64);
+                let asked = self.listed.iter().filter(|e| ax::pressable(&e.role) && target.as_deref() == Some(&*e.label)).min_by(|a, b| far(a).total_cmp(&far(b)));
+                if let Some(e) = asked
+                    && !(ax::is_asked(e, &check) && (check != ax::Check::Unknown || ax::on_top(e)))
+                {
+                    log::info!("click: refused, {} is not at its place: {check:?}", e.describe());
+                    return ok(&format!(
+                        "not clicked: {} is not at its place any more, and no other button is pressed for it. Look at the newest list: scroll until it is in view, then click it by its id.",
+                        e.describe()
+                    ));
+                }
                 let check = self.caption_to_tile(check);
                 let lands = match &check {
                     ax::Check::Moved { to, .. } => {
