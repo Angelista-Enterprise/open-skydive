@@ -429,6 +429,7 @@ const SENSITIVE_FIELD_PHRASES: &[&str] = &[
     "one-time", "one time code", "verification code", "authentication code", "routing number", "account number",
     "sort code", "tax id", "secret", "recovery phrase", "seed phrase", "private key",
     "wachtwoord", "toegangscode", "pincode", "beveiligingscode", "verificatiecode", "inlogcode", "eenmalige code", "herstelcode",
+    "bevestigingscode", "controlecode", "activeringscode", "backup code", "back-up code",
     "kaartnummer", "creditcard", "vervaldatum", "rekeningnummer", "burgerservicenummer",
 ];
 
@@ -462,16 +463,23 @@ fn takes_code(label: &str) -> bool {
 /// Whether what a box of that name holds is for nobody to read: a password, a code, or a key that opens all.
 pub fn secret_box(label: &str) -> bool {
     let lower = label.to_lowercase();
-    takes_code(label) || ["secret", "recovery phrase", "seed phrase", "private key"].iter().any(|p| lower.contains(p))
+    // Not “Secretary”.
+    takes_code(label) || words(label).iter().any(|w| w == "secret") || ["recovery phrase", "seed phrase", "private key"].iter().any(|p| lower.contains(p))
 }
 
 /// Whether a box of that name is for some code, and not for one that everybody may read.
 pub fn some_code(label: &str) -> bool {
-    const OPEN: [&str; 16] = [
-        "postal", "post", "zip", "discount", "promo", "coupon", "voucher", "gift", "country", "area", "product", "source", "kortings", "landcode", "colour", "color",
+    const OPEN: [&str; 33] = [
+        "postal", "post", "zip", "bar", "qr", "uni", "x", "vs", "discount", "promo", "coupon", "voucher", "gift", "country", "area", "product", "source", "colour", "color",
+        "currency", "language", "airport", "error", "kortings", "actie", "cadeau", "land", "artikel", "kleur", "bron", "taal", "fout", "valuta",
     ];
     let words = words(label);
-    words.iter().any(|w| w == "code") && !words.iter().any(|w| OPEN.contains(&w.as_str()))
+    // What stands right before it says which one: “postcode”, “Postal code”, and not “Code sent by post”.
+    words.iter().enumerate().any(|(i, w)| {
+        let Some(of) = w.strip_suffix("code").or_else(|| w.strip_suffix("codes")) else { return false };
+        let of = if of.is_empty() { i.checked_sub(1).map_or("", |i| &*words[i]) } else { of };
+        !OPEN.contains(&of)
+    })
 }
 
 /// Whether `text` in that field is a code or a password that the user did not give (`said`). On a made-up safe the model
@@ -1507,6 +1515,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_code_that_everybody_may_read_is_no_secret() {
+        for label in ["Code", "Enter the code", "SMS code", "Backup codes", "Bevestigingscode", "Controlecode", "Code sent by post", "Step 2: Security code"] {
+            assert!(some_code(label), "{label}");
+        }
+        for label in ["Postal code", "Postcode", "Discount code", "Kortingscode", "Barcode", "Xcode", "Decoder", "Name"] {
+            assert!(!some_code(label), "{label}");
+        }
+        assert!(secret_box("Client secret") && !secret_box("Secretary"));
+    }
 
     #[test]
     fn a_message_box_is_known_by_its_name_or_its_app() {

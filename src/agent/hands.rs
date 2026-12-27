@@ -18,6 +18,8 @@ const LATE: Duration = Duration::from_millis(500);
 /// Added when what the owner said yes to shows no change: it can have paid or sent all the same.
 pub(super) const ONCE: &str = "It went out once and no change is seen yet. Do not do it again: look at the screen first.";
 
+const NO_COPY: &str = "not run: that box holds a password or a code, and only the user copies one. Go on without it, or call done and say what is left for the user.";
+
 struct Eyes<'a>(&'a mut Agent);
 
 impl Hands for Eyes<'_> {
@@ -91,6 +93,8 @@ impl Agent {
             r
         } else if let Some(no) = self.private_in_front(c) {
             (no, After::Continue)
+        } else if self.copies_a_secret(c) {
+            (NO_COPY.into(), After::Continue)
         } else if let Some((r, end)) = crate::sentinel::before(&mut self.reflexes, &self.shared, &self.rx, c, &self.listed) {
             (r, if end { After::Finish } else { After::Interrupt })
         } else if chat_mode {
@@ -98,6 +102,19 @@ impl Agent {
         } else {
             self.execute(c)
         }
+    }
+
+    /// Whether `call` would copy a password or a code: in another box the model could read it.
+    pub(super) fn copies_a_secret(&self, call: &ToolCall) -> bool {
+        use crate::control::pressed;
+        let copies = |name: &str| name.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "copy" | "cut" | "kopieer" | "knip"));
+        let takes = if call.name == "click" {
+            let id = call.args["id"].as_u64().and_then(|n| self.listed.get((n as usize).checked_sub(1)?));
+            copies(id.map_or_else(|| call.args["target"].as_str().unwrap_or_default(), |e| &e.label))
+        } else {
+            matches!(crate::tools::parse(call), Ok(p) if matches!(&p.action, crate::tools::Action::Key { combo } if ["cmd+c", "cmd+x"].iter().any(|k| pressed(combo) == pressed(k))))
+        };
+        takes && ax::focused().is_some_and(|(e, ..)| ax::holds_secret(&[e]))
     }
 
     /// Why `call` does not run while a private window is in front: only the end of the task, a question to the owner, and an

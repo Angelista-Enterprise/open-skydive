@@ -202,21 +202,38 @@ pub fn field_name<'a>(e: &'a Element, held: Option<&str>) -> &'a str {
 pub const FILLED: &str = "filled in";
 
 /// The name that the list gives a box for a password or a code, which always says that it is one. None for any other box.
-/// `secure`: macOS hides its text. A box with no name is `name`d by what it holds (`mac::name`).
-pub fn secret_name(name: &str, held: &str, secure: bool) -> Option<String> {
+/// `secure`: macOS hides its text. A box with no name is `name`d by what it holds (`mac::name`). `asked`: whether the window
+/// speaks of a password or a code; None when it is too big to know.
+pub fn secret_name(name: &str, held: &str, secure: bool, asked: impl FnOnce() -> Option<bool>) -> Option<String> {
+    use crate::guard::{secret_box, some_code};
     let by_what_it_holds = name == "empty" || !held.is_empty() && (name == held || name.strip_prefix('\u{2026}').is_some_and(|end| held.ends_with(end)));
-    // “Code” can be a line of a program or the code of an SMS.
-    let short = (1..=10).contains(&held.chars().count()) && !held.contains(' ');
-    match (by_what_it_holds || name.is_empty(), crate::guard::secret_box(name) || short && crate::guard::some_code(name)) {
-        (true, _) => secure.then(|| "Password".into()),
-        (false, true) => Some(name.into()),
-        (false, false) => secure.then(|| format!("{name} (password)")),
+    let n = held.chars().count();
+    // “482 913”, “abcd-efgh-ijkl”. “Code” can also be a line of a program.
+    let code = (1..=24).contains(&n) && held.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-'));
+    if by_what_it_holds || name.is_empty() {
+        // A password that is shown, or a code. Not a sentence.
+        let one = (1..=64).contains(&n) && (!held.contains(' ') || code && held.chars().all(|c| !c.is_alphabetic()));
+        return if secure { Some("Password".into()) } else { (one && asked() != Some(false)).then(|| "Password or code".into()) };
     }
+    if secret_box(name) || code && some_code(name) {
+        return Some(name.into());
+    }
+    if secure {
+        return Some(format!("{name} (password)"));
+    }
+    // One box for each digit, or a box that only the text above it explains.
+    let digits = n == 1 || code && (4..=8).contains(&held.chars().filter(char::is_ascii_digit).count()) && !held.chars().any(char::is_alphabetic);
+    (digits && asked() == Some(true)).then(|| name.into())
+}
+
+/// Whether a text in the list stands for a password or a code that is there.
+pub fn holds_secret(listed: &[Element]) -> bool {
+    listed.iter().any(|e| takes_text(&e.role) && e.label.strip_suffix(DISABLED).unwrap_or(&e.label).ends_with(&format!(": {FILLED}")))
 }
 
 /// Whether the window asks for a password or a code. A long text can speak of one: that is no box for it.
 pub fn asks_secret(listed: &[Element]) -> bool {
-    listed.iter().any(|e| takes_text(&e.role) && e.role != "AXTextArea" && (crate::guard::secret_box(&e.label) || crate::guard::some_code(field_name(e, None))))
+    holds_secret(listed) || listed.iter().any(|e| takes_text(&e.role) && e.role != "AXTextArea" && (crate::guard::secret_box(&e.label) || crate::guard::some_code(field_name(e, None))))
 }
 
 /// Whether a listed label says its control is disabled.
@@ -1354,8 +1371,48 @@ mod mac {
 
     /// `super::secret_name` of a text box.
     fn secret(e: CFTypeRef, role: &str, name: &str) -> Option<String> {
-        let secure = || attr_string(e, "AXSubrole").as_deref() == Some("AXSecureTextField");
-        super::takes_text(role).then(|| super::secret_name(name, &held(e), secure())).flatten()
+        super::takes_text(role).then(|| super::secret_name(name, &held(e), secure(e), || asked(e))).flatten()
+    }
+
+    fn secure(e: CFTypeRef) -> bool {
+        attr_string(e, "AXSubrole").as_deref() == Some("AXSecureTextField")
+    }
+
+    /// Whether the window of `e` speaks of a password or a code. None: too big to look through. Kept for a moment: one walk
+    /// through the window asks it for each box.
+    fn asked(e: CFTypeRef) -> Option<bool> {
+        static LAST: std::sync::Mutex<Option<(u32, Instant, Option<bool>)>> = std::sync::Mutex::new(None);
+        let win = attr(e, "AXWindow").or_else(|| attr(e, "AXTopLevelUIElement"))?;
+        let id = window_id(win.0);
+        if let Some((of, at, said)) = *LAST.lock().unwrap_or_else(|e| e.into_inner())
+            && Some(of) == id
+            && at.elapsed() < Duration::from_millis(500)
+        {
+            return said;
+        }
+        let end = Instant::now() + Duration::from_millis(120);
+        let mut queue = std::collections::VecDeque::from([win]);
+        let mut said = Some(false);
+        while let Some(e) = queue.pop_front() {
+            if Instant::now() > end {
+                said = None;
+                break;
+            }
+            let role = attr_string(e.0, "AXRole").unwrap_or_default();
+            // Only a text, and never what a box holds: “Code” is a tab of a page too, and “Pin” a button.
+            let text = if role == "AXStaticText" { attr_string(e.0, "AXValue") } else { None };
+            if text.is_some_and(|t| crate::guard::secret_box(&t) || crate::guard::some_code(&t)) {
+                said = Some(true);
+                break;
+            }
+            if !super::takes_text(&role) {
+                queue.extend(children(e.0));
+            }
+        }
+        if let Some(id) = id {
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, Instant::now(), said));
+        }
+        said
     }
 
     /// What is in `e`. Of a box for a password or a code nothing: a page can have its text there once more.
@@ -1488,6 +1545,11 @@ mod mac {
         // A web button often names itself only through its text inside.
         if actionable(role) {
             for k in children(e).iter().take(4) {
+                // A cell with a box for a code in it.
+                let of = role_of(k.0);
+                if super::takes_text(&of) && secret(k.0, &of, &self::name(k.0, &of)).is_some() {
+                    continue;
+                }
                 for a in ["AXValue", "AXTitle", "AXDescription"] {
                     if let Some(s) = attr_string(k.0, a) {
                         return crate::tools::ellipsize(&s, most);
@@ -1752,17 +1814,20 @@ mod mac {
         pid_there(x, y)
     }
 
-    /// A control, its text, and whether it is a box for a password or a code.
+    /// A control, its text, and whether it is a password field. Of a box for a password or a code the text is None,
+    /// or empty.
     fn read(f: CFTypeRef) -> (Element, Option<String>, bool) {
         let e = element(f).unwrap_or_else(|| {
             let role = role_of(f);
             Element { label: label(f, &role), role, frame: (0.0, 0.0, 0.0, 0.0) }
         });
-        let secure = secret(f, &e.role, &name(f, &e.role)).is_some();
+        if secret(f, &e.role, &name(f, &e.role)).is_some() {
+            return (e, held(f).is_empty().then(String::new), secure(f));
+        }
         // The raw value, whitespace kept for the caller to normalise.
         let when = date_field(f).map(|(at, date)| said_when(at, date));
         let value = when.or_else(|| attr(f, "AXValue").and_then(|v| if super::takes_text(&e.role) { text_of(v.0) } else { string_of(v.0) }));
-        (e, value, secure)
+        (e, value, false)
     }
 
     /// What the text box `target` holds, wherever the keyboard is.
@@ -2894,21 +2959,31 @@ mod tests {
             ("Password", "BoxLid7", false, "Password"),
             ("Verification code", "482913", false, "Verification code"),
             ("Step 2: Security code", "48", false, "Step 2: Security code"),
-            ("Code", "482913", false, "Code"),
+            ("Code", "482 913", false, "Code"),
+            ("Backup codes", "abcd-efgh-ijkl", false, "Backup codes"),
+            ("Bevestigingscode", "482913", false, "Bevestigingscode"),
+            // The window speaks of a code.
+            ("482913", "482913", false, "Password or code"),
+            ("BoxLid7", "BoxLid7", false, "Password or code"),
+            ("Digit 1 of 6", "4", false, "Digit 1 of 6"),
             ("Your key", dots, true, "Your key (password)"),
             (dots, dots, true, "Password"),
             ("empty", "", true, "Password"),
         ] {
-            let got = secret_name(name, held, secure);
+            let got = secret_name(name, held, secure, || Some(true));
             assert_eq!(got.as_deref(), Some(listed));
             // It is asked about as a box for one, also when a step stands before its name.
             let e = Element { role: "AXTextField".into(), label: stated(listed, Some(FILLED), true), frame: Default::default() };
             assert!(asks_secret(std::slice::from_ref(&e)) && field_name(&e, None) == listed && field_name(&e, Some(held)) == listed, "{listed}");
         }
         let long = format!("\u{2026}{}", "the password is with Mira");
-        for (name, held) in [("Name", "Mira"), ("empty", ""), ("the pin is 4829", "the pin is 4829"), (&*long, "Ask first: the password is with Mira"), ("Postal code", "1011AB"), ("Discount code", "BOX10"), ("Code", "let lid = 4;")] {
-            assert_eq!(secret_name(name, held, false), None, "{name}");
+        for (name, held) in [("Name", "Mira"), ("empty", ""), ("the pin is 4829", "the pin is 4829"), (&*long, "Ask first: the password is with Mira"), ("Postal code", "1011AB"), ("Discount code", "BOX10"), ("Code", "let lid = 4;"), ("Secretary", "Mira")] {
+            assert_eq!(secret_name(name, held, false, || Some(true)), None, "{name}");
         }
+        // In a window that asks for none a number is a number. One too big to know: only a box with no name is not told.
+        assert_eq!(secret_name("482913", "482913", false, || Some(false)), None);
+        assert_eq!(secret_name("Width", "2400", false, || Some(false)).or(secret_name("Width", "2400", false, || None)), None);
+        assert!(secret_name("482913", "482913", false, || None).is_some());
     }
 
     #[test]

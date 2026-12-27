@@ -1736,6 +1736,27 @@ fn a_task_in_a_private_app_leaves_no_text_on_disk() {
 }
 
 #[test]
+fn a_password_or_a_code_is_not_copied_to_where_it_can_be_read() {
+    let copies = |label: &str| {
+        let (mut a, _tx) = agent(page(SHOP, "AXTextField", label));
+        a.listed = vec![el("AXMenuItem", "Copy").unwrap()];
+        [key("cmd+c"), key("command+x"), call("click", json!({"id": 1})), key("cmd+v")].map(|c| a.copies_a_secret(&c))
+    };
+    assert_eq!(copies("Code: filled in"), [true, true, true, false]);
+    assert_eq!(copies("Name: Tulip"), [false; 4]);
+    // Nor put in a picture.
+    let (mut a, _tx) = agent(page(SHOP, "AXTextField", ""));
+    let mut cfg = a.cfg();
+    (cfg.capture.text_first, cfg.model.vision) = (true, true);
+    for (label, list) in [("Code: filled in", true), ("Name: Tulip", false)] {
+        a.listed = vec![el("AXTextField", label).unwrap()];
+        show(Screen { others: a.listed.clone(), ..page(SHOP, "", "") });
+        a.want_look = true;
+        assert_eq!(a.text_turn(&cfg).is_some(), list, "{label}");
+    }
+}
+
+#[test]
 fn a_drop_on_the_trash_waits_for_a_yes() {
     let on = |name: &str| Screen { app: "Dock", bundle: "com.apple.dock", under: el("AXDockItem", name), ..Screen::default() };
     let step = call("drag", json!({"x1": 100, "y1": 100, "x2": 500, "y2": 500}));
