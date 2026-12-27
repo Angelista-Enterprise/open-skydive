@@ -1822,22 +1822,6 @@ fn a_button_with_the_name_of_another_one_is_known_by_its_row() {
         let ((said, _), asked) = with_owner(&mut a, &tx, Some(true), |a| a.execute_inner(&step));
         assert!(said == LIST_MOVED && asked.is_empty() && hands(&a).is_empty(), "{said} {asked:?}");
     }
-    // Nothing says which one it is: the question says so, and a total above both stays in it.
-    for (name, over, want) in [("Approve", "Expenses", " under “Expenses” (its row cannot be read)"), ("Place order", "Total: 81 euro", " under “Total: 81 euro” (its row cannot be read)")] {
-        let two = Screen { under: Some(at("AXButton", name, 480.0, 480.0)), others: vec![at("AXStaticText", over, 480.0, 380.0), at("AXButton", name, 480.0, 580.0)], ..page(SHOP, "", "") };
-        let (mut a, tx) = agent(two);
-        a.listed = a.read_list().0;
-        let id = a.listed.iter().position(|e| e.label == name).unwrap() + 1;
-        let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&call("click", json!({"id": id}))));
-        assert!(asked.len() == 1 && asked[0].description.contains(want) && asked[0].description.contains("No amount") != over.contains("81"), "{asked:?}");
-    }
-    // Two “Send” buttons with no text near them: the card with the message still comes.
-    {
-        let two = Screen { under: el("AXButton", "Send"), focus: boxed("AXTextArea", "Message to Mira Bakker", "BOX-484 is ready"), others: vec![at("AXButton", "Send", 480.0, 680.0)], ..slack() };
-        let (mut a, tx) = agent(two);
-        let (_, asked) = with_owner(&mut a, &tx, Some(false), |a| a.execute_inner(&call("click", json!({"x": 500, "y": 500}))));
-        assert!(asked.len() == 1 && !asked[0].description.contains("row") && a.shared.card.lock().1["act"] == "send", "{asked:?}");
-    }
     show(on(["order 100", "order 200"]));
     // The first order is gone, and the rows moved up.
     show(on(["order 200", "order 300"]));

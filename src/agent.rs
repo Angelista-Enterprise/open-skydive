@@ -2611,10 +2611,7 @@ impl Agent {
             self.kept.moved += 1;
             return Err(NotDone(LIST_MOVED.into()).into());
         }
-        // The heading of a whole list is not its row. The card of a message shows the text in full, and needs no row.
-        let no_row = ask.to.no_row && ask.sends.is_none();
-        let which = which.map(|w| format!(" {} “{}”", if no_row { "under" } else { "at" }, guard::shown(&w))).unwrap_or_default();
-        let which = if no_row { format!("{which} (its row cannot be read)") } else { which };
+        let which = which.map(|w| format!(" at “{}”", guard::shown(&w))).unwrap_or_default();
         let key = format!("{:?} {} {}{which}", ask.to.window, ask.to.app, if ask.to.name.is_empty() { &ask.what } else { &ask.to.name });
         // “Click “Send” in Slack: “BOX-484 is ready””, for the card: what, where, which one, and the text.
         let line = ask.to.held.as_deref().unwrap_or(&ask.to.wrote);

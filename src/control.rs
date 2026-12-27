@@ -332,7 +332,6 @@ impl Controller {
         if !to.name.is_empty() && !guard::text_entry(&to.role) {
             let (x, y, w, h) = to.frame;
             let point = at.map_or((x + w / 2.0, y + h / 2.0), |(x, y)| (x.into(), y.into()));
-            to.no_row = crate::textmode::no_row(&to.name, point, &all);
             to.beside = crate::textmode::which(&to.name, point, &all).or_else(|| guard::pays(&to.name).then(|| crate::textmode::price(point, &all)).flatten());
         }
         to
