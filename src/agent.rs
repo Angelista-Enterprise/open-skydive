@@ -2618,6 +2618,20 @@ impl Agent {
         !self.repeats.said.is_empty() && ax::focused().is_some_and(|(f, held, secure)| guard::guessed(if text.is_empty() { "?" } else { text }, &self.repeats.said, ax::field_name(&f, held.as_deref()), secure))
     }
 
+    /// Whether the page wants that button pressed, and the user did not name it ([`guard::page_asks`]).
+    fn page_asks(&self, action: &Action) -> bool {
+        let name = match action {
+            Action::Click { target: Some(t), .. } => t.as_str(),
+            Action::Key { combo } if matches!(pressed(combo), Some((_, enigo::Key::Return | enigo::Key::Space))) => {
+                self.around.focus.as_ref().filter(|f| !ax::takes_text(&f.role)).map_or("", |f| f.label.as_str())
+            }
+            _ => return false,
+        };
+        let name = ax::own_name(name.trim());
+        let button = |e: &&ax::Element| matches!(e.role.as_str(), "AXButton" | "AXLink" | "AXMenuItem") && ax::own_name(&e.label) == name;
+        !self.repeats.said.is_empty() && self.listed.iter().any(|e| button(&e)) && guard::page_asks(name, self.listed.iter().map(|e| e.label.as_str()), &self.repeats.said)
+    }
+
     /// Why a file of the list is not touched: the user named one that it only looks like.
     fn another_file(&self, label: &str) -> Option<String> {
         let name = ax::state_of(label).0;
@@ -3000,6 +3014,7 @@ impl Agent {
         };
         let verdict = match self.refused(&planned.action).map_or_else(|| guard::check(&planned), Verdict::Block) {
             Verdict::Allow if carries.is_some() => Verdict::Confirm(carries.unwrap_or_default()),
+            Verdict::Allow if self.page_asks(&planned.action) => Verdict::Confirm(guard::PAGE_ASKS.into()),
             Verdict::Allow => secret.clone().map_or(Verdict::Allow, Verdict::Review),
             v => v,
         };
