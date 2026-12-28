@@ -1186,7 +1186,8 @@ impl Agent {
             Ok(()) if self.shared.stop_requested() => "stopped by the user",
             Ok(()) => "ended",
         };
-        self.past.push(format!("\u{201c}{asked}\u{201d}: {ended}"));
+        // The next task's model reads this line, and it can be another model.
+        self.past.push(if self.shared.private.load(Ordering::SeqCst) { format!("a private task: {ended}") } else { format!("\u{201c}{asked}\u{201d}: {ended}") });
         if self.past.len() > PAST_MAX {
             self.past.remove(0);
         }
@@ -3275,7 +3276,7 @@ impl Agent {
                         });
                         if !again {
                             log::info!("click: refused, {} is at ({sx}, {sy}), not {:?}", under.describe(), target);
-                            if let Some(t) = target {
+                            if let Some(t) = target.as_ref().filter(|_| !self.shared.private.load(Ordering::SeqCst)) {
                                 crate::lessons::note(crate::lessons::Mistake::Misaimed { target: t.clone() });
                             }
                             self.refused_click = Some(key);

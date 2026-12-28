@@ -492,7 +492,7 @@ fn the_hands_do_nothing_in_an_app_or_page_of_the_owner_s_list() {
             assert!(hands(&a).is_empty(), "{step:?}: {:?}", hands(&a));
             a.shared.config.write().behavior.never_apps.clear();
             let said = a.execute_inner(step).0;
-            assert!(!hands(&a).is_empty(), "{step:?}: the owner emptied the list: {said}");
+            assert!(said.starts_with("refused: ") && hands(&a).is_empty(), "{step:?}: also with an empty list: {said}");
         }
         // A command that needs no model.
         let (mut a, _tx) = agent(on.clone());
