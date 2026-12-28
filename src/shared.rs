@@ -299,6 +299,8 @@ pub struct Shared {
     /// The same question in its parts, for a card that shows the text to send and little else. Null: only the whole question
     /// says all of it.
     pub card: Mutex<(u64, serde_json::Value)>,
+    /// The hard stop. None: it is switched off (`halt::ON`).
+    pub halt: Mutex<Option<crate::halt::Halt>>,
     /// How many runs began: the number of the one that runs.
     pub runs: AtomicU64,
     /// The task came from the owner: typed or said here, or through Gnomon. For any other program's task the finger window
@@ -379,6 +381,7 @@ impl Shared {
             needs_drive: AtomicBool::new(false),
             short: Mutex::new((0, String::new())),
             card: Mutex::default(),
+            halt: Mutex::new(None),
             runs: AtomicU64::new(0),
             owners: AtomicBool::new(true),
         })
@@ -485,6 +488,27 @@ impl Shared {
             *self.stopped_by.lock() = std::panic::Location::caller().file();
         }
         self.repaint();
+    }
+
+    /// Whether nothing may be pressed, typed or opened until the owner allows it again.
+    pub fn halted(&self) -> bool {
+        self.halt.lock().as_ref().is_some_and(crate::halt::Halt::stopped)
+    }
+
+    /// The hard stop, by whoever asks for it: the task ends too. Its number; None when it is switched off, and then only the task
+    /// ends.
+    #[track_caller]
+    pub fn halt_now(&self, by: &str) -> Option<u64> {
+        let n = self.halt.lock().as_mut().map(|h| h.stop(by));
+        if self.running.load(Ordering::SeqCst) {
+            self.request_stop();
+        }
+        if n.is_some() {
+            crate::halt::keep(self.halt.lock().as_ref().is_some_and(|h| !h.with_gnomon()));
+            log::warn!("hard stop by {by}");
+            self.push_feed(FeedKind::System, "Stopped. Nothing runs until you allow it again.");
+        }
+        n
     }
 
     /// A run starts: the window of the one before is not its own. A run that ended keeps its last one, for the app that

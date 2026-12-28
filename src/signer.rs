@@ -9,10 +9,15 @@
 pub type Token = [u32; 8];
 
 #[cfg(target_os = "macos")]
-pub use mac::{answers, docklane, token};
+pub use mac::{answers, docklane, sealed, token};
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn answers(_: &Token, _yes: bool) -> bool {
+    false
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn sealed(_: &Token) -> bool {
     false
 }
 
@@ -66,6 +71,11 @@ mod mac {
         let Some((own, leaf)) = own_rule().zip(own_leaf()) else { return false };
         let is = |id| rule_for(&own, &leaf, id).is_some_and(|rule| fits(who, &rule));
         if yes { is(GNOMON) && state(who).is_some_and(closed) } else { is(GNOMON) || is(SERVICE) }
+    }
+
+    /// Whether macOS lets no other program put code in that one.
+    pub fn sealed(who: &Token) -> bool {
+        state(who).is_some_and(closed)
     }
 
     /// Whether that is the real Docklane: what it says of the open windows goes to the model.

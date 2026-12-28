@@ -23,6 +23,7 @@ mod decider;
 mod demo;
 mod docklane;
 mod guard;
+mod halt;
 mod instant;
 mod intent;
 mod lessons;
@@ -379,6 +380,7 @@ fn main() -> anyhow::Result<()> {
     mcp::Hub::global().sync(&cfg.mcp.servers);
     let open_chat = chat_flag.unwrap_or(cfg.behavior.open_chat_on_launch && task.is_none() && !demo);
     let shared = shared::Shared::new(cfg);
+    *shared.halt.lock() = halt::at_start();
     let usage = Arc::new(usage::Usage::load());
     if !demo && !capture::LiveFeed::screen_access(true) {
         shared.notice(

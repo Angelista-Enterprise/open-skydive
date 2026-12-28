@@ -95,6 +95,8 @@ impl Agent {
             (no, After::Continue)
         } else if let Some((r, end)) = crate::sentinel::before(&mut self.reflexes, &self.shared, &self.rx, c, &self.listed) {
             (r, if end { After::Finish } else { After::Interrupt })
+        } else if chat_mode && self.shared.halted() {
+            (crate::halt::STOPPED.into(), After::Interrupt)
         } else if chat_mode {
             self.execute_extension(c).unwrap_or_else(|| (format!("error: {} is not available in chat mode", c.name), After::Continue))
         } else {

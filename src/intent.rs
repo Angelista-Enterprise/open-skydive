@@ -44,6 +44,9 @@ const NO: &[&str] = &[
     "no don't", "no dont", "not yet", "cancel", "stop", "no stop",
 ];
 
+/// The words for the hard stop, also when no task runs.
+const HALT: &[&str] = &["stop everything", "stop alles", "alles stoppen"];
+
 /// Words people put around a command that don't change it.
 const FILLER: &[&str] = &[
     "ok", "okay", "hey", "um", "uh", "oh", "so", "please", "now", "right", "skydive",
@@ -172,6 +175,11 @@ pub fn spoken(shared: &Shared, agent: &Sender<AgentCmd>, text: &str) -> bool {
 }
 
 fn act(shared: &Shared, agent: &Sender<AgentCmd>, text: &str, heard: bool) -> bool {
+    if HALT.contains(&normalize(text).as_str()) && shared.halt_now("the owner's words").is_some() {
+        crate::speech::stop();
+        let _ = agent.send(AgentCmd::Stop);
+        return true;
+    }
     let running = shared.running.load(Ordering::SeqCst);
     let chatting = shared.chatting.load(Ordering::SeqCst);
     if !running && !chatting {

@@ -112,7 +112,11 @@ struct KeyWatch {
     last_keys: Vec<Keycode>,
     last_esc: Option<Instant>,
     hotkey_down: bool,
+    /// When these keys last stopped a task: once more within [`AGAIN`] is the hard stop.
+    stopped: Option<Instant>,
 }
+
+const AGAIN: Duration = Duration::from_secs(2);
 
 impl KeyWatch {
     /// One poll of the held keys. `own_esc_possible`: true when an Escape
@@ -136,6 +140,7 @@ impl KeyWatch {
                     if running {
                         log::info!("double Escape: stopping");
                         shared.request_stop();
+                        self.stopped = Some(Instant::now());
                     }
                     self.last_esc = None;
                 }
@@ -146,8 +151,11 @@ impl KeyWatch {
         if let Some(hk) = &hotkey {
             let down = hk.pressed(&keys);
             if down && !self.hotkey_down {
-                if running {
+                if self.stopped.take_if(|t| t.elapsed() < AGAIN).is_some() && shared.halt_now("the owner's keys").is_some() {
+                    log::info!("the stop keys two times: the hard stop");
+                } else if running {
                     shared.request_stop();
+                    self.stopped = Some(Instant::now());
                 } else {
                     shared.ui.lock().hotkey_fired = true;
                     shared.repaint();

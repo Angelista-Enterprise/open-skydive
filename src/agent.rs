@@ -690,7 +690,9 @@ impl Agent {
         while let Some(cmd) = self.later.pop_front().or_else(|| self.rx.recv().ok()) {
             let from_app = matches!(cmd, AgentCmd::FromApp(..));
             self.begin(&cmd);
+            let acts = matches!(cmd, AgentCmd::Message(_) | AgentCmd::FromApp(..) | AgentCmd::Live(true));
             match cmd {
+                _ if acts && self.shared.halted() && !self.freed_here(from_app) => self.shared.push_feed(FeedKind::Error, crate::halt::STOPPED),
                 AgentCmd::Message(t) if self.instant(&t, false) => {}
                 // A task from another app gets the same shortcut, and its result in the feed.
                 AgentCmd::FromApp(t, None, _) if self.instant(&t, true) => {}
@@ -720,6 +722,32 @@ impl Agent {
                 crate::bridge::APP_TASKS_DONE.fetch_add(1, Ordering::SeqCst);
             }
         }
+    }
+
+    /// After the hard stop: whether the owner, who writes here, allows it again with their finger. Only while Gnomon is not
+    /// there to ask it, and never for a task of another app.
+    fn freed_here(&mut self, from_app: bool) -> bool {
+        let ours = self.shared.halt.lock().as_ref().is_none_or(crate::halt::Halt::is_ours);
+        if from_app || !ours {
+            if !from_app {
+                self.shared.push_feed(FeedKind::System, "Put your finger on the key on Gnomon's card first.");
+            }
+            return false;
+        }
+        let touch = crate::touch::ask("allow Open Skydive to act again");
+        let until = Instant::now() + Duration::from_secs(60);
+        let yes = loop {
+            match touch.said() {
+                Some(yes) => break yes,
+                None if Instant::now() > until => break false,
+                None => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        if yes && let Some(h) = self.shared.halt.lock().as_mut() {
+            h.own_finger();
+            crate::halt::keep(false);
+        }
+        yes
     }
 
     /// What `cmd` changes before it runs.
@@ -2848,6 +2876,10 @@ impl Agent {
     }
 
     fn execute_inner(&mut self, call: &ToolCall) -> (String, After) {
+        // To read, to answer and to end stays free.
+        if self.shared.halted() && !matches!(call.name.as_str(), "done" | "say" | "ask_user" | "look" | "wait") {
+            return (crate::halt::STOPPED.into(), After::Interrupt);
+        }
         if let Some(r) = self.execute_extension(call) {
             return r;
         }

@@ -107,11 +107,15 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
                         shared.linked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     // `finger`: a yes that Gnomon's own card took by finger or password counts here.
-                    json!({"ok": true, "v": 1, "word": w, "finger": true, "place": true, "sent": true, "outcome": true, "background": BACKGROUND, "drive": cfg!(target_os = "macos"), "private": true})
+                    json!({"ok": true, "v": 1, "word": w, "stop_state": u8::from(crate::halt::ON), "finger": true, "place": true, "sent": true, "outcome": true, "background": BACKGROUND, "drive": cfg!(target_os = "macos"), "private": true})
                 }
                 Ok(_) => json!({"error": "wait for the answer to hello"}),
                 Err(e) => json!({"error": format!("no word: {e}")}),
             }
+        } else if req["op"] == "halt" {
+            // From anybody, with no hello: it only stops.
+            let by = who.and_then(|w| crate::apps::bundle_of(w[5] as i32)).or(who.map(|w| format!("process {}", w[5]))).unwrap_or("unknown".into());
+            json!({"ok": true, "n": shared.halt_now(&by)})
         } else if req["op"] == "review" && !(may(req["allow"] != false) && (req["allow"] == false || greeted) && last(&mut lines) && still()) {
             log::warn!("bridge: an answer to a question came from a program that is not Gnomon");
             json!({"error": NOT_GNOMON})
@@ -143,7 +147,7 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
                     shared.face_takes_finger.store(takes, std::sync::atomic::Ordering::SeqCst);
                     *shared.face.lock() = Some((now, id.into()));
                 }
-                json!({"ok": true})
+                stop_state(shared, &req, app, app || who.is_some_and(|w| crate::signer::sealed(&w)))
             } else {
                 json!({"error": NOT_GNOMON})
             }
@@ -169,6 +173,35 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
         shared.linked.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
     shared.repaint();
+}
+
+/// What Gnomon says of the hard stop beside its face (`halt.rs`), and what this app holds after it. `knows`: its word on how long
+/// it runs can be believed.
+#[cfg(unix)]
+fn stop_state(shared: &Shared, req: &Value, app: bool, knows: bool) -> Value {
+    let mut kept = shared.halt.lock();
+    let Some(h) = kept.as_mut() else { return json!({"ok": true}) };
+    let mut reply = json!({"ok": true});
+    if let (Some(n), Some(free)) = (req["n"].as_u64(), match req["state"].as_str() { Some("free") => Some(true), Some("stopped") => Some(false), _ => None }) {
+        let was = h.stopped();
+        let runs = std::time::Duration::from_secs(req["since_start"].as_u64().filter(|_| knows).unwrap_or(0));
+        match h.said(crate::halt::Said { n, free, finger: req["by"] == "finger", app, runs }) {
+            Ok(()) if free => crate::halt::keep(false),
+            Ok(()) => {
+                if !was && shared.running.load(std::sync::atomic::Ordering::SeqCst) {
+                    shared.request_stop();
+                }
+            }
+            Err(why) => reply["error"] = json!(why),
+        }
+    }
+    reply["n"] = json!(h.n());
+    reply["state"] = json!(if h.stopped() { "stopped" } else { "free" });
+    reply["since_start"] = json!(h.runs().as_secs());
+    if let Some((by, times)) = h.by() {
+        (reply["halt_by"], reply["halts"]) = (json!(by), json!(times));
+    }
+    reply
 }
 
 /// The owner lets the hands go on, or says whether they may use the pointer and the keys (`drive`): only the task that they
@@ -379,6 +412,9 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             if text.is_empty() {
                 return json!({"error": "give the task as text"});
             }
+            if shared.halted() {
+                return json!({"error": crate::halt::STOPPED, "halted": true});
+            }
             // `window`: its number, as Docklane knows it.
             let given = |k: &str| req.get(k).filter(|v| !v.is_null());
             let background = match mode_of(given("mode"), given("window"), BACKGROUND || cfg!(test)) {
@@ -474,6 +510,9 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             reply["mode"] = json!(if crate::ax::background().is_some() { "background" } else { "drive" });
             if reply["working"] == true {
                 reply["task"] = json!(task_id(shared));
+            }
+            if let Some(h) = shared.halt.lock().as_ref() {
+                (reply["halted"], reply["stop_n"]) = (json!(h.stopped()), json!(h.n()));
             }
             if shared.waits_for_typing.load(std::sync::atomic::Ordering::SeqCst) {
                 reply["waits_for"] = json!("typing");
@@ -837,6 +876,35 @@ mod tests {
         for (url, private) in [(away, json!(true)), (here, json!("yes")), (here, json!(1))] {
             assert_eq!(run(url, private.clone()), (false, false, false), "{url} {private}");
         }
+    }
+
+    #[test]
+    fn a_task_is_refused_after_the_hard_stop_and_gnomon_hears_who_did_it() {
+        let mut cfg = crate::config::Config::default();
+        cfg.behavior.allow_other_apps = true;
+        let shared = crate::shared::Shared::new(cfg);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let _one = TASKS.lock();
+        let run = || {
+            ended();
+            handle(&shared, &tx, &json!({"op": "run_task", "text": "open LinkedIn"}))
+        };
+        let said = |n: u64, state: &str, by: &str, app: bool| stop_state(&shared, &json!({"op": "face", "n": n, "state": state, "by": by, "since_start": 7200}), app, app);
+        // Switched off, as for an older Gnomon.
+        assert!(run()["ok"] == true && rx.try_recv().is_ok() && said(1, "stopped", "", true) == json!({"ok": true}));
+        *shared.halt.lock() = Some(crate::halt::Halt::new(true, false));
+        assert!(run()["halted"] == true && rx.try_recv().is_err(), "before its first word");
+        assert_eq!(said(12, "free", "", true)["state"], "free");
+        assert!(run()["ok"] == true && rx.try_recv().is_ok());
+        assert_eq!(shared.halt_now("com.example.puzzlebox-studio"), Some(13));
+        assert!(run()["halted"] == true && rx.try_recv().is_err());
+        let status = handle(&shared, &tx, &json!({"op": "status"}));
+        assert!(status["halted"] == true && status["stop_n"] == 13, "{status}");
+        let r = said(12, "free", "finger", true);
+        assert!(r["error"] == "old" && r["n"] == 13 && r["halt_by"] == "com.example.puzzlebox-studio" && r["halts"] == 1, "{r}");
+        assert_eq!(said(14, "free", "finger", false)["error"], "finger", "its service has no card");
+        assert_eq!(said(14, "free", "finger", true)["state"], "free");
+        assert_eq!(said(15, "stopped", "", false)["state"], "stopped", "a stop counts from the service too");
     }
 
     #[cfg(target_os = "macos")]

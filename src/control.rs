@@ -264,6 +264,9 @@ impl Controller {
     }
 
     fn check(&self) -> Result<()> {
+        if self.shared.halted() {
+            bail!(crate::halt::STOPPED);
+        }
         if self.shared.stop_requested() || self.shared.takeover.load(Ordering::SeqCst) {
             return Err(Interrupted.into());
         }

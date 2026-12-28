@@ -1736,6 +1736,39 @@ fn a_task_in_a_private_app_leaves_no_text_on_disk() {
 }
 
 #[test]
+fn after_the_hard_stop_nothing_goes_out_until_the_owner_s_finger() {
+    let open = || page(SHOP, "AXTextArea", "Text");
+    let (mut a, _tx) = agent(open());
+    let steps = || [click(), key("cmd+a"), typed("lid"), call("open_app", json!({"name": "Finder"})), call("open_url", json!({"url": SHOP})), call("scroll", json!({"x": 500, "y": 500, "dy": 3}))];
+    // Switched off: a halt only ends the task.
+    assert!(a.shared.halt_now("x").is_none() && !a.shared.halted());
+    *a.shared.halt.lock() = Some(crate::halt::Halt::new(false, false));
+    a.shared.running.store(true, Ordering::SeqCst);
+    assert_eq!(a.shared.halt_now("another program"), Some(1));
+    assert!(a.shared.stop_requested());
+    a.shared.stop.store(false, Ordering::SeqCst);
+    for step in steps() {
+        assert!(a.execute_inner(&step) == (crate::halt::STOPPED.to_string(), After::Interrupt), "{step:?}");
+        // The last gate too, whoever comes to it.
+        assert!(a.ctl.as_mut().unwrap().type_text("lid").is_err_and(|e| e.to_string() == crate::halt::STOPPED));
+    }
+    assert!(hands(&a).is_empty(), "{:?}", hands(&a));
+    // Another app's task does not ask for the finger. The owner's own words do, and a closed window is no yes.
+    crate::touch::made_up::fingers(&[Some(false), Some(true)]);
+    assert!(!a.freed_here(true) && crate::touch::made_up::asked().is_empty());
+    assert!(!a.freed_here(false) && a.shared.halted());
+    assert!(a.freed_here(false) && !a.shared.halted());
+    a.execute_inner(&typed("lid"));
+    assert!(!hands(&a).is_empty());
+    // While Gnomon is there it is asked on its card.
+    let said = |n, free, finger| crate::halt::Said { n, free, finger, app: true, runs: Duration::ZERO };
+    a.shared.halt.lock().as_mut().unwrap().said(said(9, true, true)).unwrap();
+    a.shared.halt_now("x");
+    crate::touch::made_up::fingers(&[Some(true)]);
+    assert!(!a.freed_here(false) && a.shared.halted() && crate::touch::made_up::asked().is_empty());
+}
+
+#[test]
 fn a_password_or_a_code_is_not_copied_to_where_it_can_be_read() {
     let copies = |label: &str| {
         let (mut a, _tx) = agent(page(SHOP, "AXTextField", label));
