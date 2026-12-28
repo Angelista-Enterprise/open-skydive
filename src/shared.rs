@@ -504,7 +504,7 @@ impl Shared {
             self.request_stop();
         }
         if n.is_some() {
-            crate::halt::keep(self.halt.lock().as_ref().is_some_and(|h| !h.with_gnomon()));
+            crate::halt::keep(true);
             log::warn!("hard stop by {by}");
             self.push_feed(FeedKind::System, "Stopped. Nothing runs until you allow it again.");
         }
@@ -577,8 +577,9 @@ impl Shared {
         }
     }
 
+    /// A task ends too when Gnomon's word is gone for some seconds, with no line that says so.
     pub fn stop_requested(&self) -> bool {
-        self.stop.load(Ordering::SeqCst)
+        self.stop.load(Ordering::SeqCst) || self.running.load(Ordering::SeqCst) && self.halted()
     }
 
     /// A computer-use task ended within `secs` seconds.

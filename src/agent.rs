@@ -727,7 +727,7 @@ impl Agent {
     /// After the hard stop: whether the owner, who writes here, allows it again with their finger. Only while Gnomon is not
     /// there to ask it, and never for a task of another app.
     fn freed_here(&mut self, from_app: bool) -> bool {
-        let ours = self.shared.halt.lock().as_ref().is_none_or(crate::halt::Halt::is_ours);
+        let (ours, n) = self.shared.halt.lock().as_ref().map_or((true, 0), |h| (h.is_ours(), h.n()));
         if from_app || !ours {
             if !from_app {
                 self.shared.push_feed(FeedKind::System, "Put your finger on the key on Gnomon's card first.");
@@ -743,11 +743,11 @@ impl Agent {
                 None => std::thread::sleep(Duration::from_millis(50)),
             }
         };
-        if yes && let Some(h) = self.shared.halt.lock().as_mut() {
-            h.own_finger();
+        let free = yes && self.shared.halt.lock().as_mut().is_none_or(|h| h.own_finger(n));
+        if free {
             crate::halt::keep(false);
         }
-        yes
+        free
     }
 
     /// What `cmd` changes before it runs.
@@ -2437,6 +2437,9 @@ impl Agent {
         }
         // The call can take a while (a page load, a download): run it aside
         // so Stop still works.
+        if self.shared.halted() {
+            return Some((crate::halt::STOPPED.into(), After::Interrupt));
+        }
         let (tx, rx) = crossbeam_channel::bounded(1);
         let (name, sent) = (call.name.clone(), args.clone());
         let spawned = std::thread::Builder::new().name("mcp-call".into()).spawn(move || {
@@ -2629,7 +2632,9 @@ impl Agent {
         };
         let name = ax::own_name(name.trim());
         let button = |e: &&ax::Element| matches!(e.role.as_str(), "AXButton" | "AXLink" | "AXMenuItem") && ax::own_name(&e.label) == name;
-        !self.repeats.said.is_empty() && self.listed.iter().any(|e| button(&e)) && guard::page_asks(name, self.listed.iter().map(|e| e.label.as_str()), &self.repeats.said)
+        // A link of seven words is a piece of news, a product or a mail.
+        let long = self.listed.iter().any(|e| button(&e) && e.role == "AXButton");
+        !self.repeats.said.is_empty() && self.listed.iter().any(|e| button(&e)) && guard::page_asks(long, name, self.listed.iter().map(|e| e.label.as_str()), &self.repeats.said)
     }
 
     /// Why a file of the list is not touched: the user named one that it only looks like.
@@ -3228,6 +3233,10 @@ impl Agent {
     }
 
     fn perform(&mut self, action: &Action) -> Result<(String, After)> {
+        // It can have been stopped while a question waited.
+        if self.shared.halted() {
+            return Err(NotDone(crate::halt::STOPPED.into()).into());
+        }
         // Both leave the words of the task on disk.
         if matches!(action, Action::Remember { .. } | Action::BlenderScript { .. }) && self.for_app && self.shared.private_task.load(Ordering::SeqCst) {
             return Err(NotDone("not done: this task is private, so nothing of it is kept on disk. Call done and say so.".into()).into());

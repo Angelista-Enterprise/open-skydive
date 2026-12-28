@@ -183,15 +183,12 @@ fn stop_state(shared: &Shared, req: &Value, app: bool, knows: bool) -> Value {
     let Some(h) = kept.as_mut() else { return json!({"ok": true}) };
     let mut reply = json!({"ok": true});
     if let (Some(n), Some(free)) = (req["n"].as_u64(), match req["state"].as_str() { Some("free") => Some(true), Some("stopped") => Some(false), _ => None }) {
-        let was = h.stopped();
+        crate::halt::meets();
         let runs = std::time::Duration::from_secs(req["since_start"].as_u64().filter(|_| knows).unwrap_or(0));
         match h.said(crate::halt::Said { n, free, finger: req["by"] == "finger", app, runs }) {
             Ok(()) if free => crate::halt::keep(false),
-            Ok(()) => {
-                if !was && shared.running.load(std::sync::atomic::Ordering::SeqCst) {
-                    shared.request_stop();
-                }
-            }
+            // For the next start: the file of an older stop can be gone. The task ends by itself (`stop_requested`).
+            Ok(()) => crate::halt::keep(true),
             Err(why) => reply["error"] = json!(why),
         }
     }

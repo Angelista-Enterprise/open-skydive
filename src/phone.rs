@@ -753,6 +753,7 @@ fn state(shared: &Shared) -> Value {
 fn command(v: &Value, shared: &Shared, agent: &Sender<AgentCmd>, feed: &LiveFeed) -> Option<String> {
     let text = v["text"].as_str().unwrap_or("").trim().to_string();
     match v["t"].as_str()? {
+        "tap" | "scroll" | "type" | "key" if shared.halted() => return Some(crate::halt::STOPPED.into()),
         "task" if !text.is_empty() => {
             // In a call, typed words go into the call (as if said); otherwise they start a task.
             if shared.live.load(SeqCst) {
@@ -951,6 +952,18 @@ mod tests {
         assert!(!bounced_back(true, true, &mut at, t0 + Duration::from_millis(4500)), "a new page or Use here takes over");
         assert!(!bounced_back(false, false, &mut at, t0 + Duration::from_millis(5000)), "no page on: anyone comes in");
         assert!(!bounced_back(false, true, &mut at, t0 + Duration::from_secs(10)), "long after: an ordinary reconnect");
+    }
+
+    /// The commands here would do nothing on a screen either: each lacks what it needs.
+    #[test]
+    fn the_page_moves_nothing_after_a_hard_stop() {
+        let shared = crate::shared::Shared::new(crate::config::Config::default());
+        let feed = LiveFeed::start(shared.clone());
+        let (agent, _rx) = crossbeam_channel::unbounded();
+        *shared.halt.lock() = Some(crate::halt::Halt::new(false, true));
+        for v in [json!({"t": "tap", "x": 2.0, "y": 2.0}), json!({"t": "scroll"}), json!({"t": "type"}), json!({"t": "key", "text": "no such key"})] {
+            assert_eq!(command(&v, &shared, &agent, &feed).as_deref(), Some(crate::halt::STOPPED), "{v}");
+        }
     }
 
     #[test]

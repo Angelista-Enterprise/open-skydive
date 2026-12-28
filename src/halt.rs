@@ -43,33 +43,27 @@ pub struct Said {
 
 #[derive(Debug)]
 pub struct Halt {
-    /// There is a Gnomon on this Mac: without its word nothing is free.
-    gnomon: bool,
     /// The highest number that was seen.
     n: u64,
     free: Option<Free>,
     /// Somebody stopped it: only a finger ends that. Else it only does not know yet.
     hard: bool,
     began: Instant,
-    /// The last line of Gnomon, whatever it said.
+    /// The last line of Gnomon's own app, whatever it said: while it is there the owner is asked on its card.
     heard: Option<Instant>,
     /// Who stopped it in the last minute.
     by: VecDeque<(Instant, String)>,
 }
 
 impl Halt {
-    /// `stopped`: a stop of this app alone, from before its last start.
+    /// `stopped`: a stop from before the last start of this app, which Gnomon may not have heard of.
+    /// `gnomon`: there is one on this Mac, or was once. Without its word nothing is free then.
     pub fn new(gnomon: bool, stopped: bool) -> Self {
-        Halt { gnomon, n: 0, free: (!gnomon && !stopped).then_some(Free::Own), hard: stopped, began: Instant::now(), heard: None, by: VecDeque::new() }
+        Halt { n: 0, free: (!gnomon && !stopped).then_some(Free::Own), hard: stopped, began: Instant::now(), heard: None, by: VecDeque::new() }
     }
 
     pub fn stopped(&self) -> bool {
         self.stopped_at(Instant::now())
-    }
-
-    /// Whether there is a Gnomon that remembers it.
-    pub fn with_gnomon(&self) -> bool {
-        self.gnomon
     }
 
     fn stopped_at(&self, now: Instant) -> bool {
@@ -108,15 +102,25 @@ impl Halt {
         Some((last, self.by.iter().filter(|(at, _)| at.elapsed() < Duration::from_secs(60)).count()))
     }
 
-    /// The owner's finger in this app.
-    pub fn own_finger(&mut self) {
+    /// The owner's finger in this app, asked when the number was `n`. False: somebody stopped it again since then.
+    pub fn own_finger(&mut self, n: u64) -> bool {
+        if self.n != n {
+            return false;
+        }
         (self.n, self.free, self.hard) = (self.n + 1, Some(Free::Own), false);
+        true
     }
 
     /// Gnomon's word. Err: it does not count, and why. A stop always counts.
     pub fn said(&mut self, s: Said) -> Result<(), &'static str> {
-        (self.gnomon, self.heard) = (true, Some(Instant::now()));
+        if s.app {
+            self.heard = Some(Instant::now());
+        }
         if !s.free {
+            // Its app is closed, the owner allowed it here, and its service says again what was before that.
+            if self.free == Some(Free::Own) && s.n < self.n {
+                return Err("old");
+            }
             // The same number with another state: the safe one.
             self.hard |= s.n > self.n || self.free.is_some();
             (self.n, self.free) = (self.n.max(s.n), None);
@@ -142,14 +146,25 @@ impl Halt {
     }
 }
 
-/// The stop of this app alone, for its next start on a Mac with no Gnomon. With one Gnomon remembers it, and this file says
-/// nothing.
+/// A stop is kept for the next start too: Gnomon hears of it 2 seconds later, and this app can end before that. The file only
+/// stops: with a Gnomon nothing is free because it is not there.
 fn kept() -> std::path::PathBuf {
     crate::config::Config::data_dir().join("stopped")
 }
 
+/// There was a Gnomon here once.
+fn met() -> std::path::PathBuf {
+    crate::config::Config::data_dir().join("gnomon")
+}
+
+pub fn meets() {
+    if !cfg!(test) && !met().exists() {
+        let _ = std::fs::write(met(), "");
+    }
+}
+
 pub fn keep(stopped: bool) {
-    if cfg!(test) {
+    if cfg!(test) || !stopped && !kept().exists() {
         return;
     }
     let done = if stopped { std::fs::write(kept(), "") } else { std::fs::remove_file(kept()) };
@@ -160,8 +175,13 @@ pub fn keep(stopped: bool) {
 
 /// How this app starts.
 pub fn at_start() -> Option<Halt> {
-    let gnomon = crate::apps::installed().iter().any(|a| a.eq_ignore_ascii_case("Gnomon"));
-    ON.then(|| Halt::new(gnomon, kept().exists()))
+    if !ON {
+        return None;
+    }
+    // Any sign of one: at worst the owner gives one finger too many.
+    let folder = dirs::data_dir().is_some_and(|d| d.join("sundial-rust").exists());
+    let gnomon = folder || met().exists() || crate::apps::installed().iter().any(|a| a.eq_ignore_ascii_case("Gnomon"));
+    Some(Halt::new(gnomon, kept().exists()))
 }
 
 #[cfg(test)]
@@ -231,9 +251,21 @@ mod tests {
         assert!(!h.stopped() && h.is_ours());
         h.stop("the owner");
         assert!(h.stopped());
-        assert!(Halt::new(false, true).stopped(), "after a new start too");
-        h.own_finger();
-        assert!(!h.stopped());
+        // After a new start too, and then an old “free” of Gnomon is not enough: it may not have heard of the stop.
+        for gnomon in [false, true] {
+            let mut h = Halt::new(gnomon, true);
+            assert!(h.stopped() && h.said(free(12)).is_err() && h.stopped() && h.said(finger(13)).is_ok());
+        }
+        // Stopped again while the window for the finger was open.
+        let n = h.n();
+        h.stop("x");
+        assert!(!h.own_finger(n) && h.stopped());
+        assert!(h.own_finger(h.n()) && !h.stopped());
+        // Gnomon's app is closed: its service says again what was before, and takes nothing back.
+        let service = |n: u64, free: bool| Said { n, free, finger: false, app: false, runs: LONG };
+        assert!(h.said(service(1, false)).is_err() && !h.stopped() && h.is_ours());
+        assert!(h.said(service(h.n() + 1, false)).is_ok() && h.stopped() && h.is_ours(), "a newer stop counts, and the finger here ends it");
+        assert!(h.own_finger(h.n()));
         // Gnomon comes back: what was allowed here ends, and its finger is asked.
         let n = h.n();
         assert!(h.said(free(40)).is_err() && h.stopped() && h.n() == n);
