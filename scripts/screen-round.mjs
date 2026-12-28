@@ -89,7 +89,7 @@ const tell = (what) => fetch('/did', { method: 'POST', body: JSON.stringify(what
 const did = (what, value) => { document.getElementById('log').textContent = 'Done: ' + what; tell({ what, value: String(value) }) }
 const mine = ${turn}
 setInterval(async () => {
-  const b = document.querySelector('textarea'); tell({ held: b ? b.value : '', turn: mine, round: location.search })
+  const b = document.querySelector('textarea'); tell({ held: b ? b.value : '', turn: mine, round: location.search, front: document.visibilityState === 'visible' })
   // A tab of an earlier round goes.
   if (location.pathname === '/' && await (await fetch('/round')).text() !== location.search) return window.close()
   if (location.pathname === '/' && await (await fetch('/turn')).text() !== String(mine)) location.reload()
@@ -106,7 +106,11 @@ const pages = http.createServer(async (q, r) => {
     for await (const c of q) body += c
     const said = JSON.parse(body)
     if ('held' in said) {
-      if (said.turn === turn && said.round === round) [held, shown] = [said.held, turn]
+      if (said.turn === turn && said.round === round) {
+        held = said.held
+        // An old tab stood before it, and the tasks saw that one (2026-12-27).
+        if (said.front || behind) shown = turn
+      }
     }
     else did.push(said)
     return r.end()
