@@ -107,7 +107,7 @@ fn serve(conn: std::os::unix::net::UnixStream, shared: &Shared, agent: &Sender<A
                         shared.linked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     // `finger`: a yes that Gnomon's own card took by finger or password counts here.
-                    json!({"ok": true, "v": 1, "word": w, "finger": true, "place": true, "sent": true, "outcome": true, "background": cfg!(target_os = "macos"), "drive": cfg!(target_os = "macos"), "private": true})
+                    json!({"ok": true, "v": 1, "word": w, "finger": true, "place": true, "sent": true, "outcome": true, "background": BACKGROUND, "drive": cfg!(target_os = "macos"), "private": true})
                 }
                 Ok(_) => json!({"error": "wait for the answer to hello"}),
                 Err(e) => json!({"error": format!("no word: {e}")}),
@@ -336,6 +336,21 @@ pub const NOTE: &str = "The asking app's note, from its memory, which can be old
 its file paths and app names say where things are, but a number, total or new name in it is a guess: do the user's words \
 above and take every value from the screen: ";
 
+/// Background is closed in the owner's app until its check passes: only the test app, of the same code, takes such a task.
+const BACKGROUND: bool = cfg!(all(target_os = "macos", feature = "bench"));
+
+/// Where a task works: None in Drive, else in the background, in that window or in the one of the app that it opens. What is not
+/// understood, or closed (`open`), never becomes Drive.
+fn mode_of(mode: Option<&Value>, window: Option<&Value>, open: bool) -> Result<Option<Option<u32>>, &'static str> {
+    match (mode.map(Value::as_str), window.map(Value::as_u64)) {
+        (None | Some(Some("drive")), _) => Ok(None),
+        (Some(Some("background")), _) if !open => Err("background is closed in this version: use drive"),
+        (Some(Some("background")), None) => Ok(Some(None)),
+        (Some(Some("background")), Some(Some(id))) if id <= u32::MAX.into() => Ok(Some(Some(id as u32))),
+        _ => Err("mode is drive or background, and window is the number of a window"),
+    }
+}
+
 /// The text a task puts in a box as it is (`exact`), None when it has none. A NUL would cut it, and a key code in it
 /// could do more than write.
 fn exact_of(req: &Value) -> Result<Option<&str>, &'static str> {
@@ -366,13 +381,12 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             }
             // `window`: its number, as Docklane knows it.
             let given = |k: &str| req.get(k).filter(|v| !v.is_null());
-            let background = match (given("mode").map(Value::as_str), given("window").map(Value::as_u64)) {
-                (None | Some(Some("drive")), _) => None,
-                (Some(Some("background")), None) if cfg!(target_os = "macos") => Some(None),
-                (Some(Some("background")), Some(Some(id))) if cfg!(target_os = "macos") && id <= u32::MAX.into() => Some(Some(id as u32)),
-                _ => return json!({"error": "mode is drive or background, and window is the number of a window"}),
+            let background = match mode_of(given("mode"), given("window"), BACKGROUND || cfg!(test)) {
+                Ok(b) => b,
+                Err(why) => return json!({"error": why}),
             };
-            // `private`: nothing of the task is written to disk, and no model outside this Mac gets it.
+            // `private`: nothing of the task is written to disk, and it goes only to a server on this Mac. That can be the owner's
+            // helper, which decides what goes on from there.
             let private = match given("private").map(Value::as_bool) {
                 None => false,
                 Some(Some(p)) => p,
@@ -436,7 +450,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             drop(ui);
             let status = shared.status();
             let review = match &status {
-                Status::Review(r) => json!({"id": r.id.to_string(), "short": short(shared, r), "what": r.description, "why": r.reason, "waits": r.waits, "cut": crate::guard::cut(&r.description)}),
+                Status::Review(r) => json!({"id": r.id.to_string(), "short": short(shared, r), "what": r.description, "why": r.reason, "waits": r.waits, "cut": crate::guard::cut(&r.description), "no_way_back": r.reason.ends_with(crate::guard::NO_WAY_BACK)}),
                 _ => Value::Null,
             };
             let mut review = review;
@@ -848,6 +862,11 @@ mod tests {
             assert_eq!(run(more.clone())["ok"], true, "{more}");
             assert!(*shared.background.lock() == is && rx.try_recv().is_ok(), "{more}");
         }
+        // Closed in the owner's app, and that is said, also with a window.
+        for window in [None, Some(&json!(412))] {
+            assert_eq!(mode_of(Some(&json!("background")), window, false), Err("background is closed in this version: use drive"));
+        }
+        assert_eq!((mode_of(None, None, false), mode_of(Some(&json!("drive")), None, false)), (Ok(None), Ok(None)));
         // What is not understood never becomes Drive.
         for bad in [json!({"mode": "Background"}), json!({"mode": 1}), json!({"mode": "background", "window": "412"}), json!({"mode": "background", "window": -1})] {
             assert!(run(bad.clone())["error"].is_string() && rx.try_recv().is_err(), "{bad}");
@@ -953,7 +972,7 @@ mod tests {
         };
         assert!(answer("Click Send", true)["error"].is_string(), "nothing waits");
         ask(7, "Click Send", read);
-        assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"id": "7", "short": "Click Send", "what": "Click Send", "why": "sends a message", "waits": true, "cut": false, "asker": "osd"}));
+        assert_eq!(handle(&shared, &tx, &json!({"op": "status"}))["review"], json!({"id": "7", "short": "Click Send", "what": "Click Send", "why": "sends a message", "waits": true, "cut": false, "no_way_back": false, "asker": "osd"}));
         // Its parts go with their own question only.
         for (id, there) in [(6, false), (7, true)] {
             *shared.card.lock() = (id, json!({"act": "send"}));

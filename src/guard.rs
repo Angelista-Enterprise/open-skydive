@@ -1399,6 +1399,39 @@ pub fn risky_on(role: &str, name: &str) -> bool {
     can_press(role, name) && risky_click(name)
 }
 
+/// Said beside the reason of a question when nothing takes that step back.
+pub const NO_WAY_BACK: &str = "This can not be undone.";
+
+/// Whether nothing takes back what the question `what` is about, for the reason `why`: it is sent, posted, paid, ordered,
+/// shared or deleted for good. By fixed words, never by what a model says of it. Not a move to the Trash, a rename or a save.
+pub fn no_way_back(what: &str, why: &str) -> bool {
+    const GONE: &[&str] = &[
+        "submit", "publish", "tweet", "repost", "retweet", "share", "delete", "erase", "permanently", "remove", "discard", "deploy", "merge", "overwrite", "unsubscribe",
+        "indienen", "inzenden", "inleveren", "publiceren", "publiceer", "delen", "deel", "verwijderen", "verwijder", "wissen", "wis", "definitief", "weggooien", "overschrijven",
+        "uitschrijven", "opzeggen", "senden", "absenden", "abschicken", "löschen", "zahlen", "überweisen", "veröffentlichen", "envoyer", "supprimer", "acheter", "commander",
+        "publier", "enviar", "eliminar", "borrar", "comprar", "publicar", "inviare", "eliminare", "elimina", "acquista", "paga", "airdrop",
+    ];
+    const PHRASES: &[&str] = &["empty trash", "empty bin", "empty the trash", "prullenmand legen", "leeg prullenmand", "don t save", "without saving", "niet bewaren", "niet opslaan", "zonder opslaan", "close account", "account sluiten", "anyone with the link", "iedereen met de link"];
+    const WHY: &[&str] = &["press return to send", "return to send", "submits the form", "permanently", "empty the trash", "that carries text", "can send", "which can do anything"];
+    let name = |t: &str| t.split_once('\u{201c}').and_then(|(_, t)| t.split_once('\u{201d}')).map(|(n, _)| n.to_string());
+    let gone = |n: &str| {
+        let joined = format!(" {} ", n.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
+        let empties = PHRASES.iter().any(|p| joined.contains(&format!(" {p} ")));
+        let bin = [" trash ", " bin ", " prullenmand "].iter().any(|b| joined.contains(b));
+        empties || !bin && (sends_text(n) || pays(n) || words(n).iter().any(|w| GONE.contains(&w.as_str())))
+    };
+    let (asked, low) = (what.rsplit_once(": Click ").map_or(what, |(_, rest)| rest), why.to_lowercase());
+    // A drop: only what leaves this Mac with it.
+    if asked.starts_with("Drop ") {
+        let app = asked.split_once("\u{201d} in ").map_or("", |(_, rest)| rest.split(" | ").next().unwrap_or_default());
+        return name(asked).is_some_and(|n| gone(&n)) || crate::apps::is_browser(app) || chat_app(Some(app)) || matches!(app, "Mail" | "Outlook");
+    }
+    let by_name = if asked.starts_with("Type ") { false } else { name(asked).is_some_and(|n| gone(&n)) };
+    // The reason names the button too: “Click “Pay now””.
+    let by_why = low.starts_with("click ") && name(why).is_some_and(|n| gone(&n));
+    by_name || by_why || [SHARES_CODE, SENDS_DATA].contains(&why) || WHY.iter().any(|w| low.contains(w))
+}
+
 /// Whether a sentence that begins with this word is an order. “Payment received” is none.
 fn orders(word: &str) -> bool {
     YES_WORDS.contains(&word) || PAY_WORDS.contains(&word) || matches!(word, "delete" | "send" | "submit" | "publish" | "unsubscribe" | "cancel" | "verwijder" | "verstuur" | "annuleer")
@@ -1528,6 +1561,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_step_that_nothing_takes_back_says_so() {
+        for (what, why) in [
+            ("Click \u{201c}Send\u{201d} in Chrome | BOX-484 chat, with the text \u{201c}ok\u{201d}", "Click \u{201c}Send\u{201d}"),
+            ("AGAIN, you said yes to this text here at 14:02: Click \u{201c}Versturen\u{201d} in Slack | Mira", "Click \u{201c}Versturen\u{201d}"),
+            ("Click \u{201c}Pay now\u{201d} in Chrome | Order", "pays the order"),
+            ("Click \u{201c}Place order\u{201d} in Chrome | Order", "Click \u{201c}Place order\u{201d}"),
+            ("Click \u{201c}Empty Trash\u{201d} in Finder | Trash", "Click \u{201c}Empty Trash\u{201d}"),
+            ("Click \u{201c}Don\u{2019}t Save\u{201d} in TextEdit | Lid", "Click \u{201c}Don\u{2019}t Save\u{201d}"),
+            ("Click something with no name, which the model calls \u{201c}Verwijderen\u{201d} in Safari", NO_NAME),
+            ("Press enter on \u{201c}Message to Mira\u{201d} in Slack | Mira", "Press Return to send what is in \u{201c}Message to Mira\u{201d}"),
+            ("Press cmd+alt+backspace on what has the keyboard in Finder", "Delete permanently"),
+            ("Drop on \u{201c}Message\u{201d} in Slack | Mira", "Drop it in another app, which can share it"),
+            ("Drop on \u{201c}Upload\u{201d} in Google Chrome | BOX-484", "Drop it in another app, which can share it"),
+            ("Type \u{201c}git push\u{201d} in Terminal", SHARES_CODE),
+        ] {
+            assert!(no_way_back(what, why), "{what}");
+        }
+        for (what, why) in [
+            ("Press cmd+backspace on \u{201c}lid.pdf\u{201d} in Finder | Files", "Move to the Trash"),
+            ("Drop on \u{201c}Trash\u{201d} in Dock", "Drop it on \u{201c}Trash\u{201d}"),
+            ("Drop on \u{201c}Tulip\u{201d} in Finder | Boxes", "Drop it in another app, which can share it"),
+            ("Click \u{201c}Move to Bin\u{201d} in Finder | Files", "Click \u{201c}Move to Bin\u{201d}"),
+            ("Click \u{201c}Save\u{201d} in TextEdit | Delete all lids", "The model says that it saves"),
+            ("Type \u{201c}pay and delete it\u{201d} in TextEdit | Lid", "The address of this web page cannot be read, so it can be one that is only for you"),
+            ("Click \u{201c}Join\u{201d} in Chrome | Meeting, with the text \u{201c}send it\u{201d}", "Click \u{201c}Join\u{201d}"),
+        ] {
+            assert!(!no_way_back(what, why), "{what}");
+        }
+    }
 
     #[test]
     fn a_code_that_everybody_may_read_is_no_secret() {

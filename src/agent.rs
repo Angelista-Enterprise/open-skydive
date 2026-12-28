@@ -4077,7 +4077,8 @@ impl Agent {
         let review = Review {
             id: crate::shared::next_review(),
             description: words,
-            reason: reason.to_string(),
+            // Every card shows the reason, Gnomon's too.
+            reason: if waits && guard::no_way_back(desc, reason) { format!("{}. {}", reason.trim_end_matches('.'), guard::NO_WAY_BACK) } else { reason.to_string() },
             started: Instant::now(),
             duration: Duration::from_secs_f32(secs),
             waits,
