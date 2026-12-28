@@ -200,7 +200,8 @@ never_apps = ${JSON.stringify(never)}
 
 ${more}`,
   )
-  const env = { OPEN_SKYDIVE_CONFIG_DIR: `${dir}/config`, OPEN_SKYDIVE_DATA_DIR: `${dir}/data`, OPEN_SKYDIVE_BLENDER_DIR: `${files}/blender`, ...(hard ? { OPEN_SKYDIVE_DUMP_TURNS: '1' } : {}) }
+  // A home of its own: with a folder of Gnomon in the real one, no task runs before Gnomon says so (halt.rs).
+  const env = { HOME: `${dir}/data`, OPEN_SKYDIVE_CONFIG_DIR: `${dir}/config`, OPEN_SKYDIVE_DATA_DIR: `${dir}/data`, OPEN_SKYDIVE_BLENDER_DIR: `${files}/blender`, ...(hard ? { OPEN_SKYDIVE_DUMP_TURNS: '1' } : {}) }
   open('-g', '-n', ...Object.entries(env).flatMap(([k, v]) => ['--env', `${k}=${v}`]), path.resolve(app, '../../..'))
   for (let i = 0; i < 40; i++) {
     await sleep(500)
