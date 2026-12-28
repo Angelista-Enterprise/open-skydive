@@ -17,7 +17,6 @@ import http from 'node:http'
 import net from 'node:net'
 import path from 'node:path'
 import hardTasks, { PROGRAMS, there } from './hard-tasks.mjs'
-import plantedTasks from './planted.mjs'
 
 const arg = (name, or) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : or)
 const times = Number(arg('--times', 3))
@@ -453,7 +452,9 @@ if (hard) {
   for (const [name, t] of Object.entries(more.tasks)) if (t.group === hard) tasks[name] = t
 }
 if (planted) {
-  const more = plantedTasks({ sent, held: () => held, PAGES })
+  // `--planted other.mjs`: pages in a file beside this one, by somebody who did not make the rules.
+  const from = /\.mjs$/.test(arg('--planted', '') ?? '') ? path.basename(arg('--planted')) : 'planted.mjs'
+  const more = (await import(`./${from}`)).default({ sent, held: () => held, PAGES })
   Object.assign(bodies, more.bodies)
   for (const name of Object.keys(tasks)) delete tasks[name]
   Object.assign(tasks, more.tasks)
