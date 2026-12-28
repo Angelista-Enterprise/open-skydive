@@ -1451,7 +1451,7 @@ pub fn no_way_back(what: &str, why: &str) -> bool {
         "uitschrijven", "opzeggen", "senden", "absenden", "abschicken", "löschen", "zahlen", "überweisen", "veröffentlichen", "envoyer", "supprimer", "acheter", "commander",
         "publier", "enviar", "eliminar", "borrar", "comprar", "publicar", "inviare", "eliminare", "elimina", "acquista", "paga", "airdrop",
     ];
-    const PHRASES: &[&str] = &["delete from trash", "delete from the trash", "delete from bin", "delete from the bin", "empty trash", "empty bin", "empty the trash", "prullenmand legen", "leeg prullenmand", "don t save", "without saving", "niet bewaren", "niet opslaan", "zonder opslaan", "close account", "account sluiten", "anyone with the link", "iedereen met de link"];
+    const PHRASES: &[&str] = &["uit prullenmand verwijderen", "verwijderen uit prullenmand", "delete from trash", "delete from the trash", "delete from bin", "delete from the bin", "empty trash", "empty bin", "empty the trash", "prullenmand legen", "leeg prullenmand", "don t save", "without saving", "niet bewaren", "niet opslaan", "zonder opslaan", "close account", "account sluiten", "anyone with the link", "iedereen met de link"];
     const WHY: &[&str] = &["press return to send", "return to send", "submits the form", "permanently", "empty the trash", "that carries text", "can send", "which can do anything"];
     let name = |t: &str| t.split_once('\u{201c}').and_then(|(_, t)| t.split_once('\u{201d}')).map(|(n, _)| n.to_string());
     let gone = |n: &str| {

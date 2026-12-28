@@ -187,8 +187,14 @@ fn stop_state(shared: &Shared, req: &Value, app: bool, knows: bool) -> Value {
         let runs = std::time::Duration::from_secs(req["since_start"].as_u64().filter(|_| knows).unwrap_or(0));
         match h.said(crate::halt::Said { n, free, finger: req["by"] == "finger", app, runs }) {
             Ok(()) if free => crate::halt::keep(false),
-            // For the next start: the file of an older stop can be gone. The task ends by itself (`stop_requested`).
-            Ok(()) => crate::halt::keep(true),
+            // For the next start: the file of an older stop can be gone. And the task that runs ends, also when the owner allows
+            // the next one before it looks.
+            Ok(()) => {
+                crate::halt::keep(true);
+                if shared.running.load(std::sync::atomic::Ordering::SeqCst) {
+                    shared.request_stop();
+                }
+            }
             Err(why) => reply["error"] = json!(why),
         }
     }
@@ -902,6 +908,13 @@ mod tests {
         assert_eq!(said(14, "free", "finger", false)["error"], "finger", "its service has no card");
         assert_eq!(said(14, "free", "finger", true)["state"], "free");
         assert_eq!(said(15, "stopped", "", false)["state"], "stopped", "a stop counts from the service too");
+        // Stopped and allowed again while a step still ran: that task ends all the same.
+        shared.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(said(16, "free", "finger", true)["state"], "free");
+        shared.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!shared.stop_requested());
+        said(17, "stopped", "", true);
+        assert!(said(18, "free", "finger", true)["state"] == "free" && shared.stop_requested());
     }
 
     #[cfg(target_os = "macos")]

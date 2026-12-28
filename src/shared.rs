@@ -499,12 +499,14 @@ impl Shared {
     /// ends.
     #[track_caller]
     pub fn halt_now(&self, by: &str) -> Option<u64> {
-        let n = self.halt.lock().as_mut().map(|h| h.stop(by));
+        let n = self.halt.lock().as_mut().map(|h| {
+            crate::halt::keep(true);
+            h.stop(by)
+        });
         if self.running.load(Ordering::SeqCst) {
             self.request_stop();
         }
         if n.is_some() {
-            crate::halt::keep(true);
             log::warn!("hard stop by {by}");
             self.push_feed(FeedKind::System, "Stopped. Nothing runs until you allow it again.");
         }

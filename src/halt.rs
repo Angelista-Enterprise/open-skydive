@@ -117,8 +117,9 @@ impl Halt {
             self.heard = Some(Instant::now());
         }
         if !s.free {
-            // Its app is closed, the owner allowed it here, and its service says again what was before that.
-            if self.free == Some(Free::Own) && s.n < self.n {
+            // Its app is closed, the owner allowed it here, and its service says again what was before that. The app itself can
+            // have begun to count again: its stop counts.
+            if !s.app && self.free == Some(Free::Own) && s.n < self.n {
                 return Err("old");
             }
             // The same number with another state: the safe one.
@@ -163,6 +164,7 @@ pub fn meets() {
     }
 }
 
+/// Call it with the lock on the [`Halt`] held: of two at once the last one is in the file.
 pub fn keep(stopped: bool) {
     if cfg!(test) || !stopped && !kept().exists() {
         return;
@@ -266,6 +268,8 @@ mod tests {
         assert!(h.said(service(1, false)).is_err() && !h.stopped() && h.is_ours());
         assert!(h.said(service(h.n() + 1, false)).is_ok() && h.stopped() && h.is_ours(), "a newer stop counts, and the finger here ends it");
         assert!(h.own_finger(h.n()));
+        // Its app counts from 1 again, and the owner stops there.
+        assert!(h.said(Said { app: true, ..service(1, false) }).is_ok() && h.stopped() && h.own_finger(h.n()));
         // Gnomon comes back: what was allowed here ends, and its finger is asked.
         let n = h.n();
         assert!(h.said(free(40)).is_err() && h.stopped() && h.n() == n);

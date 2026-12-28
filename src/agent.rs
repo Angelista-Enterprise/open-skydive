@@ -743,11 +743,13 @@ impl Agent {
                 None => std::thread::sleep(Duration::from_millis(50)),
             }
         };
-        let free = yes && self.shared.halt.lock().as_mut().is_none_or(|h| h.own_finger(n));
-        if free {
-            crate::halt::keep(false);
-        }
-        free
+        yes && self.shared.halt.lock().as_mut().is_none_or(|h| {
+            let free = h.own_finger(n);
+            if free {
+                crate::halt::keep(false);
+            }
+            free
+        })
     }
 
     /// What `cmd` changes before it runs.
